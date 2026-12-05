@@ -285,6 +285,8 @@ struct TermApp {
     print_jobs: usize,
     /// 実行中のマクロ（同時に 1 つ）
     macro_run: Option<macros::MacroRun>,
+    /// ホイールの 1 ノッチ未満の回転量（タッチパッド・高解像度ホイール）
+    wheel: yy_term::WheelAccumulator,
     /// 操作の記録（タブの ID と記録）
     recorder: Option<(u64, yy_3270_macro::Recorder)>,
     /// マクロの記録（`logs\tn3270-macro.log`）
@@ -560,6 +562,7 @@ fn create(
             pending_printers: Vec::new(),
             print_jobs: 0,
             macro_run: None,
+            wheel: yy_term::WheelAccumulator::default(),
             recorder: None,
             macro_log: None,
         };
@@ -1191,6 +1194,7 @@ impl TermApp {
             return;
         }
         self.active = index;
+        self.wheel.reset();
         unsafe {
             // 3270 のタブではキーパッドを出す（並べ直しは状態を借りずに行う）
             let _ = PostMessageW(Some(self.frame), WM_APP_TERM_LAYOUT, WPARAM(0), LPARAM(0));
@@ -4437,15 +4441,19 @@ extern "system" fn view_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             unsafe {
                 let _ = ScreenToClient(hwnd, &mut pt);
             }
-            let lines = (delta * 3 / 120).clamp(-30, 30);
             with(|a| {
+                // 1 ノッチ 3 行。小さな回転量は貯めて、向きを保ったまま送る
+                let lines = a.wheel.steps(delta, 3).clamp(-30, 30);
+                if lines == 0 {
+                    return;
+                }
                 if a.reports_mouse() {
                     let b = if lines > 0 {
                         Button::WheelUp
                     } else {
                         Button::WheelDown
                     };
-                    for _ in 0..lines.unsigned_abs().max(1) {
+                    for _ in 0..lines.unsigned_abs() {
                         a.report_mouse(MouseEvent::Press(b), pt.x, pt.y);
                         if let Some(t) = a.tab_mut() {
                             t.mouse_cell = (usize::MAX, usize::MAX);

@@ -9,7 +9,7 @@ pub mod links;
 pub mod screen;
 pub mod term;
 
-pub use keys::{Button, Key, Mods, MouseEvent};
+pub use keys::{Button, Key, Mods, MouseEvent, WheelAccumulator};
 pub use links::LinkTarget;
 pub use screen::{Attr, Cell, Color, Line};
 pub use term::{CursorShape, Modes, MouseMode, Pos, Terminal};

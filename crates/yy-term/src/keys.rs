@@ -213,6 +213,42 @@ pub fn mouse(ev: MouseEvent, col: usize, row: usize, mods: Mods, modes: &Modes) 
     ])
 }
 
+/// ホイールの 1 ノッチの回転量（Windows の `WHEEL_DELTA`）。
+pub const WHEEL_DELTA: i32 = 120;
+
+/// ホイールの回転量を行数・報告回数に換算する。
+///
+/// 高解像度のホイールやタッチパッドは 1 ノッチより小さい回転量を何度も送る。
+/// 1 回ごとに切り捨てると動かず（向きも決まらず）、まとめて切り上げると速すぎるので、
+/// 端数を貯めて 1 単位に達した分だけ返す。向きが変わったら端数は捨てる。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WheelAccumulator {
+    rest: i32,
+}
+
+impl WheelAccumulator {
+    /// `delta`（上へ回すと正）を、1 ノッチあたり `per_notch` 単位として換算する。
+    /// 戻り値は上へ正の単位数。`per_notch` は 1 以上 [`WHEEL_DELTA`] 以下。
+    pub fn steps(&mut self, delta: i32, per_notch: i32) -> i32 {
+        if delta == 0 {
+            return 0;
+        }
+        if self.rest != 0 && (self.rest > 0) != (delta > 0) {
+            self.rest = 0;
+        }
+        let unit = (WHEEL_DELTA / per_notch.clamp(1, WHEEL_DELTA)).max(1);
+        self.rest = self.rest.saturating_add(delta);
+        let n = self.rest / unit;
+        self.rest -= n * unit;
+        n
+    }
+
+    /// 貯めた端数を捨てる（タブを切り替えたときなど）。
+    pub fn reset(&mut self) {
+        self.rest = 0;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -317,5 +353,38 @@ mod tests {
             mouse(MouseEvent::Press(Button::WheelUp), 0, 0, NONE, &sgr).unwrap(),
             b"\x1b[<64;1;1M"
         );
+    }
+
+    #[test]
+    fn wheel_whole_notches() {
+        let mut w = WheelAccumulator::default();
+        assert_eq!(w.steps(120, 3), 3);
+        assert_eq!(w.steps(-240, 3), -6);
+        assert_eq!(w.steps(120, 1), 1);
+        assert_eq!(w.steps(-120, 1), -1);
+    }
+
+    #[test]
+    fn wheel_small_deltas_add_up_in_the_right_direction() {
+        let mut w = WheelAccumulator::default();
+        // タッチパッドの上向きの小さな回転
+        let up: i32 = (0..12).map(|_| w.steps(10, 1)).sum();
+        assert_eq!(up, 1);
+        let mut w = WheelAccumulator::default();
+        assert_eq!(w.steps(30, 3), 0);
+        assert_eq!(w.steps(30, 3), 1);
+        assert_eq!(w.steps(-10, 3), 0);
+        assert_eq!(w.steps(-30, 3), -1);
+    }
+
+    #[test]
+    fn wheel_reversal_drops_the_remainder() {
+        let mut w = WheelAccumulator::default();
+        assert_eq!(w.steps(100, 1), 0);
+        assert_eq!(w.steps(-30, 1), 0);
+        assert_eq!(w.steps(-90, 1), -1);
+        w.steps(100, 1);
+        w.reset();
+        assert_eq!(w.steps(30, 1), 0);
     }
 }
