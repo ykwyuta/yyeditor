@@ -113,6 +113,7 @@ const ID_WS_SAVE_AS: u16 = 3032;
 const ID_WS_ADD: u16 = 3033;
 const ID_WS_ADD_REMOTE: u16 = 3034;
 const ID_WS_USE_AGENT: u16 = 3035;
+const ID_WS_SFTP: u16 = 3036;
 const ID_HELP_KEYS: u16 = 3040;
 const ID_SETTINGS: u16 = 3041;
 const ID_REMOTE_LOG: u16 = 3042;
@@ -129,6 +130,7 @@ const CM_ADD: u32 = 6;
 const CM_ADD_REMOTE: u32 = 7;
 const CM_DOWNLOAD: u32 = 8;
 const CM_ZIP_DOWNLOAD: u32 = 9;
+const CM_SFTP: u32 = 10;
 
 /// サイドバーの幅（96 DPI でのピクセル）
 const SIDEBAR_WIDTH: i32 = 240;
@@ -662,6 +664,11 @@ fn create_menu() -> Result<HMENU> {
         sep(ws)?;
         item(ws, ID_WS_ADD, w!("フォルダを追加(&F)..."))?;
         item(ws, ID_WS_ADD_REMOTE, w!("リモートのフォルダを追加(&R)..."))?;
+        item(
+            ws,
+            ID_WS_SFTP,
+            w!("ワークスペースを yysftp で開く(&S)（リモートのフォルダ）"),
+        )?;
         sep(ws)?;
         item(
             ws,
@@ -3130,6 +3137,32 @@ fn command(hwnd: HWND, id: u16) {
         }
         ID_WS_ADD => cmd_add_folder(hwnd),
         ID_WS_ADD_REMOTE => cmd_add_remote_folder(hwnd),
+        ID_WS_SFTP => {
+            // 保存してから、そのファイルを yysftp のツリーに並べてもらう。選んでいるリモートの項目があれば開く
+            let opened = with(|a| {
+                a.save_workspace();
+                let file = a.sidebar.file.clone()?;
+                let folder = a.sidebar.selected_node().and_then(|(_, path, is_dir, _)| {
+                    let dir = if is_dir {
+                        path
+                    } else {
+                        workspace::parent(&path)?
+                    };
+                    sidebar::remote_uri(&dir)
+                });
+                Some((file, folder))
+            })
+            .flatten();
+            let r = match opened {
+                Some((file, folder)) => {
+                    crate::sftplink::open(&crate::sftplink::SftpOpen::Workspace(file, folder))
+                }
+                None => Err("ワークスペースを保存できません。".into()),
+            };
+            if let Err(e) = r {
+                error_box(hwnd, &e);
+            }
+        }
         ID_HELP_KEYS => info_box(hwnd, KEYS_HELP),
         crate::sites::ID_MANAGE => {
             if let Some(config) = crate::sites::manage(hwnd) {
@@ -3735,6 +3768,7 @@ const RM_SELECT_ALL: u32 = 5;
 const RM_COPY_SCREEN: u32 = 6;
 const RM_SFTP_HERE: u32 = 7;
 const RM_EXPLORER_HERE: u32 = 8;
+const RM_SFTP_LINK: u32 = 9;
 
 /// 端末の右クリックのメニュー。
 fn view_menu(hwnd: HWND, x: i32, y: i32) {
@@ -3773,6 +3807,10 @@ fn view_menu(hwnd: HWND, x: i32, y: i32) {
                 }
                 yy_term::LinkTarget::Path { .. } => {
                     add(RM_OPEN_LINK, &format!("エディタで開く(&O): {shown}"), true);
+                    if matches!(ctx.as_ref().map(|c| &c.place), Some(Place::Remote { .. })) && !tn {
+                        // ファイルはそのフォルダを開いて選ぶ
+                        add(RM_SFTP_LINK, "yysftp で開く(&F)", true);
+                    }
                     add(RM_COPY_LINK, "パスをコピー(&L)", true);
                 }
             }
@@ -3843,6 +3881,13 @@ fn view_menu(hwnd: HWND, x: i32, y: i32) {
         }
         RM_COPY_SCREEN => {
             with(|a| a.copy_screen());
+        }
+        RM_SFTP_LINK => {
+            if let (Some((yy_term::LinkTarget::Path { path, .. }, _)), Some(ctx)) = (&link, &ctx) {
+                let opened = links::sftp_path(hwnd, path, ctx);
+                let place = ctx.place.clone();
+                with(|a| a.after_open(&place, opened));
+            }
         }
         RM_SFTP_HERE => {
             if let Some(ctx) = &ctx {
@@ -3988,6 +4033,9 @@ fn context_menu(hwnd: HWND) {
                 if *is_dir {
                     let _ = item(CM_ZIP_DOWNLOAD, w!("zip にしてダウンロード(&Z)..."));
                 }
+                if crate::sftplink::sftp_exe().is_some() {
+                    let _ = item(CM_SFTP, w!("yysftp で開く(&F)"));
+                }
             }
             let _ = item(CM_COPY_PATH, w!("パスをコピー(&C)"));
             if *root {
@@ -4029,6 +4077,11 @@ fn context_menu(hwnd: HWND) {
                         Ok(None) => {}
                         Err(e) => error_box(hwnd, &e),
                     }
+                }
+            }
+            (CM_SFTP, Some((_, path, is_dir, _))) => {
+                if let Err(e) = crate::sftplink::open_path(&path, is_dir) {
+                    error_box(hwnd, &e);
                 }
             }
             (CM_COPY_PATH, Some((_, path, _, _))) => {
