@@ -27,6 +27,7 @@ pub mod sftp;
 pub mod shellfs;
 pub mod shellsession;
 pub mod ssh_config;
+pub mod sync;
 pub mod transfer;
 pub mod uri;
 pub mod xfer;
