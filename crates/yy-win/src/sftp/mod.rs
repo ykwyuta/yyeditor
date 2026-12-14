@@ -259,7 +259,7 @@ fn is_untitled_file(name: &str) -> bool {
 fn push_source(list: &mut Vec<WorkspaceSource>, src: WorkspaceSource) -> usize {
     if let Some(i) = list
         .iter()
-        .position(|s| yy_config::workspace::same_place(&s.file, &src.file))
+        .position(|s| yy_config::recent::same_path(&s.file, &src.file))
     {
         return i;
     }
@@ -2665,8 +2665,14 @@ mod tests {
         let opened = WorkspaceSource::new(None, dir.join("proj.yyworkspace"));
         assert_eq!(opened.label, "ワークスペース（proj）");
         let mut list = vec![named];
-        // 同じファイルは加えない
+        // 同じファイルは加えない（Windows では大文字・小文字と区切りを区別しない）
         assert_eq!(push_source(&mut list, opened), 0);
+        let upper = dir.join("PROJ.yyworkspace");
+        assert_eq!(
+            push_source(&mut list, WorkspaceSource::new(None, upper)),
+            if cfg!(windows) { 0 } else { 1 }
+        );
+        list.truncate(1);
         assert_eq!(list.len(), 1);
         assert_eq!(
             push_source(
