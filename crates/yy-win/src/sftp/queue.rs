@@ -19,6 +19,7 @@ use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, PWSTR, Result, w};
 use yy_config::TransferConfig;
+use yy_remote::filemask::{Candidate, FileMask};
 use yy_remote::log::TransferLog;
 use yy_remote::xfer::{self, Direction, Job, Journal, Protocol, State};
 use yy_remote::{RemoteFs, RemoteUri, Transport};
@@ -1343,11 +1344,73 @@ fn ask_conflict(owner: HWND, names: &[String]) -> Option<Conflict> {
     }
 }
 
+/// 転送するものの絞り込み（転送の設定のファイルマスク）。
+pub(super) struct Filter {
+    pub mask: FileMask,
+    /// 選んだものが入っているフォルダ（`/` 区切り。マスクのパスの基準）
+    pub base: String,
+    /// マスクで除いたファイルの数
+    pub excluded: usize,
+}
+
+impl Filter {
+    pub(super) fn new(mask: FileMask, base: String) -> Filter {
+        Filter {
+            mask,
+            base,
+            excluded: 0,
+        }
+    }
+
+    fn candidate<'a>(
+        name: &'a str,
+        dir: &'a str,
+        is_dir: bool,
+        size: u64,
+        mtime: i64,
+        local: bool,
+    ) -> Candidate<'a> {
+        Candidate {
+            name,
+            dir,
+            is_dir,
+            size: (!is_dir).then_some(size),
+            mtime: (!is_dir).then_some(mtime),
+            local,
+        }
+    }
+
+    /// ファイルを送るか（除いたら数える）。
+    fn file(&mut self, name: &str, dir: &str, size: u64, mtime: i64, local: bool) -> bool {
+        let ok = self.mask.matches_path(
+            &Self::candidate(name, dir, false, size, mtime, local),
+            &self.base,
+        );
+        if !ok {
+            self.excluded += 1;
+        }
+        ok
+    }
+
+    /// フォルダの中を辿るか（除くフォルダのマスクに合えば辿らない）。
+    fn dir(&self, name: &str, dir: &str, local: bool) -> bool {
+        !self
+            .mask
+            .excludes_dir(&Self::candidate(name, dir, true, 0, 0, local))
+    }
+}
+
+/// 手元のパスをマスクに当てる形（`/` 区切り）にする。
+pub(super) fn slashed(p: &Path) -> String {
+    p.to_string_lossy().replace('\\', "/")
+}
+
 /// 手元のフォルダをたどる: 作るフォルダ（`base` からの相対）と、送るファイル。
 fn walk_local(
     dir: &Path,
     rel: &[u8],
     depth: usize,
+    filter: &mut Filter,
     dirs: &mut Vec<Vec<u8>>,
     files: &mut Vec<(PathBuf, Vec<u8>)>,
 ) {
@@ -1360,13 +1423,23 @@ fn walk_local(
     };
     let mut entries: Vec<_> = rd.flatten().collect();
     entries.sort_by_key(|e| e.file_name());
+    let here = slashed(dir);
     for e in entries {
         let name = e.file_name().to_string_lossy().into_owned();
         let child = yy_remote::join_remote(rel, name.as_bytes());
         let path = e.path();
         match std::fs::metadata(&path) {
-            Ok(m) if m.is_dir() => walk_local(&path, &child, depth + 1, dirs, files),
-            Ok(m) if m.is_file() => files.push((path, child)),
+            Ok(m) if m.is_dir() => {
+                if filter.dir(&name, &here, true) {
+                    walk_local(&path, &child, depth + 1, filter, dirs, files);
+                }
+            }
+            Ok(m)
+                if m.is_file()
+                    && filter.file(&name, &here, m.len(), xfer::mtime_of(&m) as i64, true) =>
+            {
+                files.push((path, child));
+            }
             _ => {}
         }
     }
@@ -1382,9 +1455,12 @@ pub(super) fn upload(hwnd: HWND, paths: Vec<PathBuf>) {
         return;
     };
     let protocol = super::protocol_for(&loc.target);
+    let options = super::xferopts::current();
     // 送るもの（接続先のパスは表示しているフォルダからの相対）
     let mut dirs: Vec<Vec<u8>> = Vec::new();
     let mut files: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+    let base = paths[0].parent().map(slashed).unwrap_or_default();
+    let mut filter = Filter::new(options.mask.clone(), base);
     for p in &paths {
         let name = p
             .file_name()
@@ -1393,9 +1469,18 @@ pub(super) fn upload(hwnd: HWND, paths: Vec<PathBuf>) {
         if name.is_empty() {
             continue;
         }
+        let here = p.parent().map(slashed).unwrap_or_default();
         match std::fs::metadata(p) {
-            Ok(m) if m.is_dir() => walk_local(p, name.as_bytes(), 0, &mut dirs, &mut files),
-            Ok(_) => files.push((p.clone(), name.into_bytes())),
+            Ok(m) if m.is_dir() => {
+                if filter.dir(&name, &here, true) {
+                    walk_local(p, name.as_bytes(), 0, &mut filter, &mut dirs, &mut files);
+                }
+            }
+            Ok(m) => {
+                if filter.file(&name, &here, m.len(), xfer::mtime_of(&m) as i64, true) {
+                    files.push((p.clone(), name.into_bytes()));
+                }
+            }
             Err(e) => {
                 error_box(hwnd, &format!("{} を読めません。\n{e}", p.display()));
                 return;
@@ -1403,6 +1488,15 @@ pub(super) fn upload(hwnd: HWND, paths: Vec<PathBuf>) {
         }
     }
     if files.is_empty() && dirs.is_empty() {
+        if filter.excluded > 0 {
+            info_box(
+                hwnd,
+                &format!(
+                    "転送の設定のファイルマスク（{}）で、送るものがすべて除かれました（{} 件）。",
+                    options.mask, filter.excluded
+                ),
+            );
+        }
         return;
     }
     // 接続先でフォルダを作り、同じ名前のファイルがあるか確かめる
@@ -1433,10 +1527,14 @@ pub(super) fn upload(hwnd: HWND, paths: Vec<PathBuf>) {
                 None => s.make_dir(d)?,
             }
         }
+        // 既にあるものの更新日時（秒）
         check
             .iter()
-            .map(|p| Ok(s.try_stat(p)?.is_some()))
-            .collect::<std::io::Result<Vec<bool>>>()
+            .map(|p| {
+                Ok(s.try_stat(p)?
+                    .map(|i| i.id.mtime_ns.div_euclid(1_000_000_000)))
+            })
+            .collect::<std::io::Result<Vec<Option<i64>>>>()
     }) {
         Ok(v) => v,
         Err(e) => {
@@ -1444,28 +1542,62 @@ pub(super) fn upload(hwnd: HWND, paths: Vec<PathBuf>) {
             return;
         }
     };
-    let conflicts: Vec<String> = files
-        .iter()
-        .zip(&exists)
-        .filter(|(_, e)| **e)
-        .map(|((_, r), _)| yy_remote::display(r))
-        .collect();
+    // 新しいものだけ: 送り先の方が新しいか同じものは飛ばし、残りは確かめずに置き換える
+    let mut not_newer = 0usize;
+    let mut todo: Vec<(&PathBuf, &Vec<u8>, bool)> = Vec::new();
+    for ((local, rel), remote) in files.iter().zip(&exists) {
+        match remote {
+            Some(r) if options.newer_only => {
+                let l = std::fs::metadata(local).map_or(0, |m| xfer::mtime_of(&m) as i64);
+                if l <= *r {
+                    not_newer += 1;
+                } else {
+                    todo.push((local, rel, true));
+                }
+            }
+            Some(_) => todo.push((local, rel, true)),
+            None => todo.push((local, rel, false)),
+        }
+    }
+    let conflicts: Vec<String> = if options.newer_only {
+        Vec::new()
+    } else {
+        todo.iter()
+            .filter(|t| t.2)
+            .map(|t| yy_remote::display(t.1))
+            .collect()
+    };
     let Some(answer) = ask_conflict(hwnd, &conflicts) else {
         return;
     };
     let mut jobs = Vec::new();
     let mut errors = Vec::new();
-    for ((local, rel), exists) in files.iter().zip(&exists) {
-        if *exists && matches!(answer, Conflict::Skip) {
+    for (local, rel, exists) in todo {
+        if exists && !options.newer_only && matches!(answer, Conflict::Skip) {
             continue;
         }
         let remote = loc.child(rel).uri();
-        match xfer::upload_job(0, protocol, local, remote, *exists) {
+        match xfer::upload_job(0, protocol, local, remote, exists) {
             Ok(j) => jobs.push(j),
             Err(e) => errors.push(format!("{}: {e}", local.display())),
         }
     }
     enqueue(hwnd, jobs, errors);
+    note_skipped(filter.excluded, not_newer);
+}
+
+/// 転送の設定で飛ばしたものを知らせる（ステータスバー）。
+fn note_skipped(excluded: usize, not_newer: usize) {
+    let mut parts = Vec::new();
+    if excluded > 0 {
+        parts.push(format!("ファイルマスクで除いたもの {excluded} 件"));
+    }
+    if not_newer > 0 {
+        parts.push(format!("送り先の方が新しいか同じもの {not_newer} 件"));
+    }
+    if !parts.is_empty() {
+        super::set_status(&format!("転送しませんでした: {}", parts.join("、")));
+    }
 }
 
 /// 接続先のフォルダをたどる: 作るフォルダと、受け取るファイル（パス・相対パス・大きさ・更新日時）。
@@ -1476,6 +1608,7 @@ fn walk_remote(
     path: &[u8],
     rel: &[u8],
     depth: usize,
+    filter: &mut Filter,
     dirs: &mut Vec<Vec<u8>>,
     files: &mut Vec<RemoteFile>,
 ) -> std::io::Result<()> {
@@ -1485,10 +1618,12 @@ fn walk_remote(
     }
     let mut entries = s.entries(path)?;
     entries.sort_by(|a, b| a.name.cmp(&b.name));
+    let here = yy_remote::display(path);
     for e in entries {
         if e.name == b"." || e.name == b".." {
             continue;
         }
+        let name = yy_remote::display(&e.name);
         let full = yy_remote::join_remote(path, &e.name);
         let child = yy_remote::join_remote(rel, &e.name);
         let attrs = if e.attrs.is_symlink() {
@@ -1502,8 +1637,16 @@ fn walk_remote(
             e.attrs
         };
         if attrs.is_dir() {
-            walk_remote(s, &full, &child, depth + 1, dirs, files)?;
-        } else {
+            if filter.dir(&name, &here, false) {
+                walk_remote(s, &full, &child, depth + 1, filter, dirs, files)?;
+            }
+        } else if filter.file(
+            &name,
+            &here,
+            attrs.size.unwrap_or(0),
+            attrs.mtime.map_or(0, i64::from),
+            false,
+        ) {
             files.push((
                 full,
                 child,
@@ -1569,21 +1712,34 @@ fn download_items(
         return;
     }
     let base = loc.path.clone();
+    let options = super::xferopts::current();
+    let mask = options.mask.clone();
     let listed = super::remote_op(
         &loc.target,
         "受け取るものを調べています…（Esc で中止）",
         move |s: &dyn RemoteFs| {
             let mut dirs = Vec::new();
             let mut files = Vec::new();
+            let here = yy_remote::display(&base);
+            let mut filter = Filter::new(mask.clone(), here.clone());
             for (name, attrs) in &items {
+                let n = yy_remote::display(name);
                 let full = yy_remote::join_remote(&base, name);
                 let attrs = match attrs {
                     Some(a) if !a.is_symlink() => a.clone(),
                     _ => s.attrs(&full)?,
                 };
                 if attrs.is_dir() {
-                    walk_remote(s, &full, name, 0, &mut dirs, &mut files)?;
-                } else {
+                    if filter.dir(&n, &here, false) {
+                        walk_remote(s, &full, name, 0, &mut filter, &mut dirs, &mut files)?;
+                    }
+                } else if filter.file(
+                    &n,
+                    &here,
+                    attrs.size.unwrap_or(0),
+                    attrs.mtime.map_or(0, i64::from),
+                    false,
+                ) {
                     files.push((
                         full,
                         name.clone(),
@@ -1592,10 +1748,10 @@ fn download_items(
                     ));
                 }
             }
-            Ok((dirs, files))
+            Ok((dirs, files, filter.excluded))
         },
     );
-    let (dirs, files) = match listed {
+    let (dirs, files, excluded) = match listed {
         Ok(v) => v,
         Err(e) => {
             error_box(hwnd, &format!("受け取るものを調べられませんでした。\n{e}"));
@@ -1623,19 +1779,40 @@ fn download_items(
             return;
         }
     }
-    let conflicts: Vec<String> = files
+    // 新しいものだけ: 手元の方が新しいか同じものは飛ばし、残りは確かめずに置き換える
+    let mut not_newer = 0usize;
+    let files: Vec<&RemoteFile> = files
         .iter()
-        .filter(|f| local_of(&f.1).exists())
-        .map(|f| local_of(&f.1).display().to_string())
+        .filter(|f| {
+            if !options.newer_only {
+                return true;
+            }
+            match std::fs::metadata(local_of(&f.1)) {
+                Ok(m) if xfer::mtime_of(&m) >= f.3 => {
+                    not_newer += 1;
+                    false
+                }
+                _ => true,
+            }
+        })
         .collect();
+    let conflicts: Vec<String> = if options.newer_only {
+        Vec::new()
+    } else {
+        files
+            .iter()
+            .filter(|f| local_of(&f.1).exists())
+            .map(|f| local_of(&f.1).display().to_string())
+            .collect()
+    };
     let Some(answer) = ask_conflict(hwnd, &conflicts) else {
         return;
     };
     let mut jobs = Vec::new();
-    for (full, rel, size, mtime) in &files {
+    for (full, rel, size, mtime) in files {
         let local = local_of(rel);
         let exists = local.exists();
-        if exists && matches!(answer, Conflict::Skip) {
+        if exists && !options.newer_only && matches!(answer, Conflict::Skip) {
             continue;
         }
         let mut uri = loc.uri();
@@ -1645,6 +1822,7 @@ fn download_items(
         ));
     }
     enqueue(hwnd, jobs, Vec::new());
+    note_skipped(excluded, not_newer);
 }
 
 /// Windows のファイル名に使えない文字を置き換える。
@@ -1768,10 +1946,21 @@ mod tests {
         std::fs::write(dir.join("top").join("a.txt"), b"a").unwrap();
         std::fs::write(dir.join("top").join("sub").join("b.txt"), b"b").unwrap();
         let (mut dirs, mut files) = (Vec::new(), Vec::new());
-        walk_local(&dir.join("top"), b"top", 0, &mut dirs, &mut files);
+        let base = slashed(&dir);
+        let mut all = Filter::new(FileMask::all(), base.clone());
+        walk_local(&dir.join("top"), b"top", 0, &mut all, &mut dirs, &mut files);
         assert_eq!(dirs, vec![b"top".to_vec(), b"top/sub".to_vec()]);
         let rel: Vec<&[u8]> = files.iter().map(|(_, r)| r.as_slice()).collect();
         assert_eq!(rel, vec![&b"top/a.txt"[..], &b"top/sub/b.txt"[..]]);
+        // 転送の設定のマスク: 除くフォルダの中は辿らず、合わないファイルは数える
+        std::fs::write(dir.join("top").join("c.log"), b"c").unwrap();
+        let (mut dirs, mut files) = (Vec::new(), Vec::new());
+        let mut f = Filter::new(FileMask::parse("*.txt|sub/").unwrap(), base);
+        walk_local(&dir.join("top"), b"top", 0, &mut f, &mut dirs, &mut files);
+        assert_eq!(dirs, vec![b"top".to_vec()]);
+        let rel: Vec<&[u8]> = files.iter().map(|(_, r)| r.as_slice()).collect();
+        assert_eq!(rel, vec![&b"top/a.txt"[..]]);
+        assert_eq!(f.excluded, 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -15,6 +15,7 @@ pub use console::run_sftp_console;
 mod props;
 mod queue;
 mod syncui;
+mod xferopts;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -830,6 +831,11 @@ fn create_menu() -> Result<HMENU> {
             xfer,
             syncui::ID_SYNC,
             w!("同期(&Y)...（手元のフォルダと比べて合わせる）"),
+        )?;
+        item(
+            xfer,
+            xferopts::ID_XFER_OPTIONS,
+            w!("転送の設定(&O)...（ファイルマスク・新しいものだけ）"),
         )?;
         sep(xfer)?;
         item(xfer, ID_PROTO_SFTP, w!("SFTP で転送する"))?;
@@ -1772,6 +1778,10 @@ fn command(hwnd: HWND, id: u16) {
     }
     if id == syncui::ID_SYNC {
         syncui::run(hwnd);
+        return;
+    }
+    if id == xferopts::ID_XFER_OPTIONS {
+        xferopts::run(hwnd);
         return;
     }
     if id == findui::ID_FIND {
