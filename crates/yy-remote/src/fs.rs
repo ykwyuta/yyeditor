@@ -6,7 +6,8 @@
 use std::io;
 
 use crate::Session;
-use crate::sftp::{Attrs, Entry, Sftp};
+use crate::ops::{Details, HashAlg, Owner, Space, hex, unsupported};
+use crate::sftp::{Attrs, Entry, Sftp, open};
 use yy_proto::{DirEntry, FileId, FileInfo, FileKind};
 
 /// 接続先のファイル操作。パスは接続先のバイト列のまま。
@@ -32,6 +33,43 @@ pub trait RemoteFs: Send + Sync {
         Ok(None)
     }
     fn is_closed(&self) -> bool;
+
+    /// プロパティの情報（シンボリックリンクはリンクそのもの）
+    fn details(&self, _path: &[u8]) -> io::Result<Details> {
+        Err(unsupported("プロパティの表示", self.kind()))
+    }
+    /// 権限を変える（`0o7777` の範囲）
+    fn set_mode(&self, _path: &[u8], _mode: u32) -> io::Result<()> {
+        Err(unsupported("権限の変更", self.kind()))
+    }
+    /// 更新日時を変える（UNIX 時刻の秒。アクセス日時は変えない）
+    fn set_mtime(&self, _path: &[u8], _mtime: i64) -> io::Result<()> {
+        Err(unsupported("更新日時の変更", self.kind()))
+    }
+    /// 所有者・グループを変える
+    fn set_owner(&self, _path: &[u8], _owner: &Owner) -> io::Result<()> {
+        Err(unsupported("所有者の変更", self.kind()))
+    }
+    /// シンボリックリンク `link` を作り、`target` を指させる（`link` が既にあればエラー）
+    fn symlink(&self, _target: &[u8], _link: &[u8]) -> io::Result<()> {
+        Err(unsupported("シンボリックリンクの作成", self.kind()))
+    }
+    /// シンボリックリンクの指す先
+    fn read_link(&self, _path: &[u8]) -> io::Result<Vec<u8>> {
+        Err(unsupported("リンク先の読み出し", self.kind()))
+    }
+    /// 接続先の中で複製する（フォルダは中身ごと。リンクはリンクとして。`to` が既にあればエラー）
+    fn copy(&self, _from: &[u8], _to: &[u8]) -> io::Result<()> {
+        Err(unsupported("接続先の中での複製", self.kind()))
+    }
+    /// ファイルのハッシュ（16 進の小文字）
+    fn checksum(&self, _path: &[u8], _alg: HashAlg) -> io::Result<String> {
+        Err(unsupported("ハッシュの計算", self.kind()))
+    }
+    /// `path` のあるファイルシステムの容量
+    fn space(&self, _path: &[u8]) -> io::Result<Space> {
+        Err(unsupported("容量の表示", self.kind()))
+    }
 
     /// `~` で始まるパス・相対パスをホームからのパスにする。
     fn expand_home(&self, path: &[u8]) -> Vec<u8> {
@@ -244,6 +282,246 @@ impl RemoteFs for SftpFs {
     fn is_closed(&self) -> bool {
         self.sftp.is_closed()
     }
+    fn details(&self, path: &[u8]) -> io::Result<Details> {
+        let a = self.sftp.lstat(path)?;
+        let (mut owner, mut group) = (String::new(), String::new());
+        if let (Some(u), Some(g)) = (a.uid, a.gid)
+            && self.sftp.has_extension("users-groups-by-id@openssh.com")
+            && let Ok((us, gs)) = self.sftp.names_by_id(&[u], &[g])
+        {
+            owner = us.into_iter().next().unwrap_or_default();
+            group = gs.into_iter().next().unwrap_or_default();
+        }
+        let link_target = if a.is_symlink() {
+            self.sftp.readlink(path).ok()
+        } else {
+            None
+        };
+        Ok(Details {
+            mode: a.permissions.unwrap_or(0),
+            uid: a.uid,
+            gid: a.gid,
+            owner,
+            group,
+            size: a.size.unwrap_or(0),
+            mtime: a.mtime.map(i64::from),
+            atime: a.atime.map(i64::from),
+            link_target,
+        })
+    }
+    fn set_mode(&self, path: &[u8], mode: u32) -> io::Result<()> {
+        self.sftp.setstat(
+            path,
+            &Attrs {
+                permissions: Some(mode & 0o7777),
+                ..Attrs::default()
+            },
+        )
+    }
+    fn set_mtime(&self, path: &[u8], mtime: i64) -> io::Result<()> {
+        // SFTP v3 は 2 つの日時を一緒に送る（アクセス日時は今のまま）
+        let a = self.sftp.stat(path)?;
+        let mtime = u32::try_from(mtime).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "SFTP で設定できる日時は 1970〜2106 年です",
+            )
+        })?;
+        self.sftp.setstat(
+            path,
+            &Attrs {
+                atime: Some(a.atime.unwrap_or(mtime)),
+                mtime: Some(mtime),
+                ..Attrs::default()
+            },
+        )
+    }
+    fn set_owner(&self, path: &[u8], owner: &Owner) -> io::Result<()> {
+        // SFTP v3 は番号で、所有者とグループを一緒に送る
+        let number = |v: &Option<String>, what: &str| -> io::Result<Option<u32>> {
+            match v.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                None => Ok(None),
+                Some(s) => s.parse().map(Some).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("SFTP では{what}を番号で指定します（{s}）"),
+                    )
+                }),
+            }
+        };
+        let (u, g) = (
+            number(&owner.owner, "所有者")?,
+            number(&owner.group, "グループ")?,
+        );
+        if u.is_none() && g.is_none() {
+            return Ok(());
+        }
+        let a = self.sftp.lstat(path)?;
+        let (Some(uid), Some(gid)) = (u.or(a.uid), g.or(a.gid)) else {
+            return Err(io::Error::other("接続先が所有者の番号を返しません"));
+        };
+        self.sftp.lsetstat(
+            path,
+            &Attrs {
+                uid: Some(uid),
+                gid: Some(gid),
+                ..Attrs::default()
+            },
+        )
+    }
+    fn symlink(&self, target: &[u8], link: &[u8]) -> io::Result<()> {
+        self.sftp.symlink(target, link)
+    }
+    fn read_link(&self, path: &[u8]) -> io::Result<Vec<u8>> {
+        self.sftp.readlink(path)
+    }
+    fn copy(&self, from: &[u8], to: &[u8]) -> io::Result<()> {
+        if self.sftp.lstat(to).is_ok() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{} は既にあります", crate::display(to)),
+            ));
+        }
+        if to.starts_with(from) && to.get(from.len()) == Some(&b'/') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "フォルダをその中に複製できません",
+            ));
+        }
+        sftp_copy(&self.sftp, from, to)
+    }
+    fn checksum(&self, path: &[u8], alg: HashAlg) -> io::Result<String> {
+        if self.sftp.has_extension("check-file-name") {
+            let (got, hash) = self.sftp.check_file(path, alg.sftp_name())?;
+            if got.eq_ignore_ascii_case(alg.sftp_name()) {
+                return Ok(hex(&hash));
+            }
+        }
+        // 拡張がなければ読んで手元で計算する
+        sftp_digest(&self.sftp, path, alg)
+    }
+    fn space(&self, path: &[u8]) -> io::Result<Space> {
+        let v = self.sftp.statvfs(path)?;
+        Ok(Space {
+            total: v.total_bytes(),
+            available: v.available_bytes(),
+        })
+    }
+}
+
+/// SFTP で接続先の中に複製する（`copy-data` があれば接続先で写す）。
+fn sftp_copy(s: &Sftp, from: &[u8], to: &[u8]) -> io::Result<()> {
+    let a = s.lstat(from)?;
+    if a.is_symlink() {
+        return s.symlink(&s.readlink(from)?, to);
+    }
+    let keep = Attrs {
+        permissions: a.permissions.map(|p| p & 0o7777),
+        atime: a.atime,
+        mtime: a.mtime,
+        ..Attrs::default()
+    };
+    if a.is_dir() {
+        s.mkdir(to)?;
+        for e in s.read_dir(from)? {
+            sftp_copy(
+                s,
+                &crate::join_remote(from, &e.name),
+                &crate::join_remote(to, &e.name),
+            )?;
+        }
+        return s.setstat(to, &keep);
+    }
+    let src = s.open(from, open::READ, &Attrs::default())?;
+    let dst = match s.open(
+        to,
+        open::WRITE | open::CREATE | open::EXCLUSIVE,
+        &Attrs::default(),
+    ) {
+        Ok(h) => h,
+        Err(e) => {
+            let _ = s.close(&src);
+            return Err(e);
+        }
+    };
+    let r = if s.has_extension("copy-data") {
+        s.copy_data(&src, 0, 0, &dst, 0)
+    } else {
+        stream_copy(s, &src, &dst)
+    };
+    let _ = s.close(&src);
+    let closed = s.close(&dst);
+    r?;
+    closed?;
+    s.setstat(to, &keep)
+}
+
+/// 読んで書く（応答を待たずに並べる）。
+fn stream_copy(s: &Sftp, src: &crate::sftp::Handle, dst: &crate::sftp::Handle) -> io::Result<()> {
+    let mut offset = 0u64;
+    loop {
+        let data = s.send_read(src, offset, crate::sftp::CHUNK)?.wait()?;
+        if data.is_empty() {
+            return Ok(());
+        }
+        s.send_write(dst, offset, &data)?.wait()?;
+        offset += data.len() as u64;
+    }
+}
+
+/// SFTP で読んでハッシュを計算する（MD5 は対応しない）。
+fn sftp_digest(s: &Sftp, path: &[u8], alg: HashAlg) -> io::Result<String> {
+    use sha2::Digest;
+    enum H {
+        Sha256(sha2::Sha256),
+        Sha1(sha1::Sha1),
+    }
+    let mut h = match alg {
+        HashAlg::Sha256 => H::Sha256(sha2::Sha256::new()),
+        HashAlg::Sha1 => H::Sha1(sha1::Sha1::new()),
+        HashAlg::Md5 => return Err(unsupported("MD5 の計算", "SFTP（check-file 拡張なし）")),
+    };
+    let f = s.open(path, open::READ, &Attrs::default())?;
+    let mut offset = 0u64;
+    let r = (|| loop {
+        // 先に WINDOW 個の読み出しを並べる
+        let pending: Vec<_> = (0..crate::sftp::WINDOW as u64)
+            .map(|i| {
+                s.send_read(
+                    &f,
+                    offset + i * u64::from(crate::sftp::CHUNK),
+                    crate::sftp::CHUNK,
+                )
+            })
+            .collect::<io::Result<_>>()?;
+        // 短い応答のあとは位置がずれるので、残りは捨ててその位置から並べ直す（空の応答が終わり）
+        let (mut stop, mut eof) = (false, false);
+        for p in pending {
+            let data = p.wait()?;
+            if stop {
+                continue;
+            }
+            if data.is_empty() {
+                (stop, eof) = (true, true);
+                continue;
+            }
+            match &mut h {
+                H::Sha256(x) => x.update(&data),
+                H::Sha1(x) => x.update(&data),
+            }
+            offset += data.len() as u64;
+            stop = (data.len() as u32) < crate::sftp::CHUNK;
+        }
+        if eof {
+            return Ok::<(), io::Error>(());
+        }
+    })();
+    let _ = s.close(&f);
+    r?;
+    Ok(match h {
+        H::Sha256(x) => hex(&x.finalize()),
+        H::Sha1(x) => hex(&x.finalize()),
+    })
 }
 
 #[cfg(all(test, unix))]

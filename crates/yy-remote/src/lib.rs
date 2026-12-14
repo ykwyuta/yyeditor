@@ -17,6 +17,7 @@ pub mod listing;
 pub mod local;
 pub mod log;
 pub mod multiplex;
+pub mod ops;
 pub mod policy;
 pub mod proxy;
 pub mod rpc;
