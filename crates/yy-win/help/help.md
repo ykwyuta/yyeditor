@@ -487,7 +487,7 @@ terminal_session_prefix = "yyterm-" # 有効にする場合は必須
   - 引数は空白で区切り、空白を含むものは `"` で囲みます（`""` で `"` 1 文字）。`#` で始まる行は注釈です。
     名前の最後の部分に `*`・`?` を書くと、合うものすべてが対象です。
   - `open sftp://ユーザー@ホスト[:ポート]/パス`（`scp://` なら SCP、`ssh://` や `ユーザー@ホスト` は設定の方式）、
-    `close`、`exit`、`echo`、`option batch abort|continue`、`pwd`・`cd`・`ls [マスク]`、手元の `lpwd`・`lcd`・`lls`。
+    `close`、`exit`、`echo`、`option batch abort|continue`、`option speed KiB/秒|unlimited`、`pwd`・`cd`・`ls [マスク]`、手元の `lpwd`・`lcd`・`lls`。
   - `get [-delete] [-neweronly] 接続先… [手元]`・`put [-delete] [-neweronly] 手元… [接続先]`: フォルダは中身ごと。
     宛先の末尾が `\`・`/` か既にあるフォルダならその中へ、1 件なら名前を変えて保存します。`-delete` は送った後に
     元を消し、`-neweronly` は宛先の方が新しいか同じなら送りません。転送はレジュームでき、切れたら接続し直して続けます。
@@ -516,6 +516,8 @@ terminal_session_prefix = "yyterm-" # 有効にする場合は必須
   `%APPDATA%\yyeditor\logs\transfer.log` に残します。
 - **SFTP と SCP**: 転送メニューで切り替えます（既定は設定の `protocol`）。SFTP が使えない接続先では SCP に
   します。SCP のアップロードは区切り（`scp_chunk_mb`）ごとに送ってつなげるので、切断で失うのは多くても 1 区切りです。
+  回線を使い切らないように、設定の `speed_limit_kb` で転送の速度の上限（KiB/秒）を決められます（yysftpcmd は
+  `option speed 512` でも変えられます）。
 - ファイルはエディタ（yyeditor）、フォルダはターミナル（yyterm）で開けます（ファイル メニュー・右クリック）。
 - **エディタ・ターミナルのワークスペース**: 左のツリーの先頭に、yyeditor と yyterm が最後に使ったワークスペース
   （「エディタのワークスペース（名前）」「ターミナルのワークスペース」）を並べ、開くとそのワークスペースの
@@ -1571,6 +1573,7 @@ use_agent = false             # リモートのフォルダの一覧に接続先
 protocol = "sftp"             # 転送の方式（"sftp" か "scp"）
 retries = 10                  # 進みがないまま再接続してよい回数
 scp_chunk_mb = 32             # SCP のアップロードで 1 回に送る量（MiB）
+speed_limit_kb = 0            # 転送の速度の上限（KiB/秒、転送 1 件ごと。0 なら制限しない）
 show_hidden = false           # 名前が . で始まるファイルも表示する
 download_dir = ""             # ダウンロードの既定の保存先（空なら「ダウンロード」フォルダ）
 use_agent = false             # 接続先にエージェントを置いて使う（一覧と SHA-256 の照合）

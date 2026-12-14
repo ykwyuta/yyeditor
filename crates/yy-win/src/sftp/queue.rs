@@ -55,6 +55,8 @@ struct Work {
     transport: Option<Arc<dyn Transport>>,
     retry: xfer::Retry,
     scp_chunk: u64,
+    /// 速度の上限（バイト/秒。0 なら制限しない）
+    speed_limit: u64,
     /// 送り終えた内容を接続先のエージェントで SHA-256 を計算して照合する（エージェントを使うとき）
     hasher: Option<crate::remote::BackgroundHasher>,
 }
@@ -704,6 +706,7 @@ impl Queue {
             transport,
             retry,
             scp_chunk: u64::from(cfg.scp_chunk_mb.max(1)) << 20,
+            speed_limit: cfg.speed_limit_kb.saturating_mul(1024),
             hasher: (e.job.protocol != Protocol::Scp && crate::remote::agent_for(&target))
                 .then(|| crate::remote::background_hasher(&target)),
         };
@@ -806,6 +809,7 @@ impl Queue {
                 connect: None,
                 retry: xfer::Retry::default(),
                 scp_chunk: 0,
+                speed_limit: 0,
                 hasher: None,
             };
             if let Some(tx) = &self.tx {
@@ -947,6 +951,7 @@ fn worker(
                 scp_chunk: w.scp_chunk,
                 transport: used.clone(),
                 hasher: w.hasher.as_deref().map(|h| h as &xfer::Hasher),
+                speed_limit: w.speed_limit,
             };
             // 転送の中の思わぬ失敗（panic）で作業スレッドが止まらないようにする。ジャーナルは
             // 確かな位置までしか進めていないので、その転送も後で再開できる

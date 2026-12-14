@@ -144,6 +144,8 @@ pub struct Script<'a> {
     interactive: bool,
     /// SCP のアップロードで 1 回に送る量
     pub scp_chunk: u64,
+    /// 速度の上限（バイト/秒。0 なら制限しない。`option speed`）
+    pub speed_limit: u64,
 }
 
 impl<'a> Script<'a> {
@@ -158,6 +160,7 @@ impl<'a> Script<'a> {
             failed: false,
             interactive: false,
             scp_chunk: 32 << 20,
+            speed_limit: 0,
         }
     }
 
@@ -603,6 +606,16 @@ impl<'a> Script<'a> {
                 "abort" | "on" | "off" => self.keep_going = false,
                 _ => return Err(err("option batch は abort か continue です")),
             },
+            // 速度の上限（KiB/秒。0・unlimited なら制限しない）
+            "speed" => {
+                self.speed_limit = match v.as_str() {
+                    "" | "0" | "unlimited" => 0,
+                    n => n
+                        .parse::<u64>()
+                        .map_err(|_| err("option speed は KiB/秒の数か unlimited です"))?
+                        .saturating_mul(1024),
+                };
+            }
             // 確かめる問い合わせはスクリプトでは出さない
             "confirm" | "echo" | "failonnomatch" | "reconnecttime" => {}
             other => return Err(err(format!("option {other} は使えません"))),
@@ -701,6 +714,7 @@ impl<'a> Script<'a> {
             scp_chunk: self.scp_chunk,
             transport: Some(c.transport.clone()),
             hasher: None,
+            speed_limit: self.speed_limit,
         };
         xfer::run(&mut job, &mut cx);
         match job.state {

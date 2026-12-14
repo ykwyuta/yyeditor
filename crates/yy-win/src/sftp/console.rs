@@ -233,6 +233,7 @@ pub fn run_sftp_console(
     let mut stdout = io::stdout();
     let mut script = Script::new(&opener, &mut stdout);
     script.scp_chunk = u64::from(config.transfer.scp_chunk_mb.max(1)) << 20;
+    script.speed_limit = config.transfer.speed_limit_kb.saturating_mul(1024);
     let code = match lines {
         Some(lines) => script.run_lines(lines),
         None => {
