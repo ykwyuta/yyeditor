@@ -57,11 +57,30 @@ SFTPサーバーのカスタムコマンドにもこの入口を使える。通�
 端末のPTYつきshell、tmux/screen、forwardingは既存経路を維持する。
 PTY必須の接続先選択メニューの自動化やSecureCube固有プロトコルの推定は行わない。
 
+`shell_session` はWinSCPのSCP（`TSCPFileSystem`）と同じく、PTYなしshellチャネルを1本だけ開き、
+すべてのコマンドをその中で順に実行する（`yy_remote::shellsession::SessionTransport`）。
+yy-sshの接続はこの設定のとき、SshTransportを包んだSessionTransportを返す。シェルは最初のexecで開く。
+
+- 開始: `sh -c 'stty raw -echo 2>/dev/null; printf ... YYSTART <token>'` を送り、印までのバナーを捨てる。
+- コマンド: `sh -c '<開始の印>; ( <command> ; ) [</dev/null] 2>$tmp; <終わりの印>:<終了コード>:<stderrの長さ>; cat $tmp'`。
+  印はprintfの引数を分けて組み立てるので、PTYのエコーとは一致しない。`scp`以外はstdinを`/dev/null`にする。
+- 読み出し: 印の書き始めかもしれない末尾だけを保留し、それ以外は即座に渡す（SCPの応答待ちを止めない）。
+- `scp -t`は`E`行で終える（OpenSSHのsinkは最上位の`E`で終了する）。EOFとチャネルのcloseに依存しない。
+- 実行は1つずつ（Condvar）。Processを途中で捨てた場合は終わりの印まで最大8MiB／30秒読み捨て、
+  読み切れなければシェルを閉じて`is_closed()`を真にする。xferは通常の切断として再接続・レジュームする。
+- policyは`shell_session`のホストを常にSCP・エージェントなしにする（yysftp・yyeditor・yytermで共通）。
+- yytermの端末は`remote::terminal_transport`で、`shell_session`のホストだけ別のSSH接続を開く
+  （ファイル操作のshellとPTYを同じ接続のチャネル2本にしない）。
+
 ## 回帰検証
 
 - yy-config: 別ファイル保存、legacy上書き・削除、同時更新、失敗時の設定保持。
 - yy-win: 実ネイティブダイアログで6カテゴリを巡回し、L/R/D転送・tmux・ProxyJumpを保持。
 - yy-ssh: 実SSHソケット、多段認証、トンネル、カスタムサブシステム、バナー付きshell／全バイト値。
+  `tests/shell_gateway.rs`（Unix）はexec・subsystem・PTYを拒否し、チャネルを1本に限り、EOFを中継しない
+  模擬ゲートウェイの先の実`sh`・`scp`で、`shell_session`の一覧・名前変更・削除・SCP送受信を確かめる。
+- yy-remote（Unix）: `shellsession`の単体試験（stderr・終了コード・大きな出力・中止後の読み捨て・エコー・
+  対話メニューの時間切れ）、同じ模擬ゲートウェイでのSCP転送の切断・レジューム（`xfer::tests`）。
 - yy-remote（Unix）: 実scp／sftp-serverでエディタ読み書き、競合・キャンセル・リンク拒否・一時ファイル回収。
 
 SecureCube Access Check／Essential実機への接続は未検証。仕様差と残作業は

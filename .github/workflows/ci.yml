@@ -65,7 +65,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends openssh-client openssh-sftp-server python3 tmux screen
-          cargo test -p yy-proto -p yy-agent -p yy-remote
+          cargo test -p yy-proto -p yy-agent -p yy-remote -p yy-ssh
       - uses: actions/upload-artifact@v4
         with:
           name: yy-agent-${{ matrix.arch }}-linux

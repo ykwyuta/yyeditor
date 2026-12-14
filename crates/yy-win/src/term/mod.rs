@@ -947,7 +947,7 @@ fn open_tab_request(
             if !crate::remote::available() {
                 Err("この yyterm には SSH の機能が組み込まれていません。".to_owned())
             } else {
-                match crate::remote::transport(target, &set_status) {
+                match crate::remote::terminal_transport(target, &set_status) {
                     Ok(t) => {
                         // フォルダを指定したときは、そこでログインシェルを起動する
                         let command = dir.as_ref().map(|d| {

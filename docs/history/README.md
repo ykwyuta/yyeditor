@@ -10,6 +10,7 @@
 - [CI失敗の分析](ci-failure-analysis.md): 過去の原因と対策の根拠。継続的な作業ルールは[AGENTS.md](../../AGENTS.md)。
 - [yydbmanagerの検討中の項目](yydbmanager-roadmap.md)。
 - [Pure Rust化できる依存関係の調査（2026-10-29）](pure-rust-dependency-audit-2026-10-29.md): 4ワークスペースのネイティブ依存、既存実装への置換、独自アダプターの候補。
+- [yysftpのシェル1本方式（2026-12-14）](verification/yysftp-shell-session-2026-12-14.md): WinSCPのSCPと同じくshellチャネル1本で一覧・SCPを行う方式と、exec拒否・チャネル1本・EOF非中継の模擬ゲートウェイでの確認。
 - [BLAKE3のPure Rust化検証（2026-10-29）](verification/blake3-pure-2026-10-29.md): バックエンド間のハッシュ互換性とCコンパイラーなしのビルド確認。
 - [証明書署名のPure Rust化（2026-10-29）](verification/certificate-pure-rust-2026-10-29.md): rcgenの署名をRustCryptoへ移行し、ブラウザー・3270の証明書を共通化。
 - [SSH暗号のPure Rust化（2026-10-29）](verification/ssh-pure-rust-2026-10-29.md): RustCryptoによるパケット暗号、ringとの照合、OpenSSHとの再鍵交換・転送試験。

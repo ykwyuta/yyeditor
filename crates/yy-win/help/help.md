@@ -520,7 +520,29 @@ keyboard_interactive_auth = true
 exec_via_shell = true
 ```
 
-`exec_via_shell = true` は、PTYなしのSSH shell要求から `sh -c` で各コマンドを開始します。
+**シェル1本方式（WinSCPのSCPと同じ）**: `shell_session = true`（SSH接続先管理の「SFTP・SCP／一覧・ポート転送」→「シェル1本で一覧・SCP（WinSCP方式）」）は、
+PTYなしのshellチャネルを1本だけ開き、その中で一覧・ファイル操作・SCP転送のコマンドを順に実行します。
+exec・subsystemを拒否するゲートウェイ、1つの接続でチャネルを1本しか開かせないゲートウェイ、
+手元からのEOFを中継しないゲートウェイでも、WinSCPのSCPで転送できる環境なら同じ経路で転送できます。
+この設定のホストは転送方式をSCP、エージェントなしとして扱います（yysftp・yyeditor・yytermで共通）。
+バナー・案内は開始の印まで読み飛ばし、各コマンドは `sh -c` で包んで終わりの印と終了コードで区切ります。
+ゲートウェイがPTYを付けた場合は `stty raw -echo` で素通しにし、送った行のエコーは印と一致しないため無視します。
+SCPの送信は`E`行で終えるのでEOFを必要としません。中止した転送は印まで読み捨て、読み切れなければ接続し直します。
+シェルは最初の一覧・転送で開きます。yytermの端末はこの設定のホストでは別の接続で開くため
+（WinSCPがPuTTYを別の接続で開くのと同じ）、チャネルを1本に限るゲートウェイでも端末とファイル操作を同時に使えます。
+認証（パスワード・ワンタイムパスワード）は接続ごとに求められます。
+接続先選択などの対話メニューが表示される環境では、開始の印が届かず時間切れになります（自動操作はしません）。
+
+```toml
+[remote.host.gateway-scp]
+hostname = "gateway.example.com"
+user = "案内された転送用ログイン名"
+[remote.host.gateway-scp.ssh]
+shell_session = true
+```
+
+`exec_via_shell = true` は、PTYなしのSSH shell要求から `sh -c` で各コマンドを開始します（コマンドごとに新しいチャネルを開き、終わりをEOFで知らせる方式）。
+上記の制限があるゲートウェイでは `shell_session` を使ってください。
 開始前のバナーは境界マーカーまで読み飛ばし、その後はバイナリを変更せず渡します。
 PTY必須の対話メニューへの自動回答や、製品固有の接続先選択プロトコルは実装していません。
 通常のexec要求が使えるホストはfalseのままにします。
@@ -554,7 +576,7 @@ SSHGW／特権アクセス管理製品には、SSHトンネルを通す方式と
 
 標準版の[公式カタログ](https://www.nri-secure.co.jp/hubfs/NRIS/PDF/ac_pamphlet_jp.pdf)はSFTP・SCPを掲載しています。一方、[Essentialの公式FAQ](https://www.nri-secure.co.jp/service/solution/access-check-essential)の中継プロトコルはSSH・RDP・SCPで、SFTPは掲載されていません。SCPで利用する環境では、ホスト別の転送方式にSCPを指定してください。専用エージェントとSFTPは要求しません。転送メニューからSCPを選ぶこともできます。SCP選択時は既存の一覧用接続を作り直します。
 
-SCPの一覧・ファイル操作には、中継先でPTYなしのexec要求、または上述のPTYなしshell要求を受け付けるPOSIXシェルとGNU `find`、`stat`、`realpath`、`mkdir`、`mv`、`rm`、`rmdir`、転送には従来の`scp`、`wc`、`cat`、`tail`等が必要です。SFTPとエージェントは使いません。名前・メタデータはNUL区切りで取得し、空白や日本語を含む名前を扱います。これは[WinSCPのSCPが一覧等にUnixシェルを必要とする方式](https://winscp.net/eng/docs/requirements#scp_requirements)を参考にした実装です。SCPコマンドだけを許可し、一覧用コマンドやPTYなしexec／shellの両方を禁止する製品ポリシーでは、一覧付き画面を利用できません。SFTPへの自動切替やポリシーの迂回はしません。製品実機での互換性は未検証です。
+SCPの一覧・ファイル操作には、中継先でPTYなしのexec要求、または上述のPTYなしshell要求を受け付けるPOSIXシェルとGNU `find`、`stat`、`realpath`、`mkdir`、`mv`、`rm`、`rmdir`、転送には従来の`scp`、`wc`、`cat`、`tail`等が必要です。SFTPとエージェントは使いません。名前・メタデータはNUL区切りで取得し、空白や日本語を含む名前を扱います。これは[WinSCPのSCPが一覧等にUnixシェルを必要とする方式](https://winscp.net/eng/docs/requirements#scp_requirements)を参考にした実装です。exec要求が拒否される、チャネルが1本に限られる、EOFが中継されない環境では[シェル1本方式](#ssh-sites)（`shell_session = true`）を指定してください。WinSCPのSCPと同じく1本のshellの中ですべてのコマンドを実行します。SCPコマンドだけを許可し、一覧用コマンドやPTYなしexec／shellの両方を禁止する製品ポリシーでは、一覧付き画面を利用できません。SFTPへの自動切替やポリシーの迂回はしません。製品実機での互換性は未検証です。
 
 **SSHトンネル方式**では、接続先とゲートウェイのホスト鍵・認証をそれぞれ確認します。内部ホスト名はゲートウェイ側で解決します。
 

@@ -91,6 +91,11 @@ fn upload_inner(
         }
         stdin.write_all(&[0])?;
         stdin.flush()?;
+        read_ack(&mut out, &what)?;
+        // 終わりを知らせる（`E` 行で scp -t は終わる。EOF を中継しないゲートウェイ・1 本のシェルの
+        // 方式でも終わるように。WinSCP と同じ）
+        stdin.write_all(b"E\n")?;
+        stdin.flush()?;
         read_ack(&mut out, &what)
     })();
     drop(stdin);

@@ -269,7 +269,7 @@ const LABELS: [&str; 36] = [
     "ディレクトリ一覧コマンド",
     "一覧形式",
     "ポート転送（;区切り）",
-    "",
+    "シェル1本で一覧・SCP（WinSCP方式）",
     "端末の永続セッション",
     "セッション名プレフィクス",
     "",
@@ -303,7 +303,7 @@ fn choices(field: usize) -> &'static [&'static str] {
         10 => &["", "false", "true"],
         15 => &["", "lines", "nul", "ls"],
         18 => &["none", "tmux", "screen"],
-        27..=29 | 34..=35 => &["false", "true"],
+        17 | 27..=29 | 34..=35 => &["false", "true"],
         _ => &[],
     }
 }
@@ -350,6 +350,7 @@ impl Draft {
         .into();
         values[10] = host.use_agent.map(|b| b.to_string()).unwrap_or_default();
         values[16] = host.forward.join(";");
+        values[17] = host.ssh.shell_session.to_string();
         values[18] = match host.terminal_multiplexer {
             TerminalMultiplexer::None => "none",
             TerminalMultiplexer::Tmux => "tmux",
@@ -450,6 +451,7 @@ impl Draft {
             (29, &mut h.ssh.password_auth),
             (34, &mut h.ssh.compression),
             (35, &mut h.ssh.exec_via_shell),
+            (17, &mut h.ssh.shell_session),
         ] {
             *target = v[index]
                 .parse()
@@ -676,6 +678,12 @@ mod tests {
             ..Default::default()
         };
         let draft = Draft::new("gateway".into(), host.clone(), true);
+        assert_eq!(draft.build().unwrap(), ("gateway".into(), host.clone()));
+        // シェル 1 本の方式（WinSCP の SCP と同じ）
+        let mut host = host;
+        host.ssh.shell_session = true;
+        let draft = Draft::new("gateway".into(), host.clone(), true);
+        assert_eq!(draft.values[17], "true");
         assert_eq!(draft.build().unwrap(), ("gateway".into(), host));
     }
 
@@ -691,6 +699,10 @@ mod tests {
             ],
             terminal_multiplexer: TerminalMultiplexer::Tmux,
             terminal_session_prefix: "work-".into(),
+            ssh: yy_config::SshSettings {
+                shell_session: true,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let mut draft = Draft::new("target".into(), host.clone(), true);

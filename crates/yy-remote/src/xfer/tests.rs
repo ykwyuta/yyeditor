@@ -14,6 +14,9 @@ struct Faulty {
     inner: LocalTransport,
     budget: Arc<AtomicI64>,
     closed: Arc<AtomicBool>,
+    /// exec・サブシステムを拒否し、shell だけを 1 本許す（ゲートウェイの模擬）
+    shell_only: bool,
+    shells: AtomicI64,
 }
 
 struct LimitedWriter {
@@ -72,6 +75,8 @@ impl Faulty {
             inner: LocalTransport::new(),
             budget: Arc::new(AtomicI64::new(budget)),
             closed: Arc::new(AtomicBool::new(false)),
+            shell_only: false,
+            shells: AtomicI64::new(0),
         }
     }
 
@@ -101,10 +106,31 @@ impl Faulty {
 
 impl Transport for Faulty {
     fn exec(&self, command: &[u8]) -> io::Result<Process> {
+        if self.shell_only {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "（模擬）exec は拒否されます",
+            ));
+        }
         self.wrap(self.inner.exec(command))
     }
     fn subsystem(&self, name: &str) -> io::Result<Process> {
+        if self.shell_only {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "（模擬）subsystem は拒否されます",
+            ));
+        }
         self.wrap(self.inner.subsystem(name))
+    }
+    fn raw_shell(&self) -> io::Result<Process> {
+        if self.shells.fetch_add(1, Ordering::Relaxed) > 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "（模擬）チャネルは 1 本までです",
+            ));
+        }
+        self.wrap(self.inner.raw_shell())
     }
     fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Relaxed)
@@ -153,6 +179,8 @@ struct Harness {
     budgets: Mutex<Vec<i64>>,
     connections: AtomicI64,
     journal: Journal,
+    /// シェル 1 本の方式（[`crate::shellsession`]）で接続する
+    shell_session: bool,
 }
 
 impl Harness {
@@ -167,6 +195,7 @@ impl Harness {
             budgets: Mutex::new(budgets.to_vec()),
             connections: AtomicI64::new(0),
             journal: Journal::new(dir.join("journal")),
+            shell_session: false,
         }
     }
 
@@ -196,6 +225,14 @@ impl Harness {
             self.connections.fetch_add(1, Ordering::Relaxed);
             let mut b = self.budgets.lock().unwrap();
             let budget = if b.is_empty() { i64::MAX } else { b.remove(0) };
+            if self.shell_session {
+                let mut f = Faulty::new(budget);
+                f.shell_only = true;
+                return Ok(Arc::new(crate::shellsession::SessionTransport::new(
+                    Arc::new(f),
+                    Duration::from_secs(10),
+                )) as Arc<dyn Transport>);
+            }
             Ok(Arc::new(Faulty::new(budget)) as Arc<dyn Transport>)
         };
         let cancel = AtomicBool::new(false);
@@ -230,6 +267,10 @@ impl Harness {
 }
 
 fn upload(protocol: Protocol, size: usize, budgets: &[i64], chunk: u64) {
+    upload_via(protocol, size, budgets, chunk, false);
+}
+
+fn upload_via(protocol: Protocol, size: usize, budgets: &[i64], chunk: u64, shell_session: bool) {
     if !tools(protocol) {
         return;
     }
@@ -238,7 +279,8 @@ fn upload(protocol: Protocol, size: usize, budgets: &[i64], chunk: u64) {
     let content = data(size);
     std::fs::write(&src, &content).unwrap();
     let dst = dir.path().join("remote/sub/big.bin");
-    let h = Harness::new(dir.path(), budgets);
+    let mut h = Harness::new(dir.path(), budgets);
+    h.shell_session = shell_session;
     let mut job = upload_job(7, protocol, &src, uri(&dst), false).unwrap();
     h.run(&mut job, 5, chunk);
     assert_eq!(job.state, State::Done, "{}", h.dump());
@@ -270,6 +312,10 @@ fn scp_upload_resumes_after_disconnects() {
 }
 
 fn download(protocol: Protocol) {
+    download_via(protocol, false);
+}
+
+fn download_via(protocol: Protocol, shell_session: bool) {
     if !tools(protocol) {
         return;
     }
@@ -279,7 +325,8 @@ fn download(protocol: Protocol) {
     std::fs::write(&src, &content).unwrap();
     let meta = std::fs::metadata(&src).unwrap();
     let dst = dir.path().join("local/remote.bin");
-    let h = Harness::new(dir.path(), &[600_000, 800_000]);
+    let mut h = Harness::new(dir.path(), &[600_000, 800_000]);
+    h.shell_session = shell_session;
     let mut job = download_job(
         3,
         protocol,
@@ -298,6 +345,23 @@ fn download(protocol: Protocol) {
         "{}",
         h.dump()
     );
+}
+
+#[test]
+fn scp_upload_through_a_shell_only_gateway_resumes_after_disconnects() {
+    // exec・subsystem を拒否し、接続ごとに shell を 1 本だけ許すゲートウェイ（WinSCP の SCP と同じ方式）
+    upload_via(
+        Protocol::Scp,
+        3_000_000,
+        &[700_000, 900_000],
+        256 << 10,
+        true,
+    );
+}
+
+#[test]
+fn scp_download_through_a_shell_only_gateway_resumes_after_disconnects() {
+    download_via(Protocol::Scp, true);
 }
 
 #[test]

@@ -23,6 +23,7 @@ pub mod scp;
 pub mod session;
 pub mod sftp;
 pub mod shellfs;
+pub mod shellsession;
 pub mod ssh_config;
 pub mod transfer;
 pub mod uri;
@@ -62,6 +63,14 @@ pub trait Transport: Send + Sync {
     /// 設定された方法でSFTPを起動する。転送・一覧のすべてでこの入口を使う。
     fn sftp(&self) -> io::Result<Process> {
         self.subsystem("sftp")
+    }
+    /// PTY なしでログインシェルを開く（`shell` 要求。コマンドは標準入力に書く）。
+    /// [`shellsession::SessionTransport`] が、1 本のシェルの中でコマンドを順に実行するのに使う。
+    fn raw_shell(&self) -> io::Result<Process> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "この接続ではシェルを開けません",
+        ))
     }
     fn shell(&self, _term: &str, _size: (u16, u16), _command: Option<&[u8]>) -> io::Result<Shell> {
         Err(io::Error::new(
