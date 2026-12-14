@@ -40,6 +40,7 @@ mod remote;
 mod remotedlg;
 mod render;
 mod sftp;
+mod sftplink;
 mod sheet;
 mod sites;
 mod tabclose;
@@ -64,7 +65,7 @@ pub use explorer::{ExplorerApp, explorer_command};
 /// ファイル管理（yyfilemanager）を起動する
 pub use fm::run_filemanager;
 /// ファイル転送（yysftp）を起動する
-pub use sftp::{run_sftp, run_sftp_with};
+pub use sftp::{SftpArgs, run_sftp, run_sftp_args, run_sftp_with};
 /// スプレッドシート（yysheet）を起動する
 pub use sheet::run_sheet;
 /// ターミナル（yyterm）を起動する

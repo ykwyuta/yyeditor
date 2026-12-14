@@ -87,25 +87,23 @@ fn launch_editor(hwnd: HWND, target: &str, line: Option<u32>) -> bool {
     }
 }
 
-/// yysftp で接続先のフォルダを開く。
-pub(super) fn launch_sftp(hwnd: HWND, target: &Target, dir: &[u8]) -> bool {
-    let Some(exe) = sibling("yysftp.exe") else {
-        error_box(
-            hwnd,
-            "yysftp.exe が yyterm.exe と同じフォルダにありません。",
-        );
-        return false;
-    };
+/// yysftp で接続先のフォルダを開く（`is_dir` でなければ、そのフォルダを開いてファイルを選ぶ）。
+pub(super) fn launch_sftp(hwnd: HWND, target: &Target, path: &[u8], is_dir: bool) -> bool {
     let uri = RemoteUri {
         user: target.user.clone(),
         host: target.host.clone(),
         port: target.port,
-        path: dir.to_vec(),
+        path: path.to_vec(),
     };
-    match std::process::Command::new(exe).arg(uri.to_string()).spawn() {
-        Ok(_) => true,
+    let what = if is_dir {
+        crate::sftplink::SftpOpen::Folder(uri)
+    } else {
+        crate::sftplink::SftpOpen::File(uri)
+    };
+    match crate::sftplink::open(&what) {
+        Ok(()) => true,
         Err(e) => {
-            error_box(hwnd, &format!("yysftp を起動できませんでした。\n{e}"));
+            error_box(hwnd, &e);
             false
         }
     }
@@ -211,7 +209,7 @@ fn remote_exists(t: &dyn yy_remote::Transport, cands: &[Vec<u8>]) -> Option<(Vec
 /// ファイルのパスのリンクを開く（ファイルはエディタ、フォルダはエクスプローラー・yysftp）。
 pub(super) fn open_path(hwnd: HWND, path: &str, line: Option<u32>, ctx: &LinkContext) -> Opened {
     match &ctx.place {
-        Place::Remote { target, .. } => open_remote_path(hwnd, target, path, line, ctx),
+        Place::Remote { target, .. } => open_remote_path(hwnd, target, path, line, ctx, false),
         _ => {
             let message = match resolve_local(path, ctx) {
                 Some(p) if p.is_dir() => match crate::app::workspacemode::open_explorer(&p) {
@@ -244,12 +242,25 @@ pub(super) fn open_path(hwnd: HWND, path: &str, line: Option<u32>, ctx: &LinkCon
     }
 }
 
+/// 接続先のタブのファイル・フォルダのリンクを yysftp で開く（ファイルはそのフォルダを開いて選ぶ）。
+pub(super) fn sftp_path(hwnd: HWND, path: &str, ctx: &LinkContext) -> Opened {
+    match &ctx.place {
+        Place::Remote { target, .. } => open_remote_path(hwnd, target, path, None, ctx, true),
+        _ => Opened {
+            message: "yysftp で開けるのは接続先のファイル・フォルダです".into(),
+            home: None,
+        },
+    }
+}
+
+/// 接続先のパスを開く。フォルダは yysftp、ファイルはエディタ（`sftp` なら yysftp で選ぶ）。
 fn open_remote_path(
     hwnd: HWND,
     target: &Target,
     path: &str,
     line: Option<u32>,
     ctx: &LinkContext,
+    sftp: bool,
 ) -> Opened {
     let none = |message: String| Opened {
         message,
@@ -292,14 +303,14 @@ fn open_remote_path(
         v
     };
     let message = match remote_exists(t.as_ref(), &cands) {
-        Some((dir, true)) => {
-            if launch_sftp(hwnd, target, &dir) {
-                format!("yysftp で開きました: {}", String::from_utf8_lossy(&dir))
+        Some((found, is_dir)) if is_dir || sftp => {
+            if launch_sftp(hwnd, target, &found, is_dir) {
+                format!("yysftp で開きました: {}", String::from_utf8_lossy(&found))
             } else {
                 String::new()
             }
         }
-        Some((file, false)) => {
+        Some((file, _)) => {
             let uri = RemoteUri {
                 user: target.user.clone(),
                 host: target.host.clone(),
@@ -359,7 +370,7 @@ pub(super) fn sftp_here(hwnd: HWND, ctx: &LinkContext) -> Opened {
     };
     let home = ctx.home.clone().or_else(|| remote_home(t.as_ref()));
     let dir = remote_cwd(ctx, home.as_deref().unwrap_or(b"/"));
-    let message = if launch_sftp(hwnd, target, &dir) {
+    let message = if launch_sftp(hwnd, target, &dir, true) {
         format!(
             "yysftp で開きました: {}:{}",
             target,

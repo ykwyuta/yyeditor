@@ -83,6 +83,7 @@ const ID_BOOKMARK_TOGGLE: u16 = 114;
 const ID_OPEN_REMOTE: u16 = 115;
 const ID_SAVE_AS_REMOTE: u16 = 116;
 const ID_SAVE_AS_LOCAL: u16 = 117;
+const ID_OPEN_IN_SFTP: u16 = 130;
 const ID_GOTO: u16 = 201;
 const ID_ZOOM_IN: u16 = 202;
 const ID_ZOOM_OUT: u16 = 203;
@@ -553,6 +554,11 @@ fn create_menu() -> Result<(HMENU, HMENU, HMENU, HMENU)> {
             file,
             ID_SAVE_AS_LOCAL,
             w!("このパソコンに名前を付けて保存(&L)..."),
+        )?;
+        item(
+            file,
+            ID_OPEN_IN_SFTP,
+            w!("このファイルを yysftp で開く(&F)（リモート）"),
         )?;
         item(file, ID_CLOSE, w!("閉じる(&C)\tCtrl+W"))?;
         sep(file)?;
@@ -1530,6 +1536,13 @@ impl App {
                 MF_GRAYED
             };
             let _ = EnableMenuItem(menu, ID_BOOKMARK_TOGGLE as u32, MF_BYCOMMAND | enable);
+            // yysftp で開けるのはリモートのファイルだけ
+            let remote = path
+                .as_deref()
+                .and_then(|p| p.to_str())
+                .is_some_and(|p| yy_remote::RemoteUri::parse(p).is_some());
+            let enable = if remote { MF_ENABLED } else { MF_GRAYED };
+            let _ = EnableMenuItem(menu, ID_OPEN_IN_SFTP as u32, MF_BYCOMMAND | enable);
         }
         let flag = if self.rect_mode {
             MF_CHECKED
@@ -4964,6 +4977,16 @@ fn execute_command(hwnd: HWND, id: u16) {
             }
         }
         ID_BOOKMARK_TOGGLE => cmd_toggle_bookmark(hwnd),
+        ID_OPEN_IN_SFTP => {
+            let path = with_app(|a| a.doc.location()).flatten();
+            let r = match path {
+                Some(p) => crate::sftplink::open_path(&p, false),
+                None => Err("yysftp で開けるのはリモート（ssh://）のファイルです。".into()),
+            };
+            if let Err(e) = r {
+                error_box(hwnd, &e);
+            }
+        }
         ID_CODE_MODE => cmd_toggle_code(hwnd),
         ID_RECORD_MODE => cmd_toggle_record(hwnd),
         ID_OPEN_BINARY => {

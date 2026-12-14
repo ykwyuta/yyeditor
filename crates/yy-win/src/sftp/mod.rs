@@ -97,6 +97,7 @@ const ID_FOCUS_ADDRESS: u16 = 4225;
 const ID_DISCONNECT: u16 = 4226;
 const ID_OPEN_LOCAL: u16 = 4227;
 const ID_USE_AGENT: u16 = 4228;
+const ID_OPEN_WORKSPACE: u16 = 4229;
 
 /// ツールバーのボタン（番号, 文字）
 const BUTTONS: [(u16, &str); 8] = [
@@ -168,13 +169,114 @@ impl Item {
     }
 }
 
-/// ツリーの項目（接続先、またはフォルダ）。
+/// ツリーの項目の種類。
+#[derive(Clone)]
+enum NodeKind {
+    /// 接続先（`None`）またはそのフォルダ
+    Remote(Target, Option<Vec<u8>>),
+    /// エディタ・ターミナルのワークスペース（[`App::workspaces`] の番号）。リモートのフォルダを並べる
+    Workspace(usize),
+}
+
+/// ツリーの項目。
 struct Node {
-    target: Target,
-    /// フォルダ（接続先そのものは `None`）
-    path: Option<Vec<u8>>,
+    kind: NodeKind,
     item: HTREEITEM,
     loaded: bool,
+}
+
+impl Node {
+    /// 接続先そのものの項目か。
+    fn is_host_of(&self, target: &Target) -> bool {
+        matches!(&self.kind, NodeKind::Remote(t, None) if t.same(target))
+    }
+}
+
+/// ツリーに並べるワークスペース（エディタ・ターミナルが最後に使ったもの、開いたもの）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WorkspaceSource {
+    /// ツリーの表示
+    label: String,
+    /// ワークスペースのファイル（`*.yyworkspace`）
+    file: PathBuf,
+}
+
+impl WorkspaceSource {
+    /// `app`（「エディタ」など。`None` なら開いたもの）の `file` のワークスペース。
+    fn new(app: Option<&str>, file: PathBuf) -> WorkspaceSource {
+        let stem = file
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let named = !stem.is_empty()
+            && !file
+                .file_name()
+                .is_some_and(|n| is_untitled_file(&n.to_string_lossy()));
+        let label = match (app, named) {
+            (Some(app), true) => format!("{app}のワークスペース（{stem}）"),
+            (Some(app), false) => format!("{app}のワークスペース"),
+            (None, _) => format!("ワークスペース（{stem}）"),
+        };
+        WorkspaceSource { label, file }
+    }
+
+    /// エディタ・ターミナルが最後に使ったワークスペース（記録がなければ名前なしのもの。ファイルがあるもの）。
+    fn last_used() -> Vec<WorkspaceSource> {
+        use yy_config::workspace as ws;
+        let mut out = Vec::new();
+        for (app, last, untitled) in [
+            ("エディタ", ws::LAST_FILE, ws::UNTITLED_FILE),
+            (
+                "ターミナル",
+                ws::TERMINAL_LAST_FILE,
+                ws::TERMINAL_UNTITLED_FILE,
+            ),
+        ] {
+            if let Some(file) = ws::last_used_in(last)
+                .or_else(|| ws::config_file(untitled))
+                .filter(|f| f.is_file())
+            {
+                push_source(&mut out, WorkspaceSource::new(Some(app), file));
+            }
+        }
+        out
+    }
+}
+
+/// 名前を付けていないワークスペースのファイル名か。
+fn is_untitled_file(name: &str) -> bool {
+    use yy_config::workspace as ws;
+    [
+        ws::UNTITLED_FILE,
+        ws::TERMINAL_UNTITLED_FILE,
+        ws::SHEET_UNTITLED_FILE,
+    ]
+    .iter()
+    .any(|u| u.eq_ignore_ascii_case(name))
+}
+
+/// 同じファイルがなければ加える。加えた（あった）ものの番号。
+fn push_source(list: &mut Vec<WorkspaceSource>, src: WorkspaceSource) -> usize {
+    if let Some(i) = list
+        .iter()
+        .position(|s| yy_config::recent::same_path(&s.file, &src.file))
+    {
+        return i;
+    }
+    list.push(src);
+    list.len() - 1
+}
+
+/// ワークスペースのリモートのフォルダ（書いた順。手元のフォルダは yysftp では開かない）。
+fn remote_folders(ws: &yy_config::workspace::Workspace) -> Vec<Loc> {
+    ws.folders
+        .iter()
+        .filter_map(|f| RemoteUri::parse(f.to_str()?))
+        .map(|u| Loc {
+            target: u.target(),
+            path: u.path,
+        })
+        .collect()
 }
 
 /// 接続先ごとの一覧用の接続。
@@ -208,6 +310,8 @@ struct App {
     icons: HashMap<String, (i32, String)>,
     folder_icon: i32,
     nodes: Vec<Node>,
+    /// ツリーに並べるワークスペース
+    workspaces: Vec<WorkspaceSource>,
     generation: usize,
     queue: queue::Queue,
 }
@@ -224,11 +328,58 @@ fn set_status(text: &str) {
     with(|a| a.set_status(text));
 }
 
+/// yysftp の起動の引数。
+///
+/// ```text
+/// yysftp [ssh://接続先/パス | ユーザー@ホスト:/パス | ユーザー@ホスト]
+/// yysftp --select ssh://接続先/ファイル            （そのフォルダを開いてファイルを選ぶ）
+/// yysftp --workspace ファイル.yyworkspace [場所]  （ツリーにワークスペースのリモートのフォルダを並べる）
+/// yysftp --download ssh://接続先/フォルダ --to 保存先のフォルダ（転送の一覧に入れて始める）
+/// ```
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SftpArgs {
+    /// 開く場所
+    pub open: Option<String>,
+    /// 選ぶファイル（`ssh://接続先/ファイル`）
+    pub select: Option<String>,
+    /// ツリーに並べるワークスペースのファイル
+    pub workspace: Option<PathBuf>,
+    /// 転送の一覧に入れるダウンロード（フォルダと保存先）
+    pub download: Option<(String, PathBuf)>,
+}
+
+impl SftpArgs {
+    /// コマンドラインの引数（実行ファイルの名前を除く）を読む。
+    pub fn parse(args: impl IntoIterator<Item = String>) -> SftpArgs {
+        let mut out = SftpArgs::default();
+        let (mut download, mut to) = (None, None);
+        let mut args = args.into_iter();
+        while let Some(a) = args.next() {
+            match a.as_str() {
+                "--download" => download = args.next(),
+                "--to" => to = args.next().map(PathBuf::from),
+                "--select" => out.select = args.next(),
+                "--workspace" => out.workspace = args.next().map(PathBuf::from),
+                _ if out.open.is_none() => out.open = Some(a),
+                _ => {}
+            }
+        }
+        out.download = download.zip(to);
+        out
+    }
+}
+
 /// ファイル転送のアプリを起動し、ウィンドウが閉じられるまでメッセージループを回す。
 ///
 /// `initial` はコマンドラインの引数（`ssh://接続先/パス` か `ユーザー@ホスト`）。
 pub fn run_sftp(initial: Option<String>, ssh: Option<yy_remote::ConnectorFactory>) -> Result<()> {
-    run_sftp_with(initial, None, ssh)
+    run_sftp_args(
+        SftpArgs {
+            open: initial,
+            ..Default::default()
+        },
+        ssh,
+    )
 }
 
 /// [`run_sftp`] に加え、起動したら `download`（`ssh://接続先/フォルダ` と保存先のフォルダ）を転送の一覧に
@@ -239,9 +390,21 @@ pub fn run_sftp_with(
     download: Option<(String, PathBuf)>,
     ssh: Option<yy_remote::ConnectorFactory>,
 ) -> Result<()> {
+    run_sftp_args(
+        SftpArgs {
+            open: initial,
+            download,
+            ..Default::default()
+        },
+        ssh,
+    )
+}
+
+/// 引数（[`SftpArgs`]）を指定してファイル転送のアプリを起動する。
+pub fn run_sftp_args(args: SftpArgs, ssh: Option<yy_remote::ConnectorFactory>) -> Result<()> {
     crate::util::set_app_name("yysftp");
     crate::crash::install("yysftp");
-    let r = run_inner(initial, download, ssh);
+    let r = run_inner(args, ssh);
     crate::crash::clean_exit();
     if let Err(e) = &r {
         error_box(
@@ -252,11 +415,13 @@ pub fn run_sftp_with(
     r
 }
 
-fn run_inner(
-    initial: Option<String>,
-    download: Option<(String, PathBuf)>,
-    ssh: Option<yy_remote::ConnectorFactory>,
-) -> Result<()> {
+fn run_inner(args: SftpArgs, ssh: Option<yy_remote::ConnectorFactory>) -> Result<()> {
+    let SftpArgs {
+        open: initial,
+        select,
+        workspace,
+        download,
+    } = args;
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED)
             .ok()
@@ -274,8 +439,17 @@ fn run_inner(
     let frame = create(ssh)?;
     // 前回中断した転送
     queue::offer_resume(frame);
+    if let Some(file) = workspace {
+        show_workspace(file);
+    }
     if let Some(loc) = initial.as_deref().and_then(parse_location) {
         go(loc, true);
+    }
+    if let Some(s) = select {
+        match RemoteUri::parse(&s) {
+            Some(u) => go_select(u),
+            None => error_box(frame, &format!("接続先のファイルが正しくありません: {s}")),
+        }
     }
     if let Some((uri, dest)) = download {
         match RemoteUri::parse(&uri) {
@@ -557,6 +731,7 @@ fn create(ssh: Option<yy_remote::ConnectorFactory>) -> Result<HWND> {
             icons: HashMap::new(),
             folder_icon,
             nodes: Vec::new(),
+            workspaces: WorkspaceSource::last_used(),
             generation: 0,
             queue,
         };
@@ -589,6 +764,12 @@ fn create_menu() -> Result<HMENU> {
         item(file, ID_CONNECT, w!("接続(&C)...\tCtrl+N"))?;
         item(file, crate::sites::ID_MANAGE, w!("SSH接続先を管理…"))?;
         item(file, ID_DISCONNECT, w!("切断(&D)"))?;
+        sep(file)?;
+        item(
+            file,
+            ID_OPEN_WORKSPACE,
+            w!("ワークスペースを開く(&W)...（リモートのフォルダをツリーに並べる）"),
+        )?;
         sep(file)?;
         item(file, ID_TERMINAL, w!("ターミナルで開く(&T)"))?;
         item(file, ID_EDITOR, w!("エディタで開く(&E)"))?;
@@ -1039,13 +1220,17 @@ impl App {
 
     // ---- ツリー ----------------------------------------------------------
 
-    /// ツリーの根（接続先）を並べる: 設定の接続先、接続中・最近の接続先。
+    /// ツリーの根を並べる: エディタ・ターミナルのワークスペース、設定の接続先、接続中・最近の接続先。
     fn fill_tree(&mut self) {
         unsafe {
             SendMessageW(self.tree, TVM_DELETEITEM, None, Some(LPARAM(TVI_ROOT.0)));
         }
         self.nodes.clear();
         self.generation += 1;
+        for i in 0..self.workspaces.len() {
+            let label = self.workspaces[i].label.clone();
+            self.add_node(TVI_ROOT, NodeKind::Workspace(i), &label);
+        }
         let mut targets: Vec<String> =
             crate::remote::with_state(|r| r.known_targets()).unwrap_or_default();
         for name in self.config.remote.host.keys() {
@@ -1061,23 +1246,32 @@ impl App {
         }
         for t in targets {
             if let Some(target) = Target::parse(&t) {
-                self.add_node(TVI_ROOT, target, None, &t);
+                self.add_node(TVI_ROOT, NodeKind::Remote(target, None), &t);
             }
         }
     }
 
-    fn add_node(
+    fn add_node(&mut self, parent: HTREEITEM, kind: NodeKind, label: &str) -> HTREEITEM {
+        self.insert_node(parent, TVI_LAST, kind, label)
+    }
+
+    /// ワークスペース `index` の項目を根の `after` の後に置く。
+    fn insert_workspace_node(&mut self, after: HTREEITEM, index: usize, label: &str) {
+        self.insert_node(TVI_ROOT, after, NodeKind::Workspace(index), label);
+    }
+
+    fn insert_node(
         &mut self,
         parent: HTREEITEM,
-        target: Target,
-        path: Option<Vec<u8>>,
+        after: HTREEITEM,
+        kind: NodeKind,
         label: &str,
     ) -> HTREEITEM {
         let index = self.nodes.len();
         let mut text: Vec<u16> = label.encode_utf16().chain([0]).collect();
         let ins = TVINSERTSTRUCTW {
             hParent: parent,
-            hInsertAfter: TVI_LAST,
+            hInsertAfter: after,
             Anonymous: TVINSERTSTRUCTW_0 {
                 itemex: TVITEMEXW {
                     mask: TVIF_TEXT | TVIF_PARAM | TVIF_CHILDREN | TVIF_IMAGE | TVIF_SELECTEDIMAGE,
@@ -1102,12 +1296,90 @@ impl App {
             )
         };
         self.nodes.push(Node {
-            target,
-            path,
+            kind,
             item,
             loaded: false,
         });
         item
+    }
+
+    /// ワークスペース `index` の項目（ツリーになければ `None`）。
+    fn workspace_item(&self, index: usize) -> Option<HTREEITEM> {
+        self.nodes
+            .iter()
+            .find(|n| matches!(n.kind, NodeKind::Workspace(i) if i == index))
+            .map(|n| n.item)
+    }
+
+    /// ワークスペースの項目の中身を捨てる（次に開いたときにファイルを読み直す）。
+    fn reset_workspaces(&mut self) {
+        for n in self.nodes.iter_mut() {
+            if !matches!(n.kind, NodeKind::Workspace(_)) || !n.loaded {
+                continue;
+            }
+            n.loaded = false;
+            let tv = TVITEMEXW {
+                mask: TVIF_CHILDREN | TVIF_HANDLE,
+                hItem: n.item,
+                cChildren: TVITEMEXW_CHILDREN(1),
+                ..Default::default()
+            };
+            unsafe {
+                // 子を消して閉じる（開いたことの印も消える）
+                SendMessageW(
+                    self.tree,
+                    TVM_EXPAND,
+                    Some(WPARAM((TVE_COLLAPSE.0 | TVE_COLLAPSERESET.0) as usize)),
+                    Some(LPARAM(n.item.0)),
+                );
+                SendMessageW(
+                    self.tree,
+                    TVM_SETITEMW,
+                    None,
+                    Some(LPARAM(&tv as *const _ as isize)),
+                );
+            }
+        }
+    }
+
+    /// 一覧の `name` の項目を選んで見えるようにする。なければ `false`。
+    fn select_item(&mut self, name: &[u8]) -> bool {
+        let Some(i) = self.items.iter().position(|it| it.name == name) else {
+            return false;
+        };
+        unsafe {
+            let clear = LVITEMW {
+                stateMask: LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0),
+                state: LIST_VIEW_ITEM_STATE_FLAGS(0),
+                ..Default::default()
+            };
+            SendMessageW(
+                self.list,
+                LVM_SETITEMSTATE,
+                Some(WPARAM(usize::MAX)),
+                Some(LPARAM(&clear as *const _ as isize)),
+            );
+            let set = LVITEMW {
+                stateMask: LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0),
+                state: LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0),
+                ..Default::default()
+            };
+            SendMessageW(
+                self.list,
+                LVM_SETITEMSTATE,
+                Some(WPARAM(i)),
+                Some(LPARAM(&set as *const _ as isize)),
+            );
+            SendMessageW(
+                self.list,
+                LVM_ENSUREVISIBLE,
+                Some(WPARAM(i)),
+                Some(LPARAM(0)),
+            );
+            let _ = SetFocus(Some(self.list));
+        }
+        self.update_buttons();
+        true
     }
 
     fn node_of(&self, item: HTREEITEM) -> Option<usize> {
@@ -1320,14 +1592,11 @@ fn go(mut loc: Loc, push: bool) {
                 attrs: e.attrs,
             })
             .collect();
-        let known = a
-            .nodes
-            .iter()
-            .any(|n| n.path.is_none() && n.target.same(&loc.target));
+        let known = a.nodes.iter().any(|n| n.is_host_of(&loc.target));
         a.loc = Some(loc.clone());
         if !known {
             let label = loc.target.to_string();
-            a.add_node(TVI_ROOT, loc.target.clone(), None, &label);
+            a.add_node(TVI_ROOT, NodeKind::Remote(loc.target.clone(), None), &label);
         }
         a.fill_list();
     });
@@ -1419,12 +1688,13 @@ extern "system" fn frame_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
             LRESULT(0)
         }
         WM_APP_TREE_GO => {
-            if let Some(loc) = with(|a| {
-                let n = a.nodes.get(lparam.0 as usize)?;
-                Some(Loc {
-                    target: n.target.clone(),
-                    path: n.path.clone().unwrap_or_default(),
-                })
+            if let Some(loc) = with(|a| match &a.nodes.get(lparam.0 as usize)?.kind {
+                NodeKind::Remote(target, path) => Some(Loc {
+                    target: target.clone(),
+                    path: path.clone().unwrap_or_default(),
+                }),
+                // ワークスペースそのものは開くだけ
+                NodeKind::Workspace(_) => None,
             })
             .flatten()
             {
@@ -1501,7 +1771,27 @@ fn command(hwnd: HWND, id: u16) {
                 go(p, true);
             }
         }
-        ID_REFRESH => refresh(),
+        ID_REFRESH => {
+            // ワークスペースはエディタ・ターミナルで変わることがあるので読み直す
+            with(|a| {
+                for src in WorkspaceSource::last_used() {
+                    let n = a.workspaces.len();
+                    let i = push_source(&mut a.workspaces, src);
+                    if i == n {
+                        let label = a.workspaces[i].label.clone();
+                        let after = a.workspace_item(i.wrapping_sub(1)).unwrap_or(TVI_FIRST);
+                        a.insert_workspace_node(after, i, &label);
+                    }
+                }
+                a.reset_workspaces();
+            });
+            refresh();
+        }
+        ID_OPEN_WORKSPACE => {
+            if let Some(file) = crate::app::workspacemode::pick_workspace_file(hwnd, false, None) {
+                show_workspace(file);
+            }
+        }
         ID_GO => {
             let Some((address, cur)) = with(|a| {
                 let mut buf = [0u16; 2048];
@@ -2114,15 +2404,50 @@ fn on_tree_notify(hwnd: HWND, hdr: &NMHDR, lparam: LPARAM) -> LRESULT {
 
 /// ツリーの項目の中身（フォルダ）を読む。接続先の項目は「ホーム」と「/」を並べる。
 fn load_tree(hwnd: HWND, generation: usize, index: usize) {
-    let Some((target, path, item)) = with(|a| {
+    let Some((kind, item, source)) = with(|a| {
         if a.generation != generation {
             return None;
         }
         let n = a.nodes.get(index)?;
-        (!n.loaded).then(|| (n.target.clone(), n.path.clone(), n.item))
+        let source = match n.kind {
+            NodeKind::Workspace(i) => a.workspaces.get(i).cloned(),
+            NodeKind::Remote(..) => None,
+        };
+        (!n.loaded).then(|| (n.kind.clone(), n.item, source))
     })
     .flatten() else {
         return;
+    };
+    let (target, path) = match kind {
+        NodeKind::Remote(t, p) => (t, p),
+        NodeKind::Workspace(_) => {
+            // ワークスペースのリモートのフォルダ（ファイルは毎回読み直す）
+            let folders = match source.map(|s| yy_config::workspace::Workspace::load(&s.file)) {
+                Some(Ok(ws)) => remote_folders(&ws),
+                Some(Err(e)) => {
+                    error_box(hwnd, &format!("ワークスペースを読めません。\n{e}"));
+                    return;
+                }
+                None => return,
+            };
+            with(|a| {
+                if a.generation != generation || a.nodes.get(index).is_none_or(|n| n.loaded) {
+                    return;
+                }
+                a.nodes[index].loaded = true;
+                if folders.is_empty() {
+                    a.mark_no_children(item);
+                    a.set_status("このワークスペースにリモート（ssh://）のフォルダはありません");
+                    return;
+                }
+                for loc in folders {
+                    let label = loc.address();
+                    a.add_node(item, NodeKind::Remote(loc.target, Some(loc.path)), &label);
+                }
+            });
+            expand(item);
+            return;
+        }
     };
     let children: Vec<(String, Vec<u8>)> = match &path {
         None => match browser(&target) {
@@ -2173,9 +2498,14 @@ fn load_tree(hwnd: HWND, generation: usize, index: usize) {
             return;
         }
         for (label, p) in children {
-            a.add_node(item, target.clone(), Some(p), &label);
+            a.add_node(item, NodeKind::Remote(target.clone(), Some(p)), &label);
         }
     });
+    expand(item);
+}
+
+/// ツリーの項目を開く。
+fn expand(item: HTREEITEM) {
     if let Some(tree) = with(|a| a.tree) {
         unsafe {
             SendMessageW(
@@ -2185,6 +2515,76 @@ fn load_tree(hwnd: HWND, generation: usize, index: usize) {
                 Some(LPARAM(item.0)),
             );
         }
+    }
+}
+
+/// ワークスペースのファイルをツリーに加えて開く（既にあればそれを開く）。
+fn show_workspace(file: PathBuf) {
+    let item = with(|a| {
+        let n = a.workspaces.len();
+        let i = push_source(&mut a.workspaces, WorkspaceSource::new(None, file));
+        if i == n {
+            // 新しく加えたものは、ワークスペースの並びの最後（接続先の前）に置く
+            let label = a.workspaces[i].label.clone();
+            let after = if i == 0 {
+                TVI_FIRST
+            } else {
+                a.workspace_item(i - 1).unwrap_or(TVI_FIRST)
+            };
+            a.insert_workspace_node(after, i, &label);
+        }
+        a.workspace_item(i)
+    })
+    .flatten();
+    if let Some(item) = item {
+        if let Some(tree) = with(|a| a.tree) {
+            unsafe {
+                SendMessageW(
+                    tree,
+                    TVM_SELECTITEM,
+                    Some(WPARAM(TVGN_CARET as usize)),
+                    Some(LPARAM(item.0)),
+                );
+            }
+        }
+        // 中身を読んでから開く（通知を待たない）
+        let pending = with(|a| {
+            let i = a.node_of(item)?;
+            (!a.nodes[i].loaded).then_some((a.generation, i))
+        })
+        .flatten();
+        let frame = with(|a| a.frame).unwrap_or_default();
+        match pending {
+            Some((g, i)) => load_tree(frame, g, i),
+            None => expand(item),
+        }
+    }
+}
+
+/// `uri` のファイルのフォルダを開いて、そのファイルを選ぶ。
+fn go_select(uri: RemoteUri) {
+    let name = uri
+        .path
+        .rsplit(|&b| b == b'/')
+        .next()
+        .unwrap_or_default()
+        .to_vec();
+    go(
+        Loc {
+            target: uri.target(),
+            path: yy_proto::parent_path(&uri.path),
+        },
+        true,
+    );
+    if name.is_empty() {
+        return;
+    }
+    let found = with(|a| a.select_item(&name)).unwrap_or(false);
+    if !found {
+        set_status(&format!(
+            "{} が見つかりません",
+            String::from_utf8_lossy(&name)
+        ));
     }
 }
 
@@ -2224,5 +2624,76 @@ mod tests {
         assert_eq!(p.parent().unwrap().path, b"/");
         assert!(p.parent().unwrap().parent().is_none());
         assert_eq!(p.child(b"c").path, b"/a/c");
+    }
+
+    #[test]
+    fn parses_arguments() {
+        let a = |v: &[&str]| SftpArgs::parse(v.iter().map(|s| s.to_string()));
+        assert_eq!(
+            a(&["ssh://build/home/a"]).open.as_deref(),
+            Some("ssh://build/home/a")
+        );
+        let s = a(&["--select", "ssh://build/home/a/日本語 b.txt"]);
+        assert_eq!(s.select.as_deref(), Some("ssh://build/home/a/日本語 b.txt"));
+        assert!(s.open.is_none());
+        let w = a(&[
+            "--workspace",
+            r"C:\作業\a b.yyworkspace",
+            "ssh://build/home/a",
+        ]);
+        assert_eq!(w.workspace, Some(PathBuf::from(r"C:\作業\a b.yyworkspace")));
+        assert_eq!(w.open.as_deref(), Some("ssh://build/home/a"));
+        let d = a(&["--download", "ssh://build/x", "--to", r"D:\dl"]);
+        assert_eq!(
+            d.download,
+            Some(("ssh://build/x".into(), PathBuf::from(r"D:\dl")))
+        );
+        // 保存先がなければダウンロードしない
+        assert!(a(&["--download", "ssh://build/x"]).download.is_none());
+    }
+
+    #[test]
+    fn workspace_sources() {
+        let dir = std::env::temp_dir();
+        let named = WorkspaceSource::new(Some("エディタ"), dir.join("proj.yyworkspace"));
+        assert_eq!(named.label, "エディタのワークスペース（proj）");
+        let untitled = WorkspaceSource::new(
+            Some("ターミナル"),
+            dir.join(yy_config::workspace::TERMINAL_UNTITLED_FILE),
+        );
+        assert_eq!(untitled.label, "ターミナルのワークスペース");
+        let opened = WorkspaceSource::new(None, dir.join("proj.yyworkspace"));
+        assert_eq!(opened.label, "ワークスペース（proj）");
+        let mut list = vec![named];
+        // 同じファイルは加えない（Windows では大文字・小文字と区切りを区別しない）
+        assert_eq!(push_source(&mut list, opened), 0);
+        let upper = dir.join("PROJ.yyworkspace");
+        assert_eq!(
+            push_source(&mut list, WorkspaceSource::new(None, upper)),
+            if cfg!(windows) { 0 } else { 1 }
+        );
+        list.truncate(1);
+        assert_eq!(list.len(), 1);
+        assert_eq!(
+            push_source(
+                &mut list,
+                WorkspaceSource::new(None, dir.join("other.yyworkspace"))
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn lists_remote_folders_of_a_workspace() {
+        let ws = yy_config::workspace::Workspace::parse(
+            "folders = ['C:\\src\\app', 'ssh://yamada@build:2222/home/yamada/proj', 'ssh://web/var/www']",
+            Path::new(r"C:\ws"),
+        )
+        .unwrap();
+        let f = remote_folders(&ws);
+        assert_eq!(f.len(), 2);
+        assert_eq!(f[0].address(), "yamada@build:2222:/home/yamada/proj");
+        assert_eq!(f[0].target.port, Some(2222));
+        assert_eq!(f[1].address(), "web:/var/www");
     }
 }

@@ -28,6 +28,7 @@ pub(crate) const ID_WS_SAVE_AS: u16 = 1303;
 pub(crate) const ID_WS_NEW: u16 = 1304;
 pub(crate) const ID_WS_REFRESH: u16 = 1305;
 pub(crate) const ID_WS_ADD_REMOTE: u16 = 1306;
+pub(crate) const ID_WS_SFTP: u16 = 1307;
 /// リモートのフォルダの中身を読む（`WPARAM` はツリーの世代、`LPARAM` は項目の番号）。
 /// 展開の通知の中で接続・取得（メッセージを処理しながら待つ）をしないよう、後で行う
 pub(crate) const WM_APP_WS_REMOTE: u32 = WM_APP + 32;
@@ -56,6 +57,7 @@ const CM_PASTE: u32 = 16;
 const CM_COPY: u32 = 17;
 const CM_DOWNLOAD: u32 = 18;
 const CM_ZIP_DOWNLOAD: u32 = 19;
+const CM_SFTP: u32 = 20;
 
 /// サイドバーとツリーの境界の幅（96 DPI でのピクセル）
 const SPLITTER: i32 = 5;
@@ -1098,6 +1100,10 @@ fn context_menu(hwnd: HWND, tree: HWND) {
                         // リモートのフォルダは yyterm の SSH で開く
                         add(CM_TERMINAL, "ターミナルで開く(&T)");
                     }
+                    if crate::sftplink::sftp_exe().is_some() {
+                        // フォルダはそのまま、ファイルはそのフォルダを開いて選ぶ
+                        add(CM_SFTP, "yysftp で開く(&S)");
+                    }
                     sep();
                 }
                 add(CM_COPY_PATH, "パスをコピー(&C)");
@@ -1184,6 +1190,7 @@ fn run_context_command(hwnd: HWND, cmd: u32, item: HTREEITEM, node: Option<(Path
             open_terminal(&dir, &custom)
         }
         CM_EXPLORER => open_explorer(&path),
+        CM_SFTP => crate::sftplink::open_path(&path, is_dir),
         CM_COPY_PATH | CM_COPY_RELATIVE => {
             let text = if let Some(u) = remote_uri(&path) {
                 // リモートは接続先のパス（相対パスは起点のフォルダから。区切りは /）
@@ -1413,6 +1420,32 @@ pub(crate) fn on_workspace_command(hwnd: HWND, id: u16) -> bool {
         ID_WS_REFRESH => {
             with_app(|a| a.rebuild_tree());
         }
+        ID_WS_SFTP => {
+            // 保存してから、そのファイルを yysftp のツリーに並べてもらう。選んでいるリモートの項目があれば開く
+            let opened = with_app(|a| {
+                a.save_workspace();
+                let file = a.ws.file.clone()?;
+                let selected = a.node_of(a.selected_item()).map(|i| {
+                    let n = &a.ws.nodes[i];
+                    if n.is_dir {
+                        n.path.clone()
+                    } else {
+                        workspace::parent(&n.path).unwrap_or_default()
+                    }
+                });
+                Some((file, selected.as_deref().and_then(remote_uri)))
+            })
+            .flatten();
+            let r = match opened {
+                Some((file, folder)) => {
+                    crate::sftplink::open(&crate::sftplink::SftpOpen::Workspace(file, folder))
+                }
+                None => Err("ワークスペースを保存できません。".into()),
+            };
+            if let Err(e) = r {
+                error_box(hwnd, &e);
+            }
+        }
         _ => return false,
     }
     true
@@ -1439,6 +1472,10 @@ pub(crate) fn create_workspace_menu() -> Result<HMENU> {
             w!("リモートのフォルダをワークスペースに追加(&S)..."),
         )?;
         item(ID_WS_REFRESH, w!("最新の情報に更新(&U)"))?;
+        item(
+            ID_WS_SFTP,
+            w!("ワークスペースを yysftp で開く(&F)（リモートのフォルダ）"),
+        )?;
         AppendMenuW(m, MF_SEPARATOR, 0, None)?;
         item(ID_WS_NEW, w!("新しいワークスペース(&N)"))?;
         item(ID_WS_OPEN, w!("ワークスペースを開く(&O)..."))?;
