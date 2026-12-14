@@ -1661,7 +1661,7 @@ fn sanitize(name: &str) -> String {
 }
 
 /// 番号を振って一覧に加え、作業スレッドに送る。
-fn enqueue(hwnd: HWND, jobs: Vec<Job>, mut errors: Vec<String>) {
+pub(super) fn enqueue(hwnd: HWND, jobs: Vec<Job>, mut errors: Vec<String>) {
     let mut count = 0usize;
     let mut total = 0u64;
     for mut job in jobs {

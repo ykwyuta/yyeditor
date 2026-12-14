@@ -11,6 +11,7 @@
 
 mod props;
 mod queue;
+mod syncui;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -819,6 +820,12 @@ fn create_menu() -> Result<HMENU> {
             xfer,
             ID_DOWNLOAD_TO,
             w!("保存先を選んでダウンロード(&S)..."),
+        )?;
+        sep(xfer)?;
+        item(
+            xfer,
+            syncui::ID_SYNC,
+            w!("同期(&Y)...（手元のフォルダと比べて合わせる）"),
         )?;
         sep(xfer)?;
         item(xfer, ID_PROTO_SFTP, w!("SFTP で転送する"))?;
@@ -1756,6 +1763,10 @@ extern "system" fn frame_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
 
 fn command(hwnd: HWND, id: u16) {
     if crate::diagnosticui::command(hwnd, id) || props::command(hwnd, id) {
+        return;
+    }
+    if id == syncui::ID_SYNC {
+        syncui::run(hwnd);
         return;
     }
     match id {
