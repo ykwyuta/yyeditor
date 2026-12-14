@@ -338,6 +338,8 @@ pub struct TransferConfig {
     pub scp_chunk_mb: u32,
     /// 転送の速度の上限（KiB/秒。0 なら制限しない。転送 1 件ごと）
     pub speed_limit_kb: u64,
+    /// 同時に転送する数（1〜8。WinSCP と同じく既定は 2）
+    pub parallel: u32,
     /// 名前が `.` で始まるファイルも表示する
     pub show_hidden: bool,
     /// ダウンロードの既定の保存先（空ならダウンロード フォルダ）
@@ -354,6 +356,7 @@ impl Default for TransferConfig {
             retries: 10,
             scp_chunk_mb: 32,
             speed_limit_kb: 0,
+            parallel: 2,
             show_hidden: false,
             download_dir: String::new(),
             use_agent: false,

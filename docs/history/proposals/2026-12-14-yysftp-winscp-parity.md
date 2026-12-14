@@ -14,7 +14,7 @@ WinSCP（<https://github.com/winscp/winscp>、`source/core` の `SftpFileSystem`
 | PTY なし・exec 拒否のゲートウェイ | 既定でシェル 1 本 | `shell_session = true`（PR #38） |
 | 踏み台・プロキシ・ホスト鍵・保存パスワード | あり | あり（yyeditor・yyterm と共通） |
 | レジューム | SFTP のみ（`.filepart`） | SFTP・SCP とも（`.yypart`、ジャーナル、異常終了後も） |
-| 転送の一覧（キュー） | あり（並列可） | あり（直列） |
+| 転送の一覧（キュー） | あり（並列可） | あり（並列。`parallel`、既定 2） |
 | ドラッグ＆ドロップ | あり | エクスプローラーからのアップロード |
 | エディタ・ターミナル連携 | 外部エディタ・PuTTY | yyeditor・yyterm、ワークスペース連携（PR #39） |
 

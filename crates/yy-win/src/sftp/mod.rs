@@ -703,7 +703,13 @@ fn create(ssh: Option<yy_remote::ConnectorFactory>) -> Result<HWND> {
                 Some(LPARAM(&col as *const _ as isize)),
             );
         }
-        let queue = queue::Queue::create(frame, instance, ui_font, dpi)?;
+        let queue = queue::Queue::create(
+            frame,
+            instance,
+            ui_font,
+            dpi,
+            config.transfer.parallel as usize,
+        )?;
         crate::remote::install(
             crate::remote::RemoteState::new(ssh, config.remote.clone()),
             crate::remote::Host {

@@ -35,6 +35,8 @@ use crate::util::{Context, error_box, info_box};
 const LOG_LIMIT: usize = 512 * 1024;
 /// フォルダをたどる深さの上限
 const MAX_DEPTH: usize = 64;
+/// 同時に転送する数の上限
+const MAX_PARALLEL: usize = 8;
 
 /// 作業スレッドから UI への知らせ。
 enum Event {
@@ -116,7 +118,8 @@ pub(super) struct Queue {
     tx: Option<mpsc::Sender<Work>>,
     events: mpsc::Receiver<Event>,
     notify: Arc<Notify>,
-    worker: Option<std::thread::JoinHandle<()>>,
+    /// 作業スレッド（同時に転送する数だけ）
+    workers: Vec<std::thread::JoinHandle<()>>,
     journal: Option<Arc<Journal>>,
     tlog: Arc<TransferLog>,
     next_id: u64,
@@ -152,6 +155,7 @@ impl Queue {
         instance: HINSTANCE,
         ui_font: HFONT,
         dpi: u32,
+        parallel: usize,
     ) -> Result<Queue> {
         unsafe {
             let child = |class: PCWSTR, style: WINDOW_STYLE, ex: WINDOW_EX_STYLE, id: u16| {
@@ -287,15 +291,20 @@ impl Queue {
             };
             install_panic_log(tlog.clone());
             let (wtx, wrx) = mpsc::channel::<Work>();
-            let worker = {
-                let notify = notify.clone();
-                let tlog = tlog.clone();
-                let journal = journal.clone();
-                std::thread::Builder::new()
-                    .name("yysftp-transfer".into())
-                    .spawn(move || worker(wrx, notify, tlog, journal))
-                    .ok()
-            };
+            // 同時に転送する数だけ作業スレッドを置き、待ち行列を分け合う
+            let wrx = Arc::new(std::sync::Mutex::new(wrx));
+            let workers: Vec<_> = (0..parallel.clamp(1, MAX_PARALLEL))
+                .filter_map(|n| {
+                    let notify = notify.clone();
+                    let tlog = tlog.clone();
+                    let journal = journal.clone();
+                    let wrx = wrx.clone();
+                    std::thread::Builder::new()
+                        .name(format!("yysftp-transfer-{n}"))
+                        .spawn(move || worker(wrx, notify, tlog, journal))
+                        .ok()
+                })
+                .collect();
             tlog.line(
                 None,
                 &format!(
@@ -320,7 +329,7 @@ impl Queue {
                 tx: Some(wtx),
                 events: erx,
                 notify,
-                worker,
+                workers,
                 journal,
                 tlog,
                 next_id,
@@ -397,8 +406,8 @@ impl Queue {
             e.cancel.store(true, Ordering::Relaxed);
         }
         self.tx = None;
-        if let Some(h) = self.worker.take() {
-            let until = Instant::now() + Duration::from_secs(3);
+        let until = Instant::now() + Duration::from_secs(3);
+        for h in std::mem::take(&mut self.workers) {
             while !h.is_finished() && Instant::now() < until {
                 std::thread::sleep(Duration::from_millis(50));
             }
@@ -909,14 +918,19 @@ fn install_panic_log(tlog: Arc<TransferLog>) {
 // ---- 作業スレッド -----------------------------------------------------------------
 
 fn worker(
-    rx: mpsc::Receiver<Work>,
+    rx: Arc<std::sync::Mutex<mpsc::Receiver<Work>>>,
     notify: Arc<Notify>,
     tlog: Arc<TransferLog>,
     journal: Option<Arc<Journal>>,
 ) {
     // 前の転送の接続（同じ接続先なら使い回す）
     let mut reuse: Option<(yy_remote::uri::Target, Arc<dyn Transport>)> = None;
-    while let Ok(w) = rx.recv() {
+    loop {
+        // 受け取る間だけ借りる（転送している間はほかの作業スレッドが受け取れる）
+        let next = rx.lock().map(|r| r.recv());
+        let Ok(Ok(w)) = next else {
+            break;
+        };
         let mut job = w.job;
         let target = job.remote.target();
         let mut used = w.transport.clone().filter(|t| !t.is_closed()).or_else(|| {
