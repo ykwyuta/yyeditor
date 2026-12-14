@@ -12,6 +12,11 @@ build = "../yyeditor/build.rs"
 name = "yysftp"
 path = "src/main.rs"
 
+# スクリプト・対話のコマンド（コンソール。WinSCP の winscp.com に当たる）
+[[bin]]
+name = "yysftpcmd"
+path = "src/cmd.rs"
+
 [features]
 default = ["ssh"]
 # OpenSSH を使わない組み込みの SSH クライアント

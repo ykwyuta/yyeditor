@@ -9,6 +9,8 @@
 //! （`yy_remote::xfer`。SFTP・SCP）を使う。接続（組み込みの SSH・踏み台・プロキシ・ホスト鍵・
 //! 保存したパスワード・接続の記録）、同梱フォント、設定、ダイアログはエディタ・ターミナルと共通。
 
+mod console;
+pub use console::run_sftp_console;
 mod props;
 mod queue;
 mod syncui;

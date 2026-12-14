@@ -22,6 +22,7 @@ pub mod policy;
 pub mod proxy;
 pub mod rpc;
 pub mod scp;
+pub mod script;
 pub mod session;
 pub mod sftp;
 pub mod shellfs;
