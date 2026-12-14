@@ -12,6 +12,7 @@ pub mod filemask;
 pub mod find;
 pub mod forward;
 pub mod fs;
+pub mod keep;
 pub mod known_hosts;
 pub mod listing;
 #[cfg(unix)]

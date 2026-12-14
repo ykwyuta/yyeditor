@@ -9,8 +9,10 @@
 //! （`yy_remote::xfer`。SFTP・SCP）を使う。接続（組み込みの SSH・踏み台・プロキシ・ホスト鍵・
 //! 保存したパスワード・接続の記録）、同梱フォント、設定、ダイアログはエディタ・ターミナルと共通。
 
+mod bookmarks;
 mod console;
 mod findui;
+mod keepui;
 pub use console::run_sftp_console;
 mod props;
 mod queue;
@@ -815,6 +817,17 @@ fn create_menu() -> Result<HMENU> {
         item(view, ID_UP, w!("上のフォルダ(&U)\tAlt+↑"))?;
         item(view, ID_FOCUS_ADDRESS, w!("アドレスバー(&A)\tCtrl+L"))?;
         sep(view)?;
+        item(
+            view,
+            bookmarks::ID_BOOKMARKS,
+            w!("ブックマーク(&K)...\tCtrl+B"),
+        )?;
+        item(
+            view,
+            bookmarks::ID_BOOKMARK_ADD,
+            w!("このフォルダをブックマーク(&M)\tCtrl+Shift+B"),
+        )?;
+        sep(view)?;
         item(view, ID_SHOW_JOBS, w!("転送の一覧(&J)"))?;
         item(view, ID_SHOW_LOG, w!("転送の記録(&L)"))?;
         let xfer = CreatePopupMenu()?;
@@ -836,6 +849,11 @@ fn create_menu() -> Result<HMENU> {
             xfer,
             xferopts::ID_XFER_OPTIONS,
             w!("転送の設定(&O)...（ファイルマスク・新しいものだけ）"),
+        )?;
+        item(
+            xfer,
+            keepui::ID_KEEP,
+            w!("最新に保つ(&K)...（手元のフォルダの変更を送り続ける）"),
         )?;
         sep(xfer)?;
         item(xfer, ID_PROTO_SFTP, w!("SFTP で転送する"))?;
@@ -909,6 +927,8 @@ fn shortcut(msg: &MSG) -> bool {
         (true, false, VK_D) => ID_DOWNLOAD,
         (true, false, VK_L) => ID_FOCUS_ADDRESS,
         (true, false, VK_F) => findui::ID_FIND,
+        (true, false, VK_B) => bookmarks::ID_BOOKMARKS,
+        (true, true, VK_B) => bookmarks::ID_BOOKMARK_ADD,
         (true, true, VK_N) => ID_NEW_FOLDER,
         (true, false, VK_A) if in_list => ID_SELECT_ALL,
         (false, false, VK_F2) if in_list => ID_RENAME,
@@ -1075,6 +1095,7 @@ impl App {
             check(ID_PROTO_SFTP, protocol == Protocol::Sftp);
             check(ID_PROTO_SCP, protocol == Protocol::Scp);
             check(ID_HIDDEN, self.show_hidden);
+            check(keepui::ID_KEEP, keepui::active());
             check(ID_USE_AGENT, crate::remote::use_agent());
         }
     }
@@ -1714,6 +1735,10 @@ extern "system" fn frame_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
             on_rename(hwnd, wparam, lparam);
             LRESULT(0)
         }
+        keepui::WM_APP_KEEP => {
+            keepui::on_changes(hwnd);
+            LRESULT(0)
+        }
         WM_APP_XFER_REFRESH => {
             if with(|a| a.queue.take_refresh(a.loc.as_ref())) == Some(true) {
                 refresh();
@@ -1765,6 +1790,7 @@ extern "system" fn frame_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
             LRESULT(0)
         }
         WM_DESTROY => {
+            keepui::stop();
             unsafe { PostQuitMessage(0) };
             LRESULT(0)
         }
@@ -1778,6 +1804,18 @@ fn command(hwnd: HWND, id: u16) {
     }
     if id == syncui::ID_SYNC {
         syncui::run(hwnd);
+        return;
+    }
+    if id == bookmarks::ID_BOOKMARK_ADD {
+        bookmarks::add(hwnd);
+        return;
+    }
+    if id == bookmarks::ID_BOOKMARKS {
+        bookmarks::show(hwnd);
+        return;
+    }
+    if id == keepui::ID_KEEP {
+        keepui::toggle(hwnd);
         return;
     }
     if id == xferopts::ID_XFER_OPTIONS {

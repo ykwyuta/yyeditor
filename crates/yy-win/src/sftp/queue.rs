@@ -1845,8 +1845,16 @@ fn sanitize(name: &str) -> String {
 
 /// 番号を振って一覧に加え、作業スレッドに送る。
 pub(super) fn enqueue(hwnd: HWND, jobs: Vec<Job>, mut errors: Vec<String>) {
+    let (count, total, failed) = add_jobs(jobs);
+    errors.extend(failed.into_iter().map(|(_, e)| e));
+    report_added(hwnd, count, total, errors);
+}
+
+/// 一覧に加える（知らせは出さない）。加えた数・大きさと、加えられなかったもの（同じ転送が転送中など）。
+pub(super) fn add_jobs(jobs: Vec<Job>) -> (usize, u64, Vec<(Job, String)>) {
     let mut count = 0usize;
     let mut total = 0u64;
+    let mut failed = Vec::new();
     for mut job in jobs {
         let t = browsing_transport(&job.remote);
         let r = with(|a| {
@@ -1870,10 +1878,14 @@ pub(super) fn enqueue(hwnd: HWND, jobs: Vec<Job>, mut errors: Vec<String>) {
                 count += 1;
                 total += job.size;
             }
-            Some(Err(e)) => errors.push(e),
+            Some(Err(e)) => failed.push((job, e)),
             None => {}
         }
     }
+    (count, total, failed)
+}
+
+fn report_added(hwnd: HWND, count: usize, total: u64, mut errors: Vec<String>) {
     if count > 0 {
         with(|a| {
             a.queue.show_tab(0);
