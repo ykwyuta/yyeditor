@@ -14,7 +14,7 @@
 //! ```
 //!
 //! コマンド: `open` `close` `exit` `echo` `option` `pwd` `cd` `ls` `lpwd` `lcd` `lls` `get` `put` `rm`
-//! `rmdir` `mkdir` `mv` `cp` `chmod` `chown` `ln` `stat` `checksum` `call` `synchronize`。
+//! `rmdir` `mkdir` `mv` `cp` `chmod` `chown` `ln` `stat` `checksum` `call` `find` `synchronize`。
 //! 引数は空白で区切り、空白を含むものは `"` で囲む（`""` で `"` 1 文字）。`#` で始まる行は注釈。
 //! 名前の最後の部分に `*`・`?` があれば、その名前に合うもの（[`FileMask`]）すべてを対象にする。
 //!
@@ -550,6 +550,32 @@ impl<'a> Script<'a> {
                 if !o.success() {
                     return Err(err(format!("コマンドが失敗しました（{}）", o.message())));
                 }
+            }
+            "find" => {
+                let fs = self.fs()?;
+                let [mask, dir @ ..] = args else {
+                    return Err(err("マスクを指定してください（find *.log [フォルダ]）"));
+                };
+                let mask = FileMask::parse(mask).map_err(|e| err(e.to_string()))?;
+                let root = dir
+                    .first()
+                    .map_or(self.cwd.clone(), |d| self.remote_path(d));
+                let cancel = AtomicBool::new(false);
+                let r =
+                    crate::find::find(fs.as_ref(), &root, &mask, 100_000, &cancel, &mut |_| {})?;
+                for f in &r.found {
+                    let line = format!(
+                        "{}{}",
+                        crate::display(&f.path),
+                        if f.is_dir { "/" } else { "" }
+                    );
+                    self.say(&line);
+                }
+                for (d, why) in &r.skipped {
+                    let line = format!("読めませんでした: {}（{why}）", crate::display(d));
+                    self.say(&line);
+                }
+                self.say(&format!("{} 件", r.found.len()));
             }
             "synchronize" | "sync" => self.synchronize(args)?,
             "keepuptodate" => {
@@ -1099,6 +1125,7 @@ mod tests {
                  stat a-link\n\
                  checksum sha256 a.txt\n\
                  call echo called-$((1+1))\n\
+                 find *.txt sub\n\
                  synchronize local -delete -filemask=*|got/ \"{l}\" \"{r}\"\n\
                  option batch continue\n\
                  rm none-such\n\
@@ -1116,6 +1143,7 @@ mod tests {
             assert_eq!(code, 1, "{proto}\n{text}");
             assert!(text.contains("after error"), "{proto}\n{text}");
             assert!(text.contains("called-2"), "{proto}\n{text}");
+            assert!(text.contains("/sub/c.txt\n1 件"), "{proto}\n{text}");
             assert!(
                 text.contains(
                     "9834876dcfb05cb167a5c24953eba58c4ac89b1adf57f28f2f9d09af107ee8f0  a.txt"

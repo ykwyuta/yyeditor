@@ -10,6 +10,7 @@
 //! 保存したパスワード・接続の記録）、同梱フォント、設定、ダイアログはエディタ・ターミナルと共通。
 
 mod console;
+mod findui;
 pub use console::run_sftp_console;
 mod props;
 mod queue;
@@ -786,6 +787,7 @@ fn create_menu() -> Result<HMENU> {
         item(edit, ID_NEW_FOLDER, w!("新しいフォルダ(&N)\tCtrl+Shift+N"))?;
         sep(edit)?;
         item(edit, ID_COPY_PATH, w!("パスをコピー(&C)"))?;
+        item(edit, findui::ID_FIND, w!("ファイルの検索(&F)...\tCtrl+F"))?;
         sep(edit)?;
         item(edit, props::ID_PROPERTIES, w!("プロパティ(&P)\tAlt+Enter"))?;
         item(edit, props::ID_CHMOD, w!("権限の変更(&H)..."))?;
@@ -900,6 +902,7 @@ fn shortcut(msg: &MSG) -> bool {
         (true, false, VK_U) => ID_UPLOAD,
         (true, false, VK_D) => ID_DOWNLOAD,
         (true, false, VK_L) => ID_FOCUS_ADDRESS,
+        (true, false, VK_F) => findui::ID_FIND,
         (true, true, VK_N) => ID_NEW_FOLDER,
         (true, false, VK_A) if in_list => ID_SELECT_ALL,
         (false, false, VK_F2) if in_list => ID_RENAME,
@@ -1769,6 +1772,10 @@ fn command(hwnd: HWND, id: u16) {
     }
     if id == syncui::ID_SYNC {
         syncui::run(hwnd);
+        return;
+    }
+    if id == findui::ID_FIND {
+        findui::run(hwnd);
         return;
     }
     match id {

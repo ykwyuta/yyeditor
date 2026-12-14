@@ -184,6 +184,13 @@ impl FileMask {
         included && !exclude.iter().any(|m| self.mask_matches(m, c, false))
     }
 
+    /// フォルダ `c` が除くマスクで除かれているか（検索・同期でその中を辿らない）。
+    pub fn excludes_dir(&self, c: &Candidate<'_>) -> bool {
+        self.exclude_dirs
+            .iter()
+            .any(|m| self.mask_matches(m, c, false))
+    }
+
     /// ファイルがフォルダのマスクも含めて合うか: 入っているフォルダ（の上のどれか）が除かれていたら
     /// 合わない。フォルダを含めるマスクがあれば、入っているフォルダのどれかが合う必要がある。
     pub fn matches_path(&self, c: &Candidate<'_>, base: &str) -> bool {

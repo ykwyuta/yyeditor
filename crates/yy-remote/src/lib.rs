@@ -9,6 +9,7 @@ pub mod deploy;
 pub mod diagnostics;
 pub mod file_access;
 pub mod filemask;
+pub mod find;
 pub mod forward;
 pub mod fs;
 pub mod known_hosts;

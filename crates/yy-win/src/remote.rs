@@ -276,6 +276,11 @@ pub(crate) struct Work {
 }
 
 impl Work {
+    /// 中止の印（[`Work::cancelled`] と同じもの。中止を見る関数に渡す）。
+    pub(crate) fn cancel_flag(&self) -> &AtomicBool {
+        &self.cancel
+    }
+
     /// 利用者が中止したか（Esc）。
     pub(crate) fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Relaxed)
