@@ -404,6 +404,10 @@ impl Connector for SshConnector {
                     DiagnosticValue::Flag(spec.ssh.exec_via_shell),
                 ),
                 (
+                    "shell_session",
+                    DiagnosticValue::Flag(spec.ssh.shell_session),
+                ),
+                (
                     "sftp_start",
                     DiagnosticValue::Code(match &spec.sftp {
                         yy_remote::ssh_config::SftpStart::Subsystem(_) => "subsystem",
@@ -473,15 +477,27 @@ impl SshConnector {
         }
         log.note("SSH の接続と認証が済みました");
         let handle = handles.pop().expect("at least one hop");
-        Ok(Arc::new(SshTransport {
+        let timeout = Duration::from_secs(u64::from(spec.ssh.connect_timeout_secs));
+        let transport = Arc::new(SshTransport {
             handle,
             jumps: handles,
             routes,
             sftp: spec.sftp.clone(),
             exec_via_shell: spec.ssh.exec_via_shell,
-            timeout: Duration::from_secs(u64::from(spec.ssh.connect_timeout_secs)),
+            timeout,
             trace,
-        }))
+        });
+        if spec.ssh.shell_session {
+            // WinSCP の SCP と同じく、シェル 1 本の中でコマンドを順に実行する（シェルは最初の
+            // コマンドで開く。端末だけを使うときはチャネルを増やさない）
+            log.note(
+                "一覧・SCPのコマンドは、PTYなしのshellチャネル1本の中で実行します（shell_session）",
+            );
+            return Ok(Arc::new(yy_remote::shellsession::SessionTransport::new(
+                transport, timeout,
+            )));
+        }
+        Ok(transport)
     }
 }
 
@@ -1007,6 +1023,8 @@ enum Start {
         marker: Vec<u8>,
     },
     Exec(Vec<u8>),
+    /// PTY なしのログインシェル（[`yy_remote::shellsession`] が 1 本のシェルの中でコマンドを順に実行する）
+    RawShell,
     /// サブシステム（`sftp` など）
     Subsystem(String),
     Sftp(yy_remote::ssh_config::SftpStart),
@@ -1034,6 +1052,7 @@ impl SshTransport {
         let (request, pty) = match &start {
             Start::CommandShell { .. } => ("shell-command", false),
             Start::Exec(_) => ("exec", false),
+            Start::RawShell => ("shell-session", false),
             Start::Subsystem(_) => ("subsystem", false),
             Start::Sftp(yy_remote::ssh_config::SftpStart::Subsystem(_)) => {
                 ("sftp-subsystem", false)
@@ -1084,6 +1103,31 @@ impl SshTransport {
                     if let Err(e) = ready { let _ = ch.close().await; return Err(russh::Error::IO(e)); }
                 }
                 Start::Exec(command) => ch.exec(true, command).await?,
+                Start::RawShell => {
+                    ch.request_shell(true).await?;
+                    // 拒否を出力と取り違えない。応答より先に届くバナーは後段へ渡す
+                    let accepted = tokio::time::timeout(self.timeout, async {
+                        loop {
+                            match ch.wait().await {
+                                Some(ChannelMsg::Success) => return Ok(()),
+                                Some(ChannelMsg::Failure) => return Err(io::Error::new(io::ErrorKind::PermissionDenied,
+                                    "PTYなしshell要求が拒否されました")),
+                                Some(ChannelMsg::Eof | ChannelMsg::Close) | None => return Err(io::Error::new(io::ErrorKind::UnexpectedEof,
+                                    "shell要求への応答前にチャネルが閉じられました")),
+                                Some(msg) => {
+                                    if pending.len() >= 256 {
+                                        return Err(io::Error::new(io::ErrorKind::InvalidData, "shell要求の応答前の出力が多すぎます"));
+                                    }
+                                    pending.push_back(msg);
+                                }
+                            }
+                        }
+                    }).await.unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "shell要求への応答がありません")));
+                    if let Err(e) = accepted {
+                        let _ = ch.close().await;
+                        return Err(russh::Error::IO(e));
+                    }
+                }
                 Start::Subsystem(name) => ch.request_subsystem(true, name).await?,
                 Start::Sftp(mode) => {
                     match mode {
@@ -1276,6 +1320,15 @@ impl Transport for SshTransport {
             Start::Exec(command.to_vec())
         };
         let o = self.open(start, false)?;
+        Ok(Process::new(
+            Box::new(o.writer),
+            Box::new(o.reader),
+            o.finish,
+        ))
+    }
+
+    fn raw_shell(&self) -> io::Result<Process> {
+        let o = self.open(Start::RawShell, false)?;
         Ok(Process::new(
             Box::new(o.writer),
             Box::new(o.reader),

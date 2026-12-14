@@ -16,6 +16,10 @@ pub fn host<'a>(config: &'a RemoteConfig, target: &Target) -> Option<&'a RemoteH
 }
 
 pub fn protocol(config: &RemoteConfig, target: &Target, fallback: Protocol) -> Protocol {
+    // シェル 1 本の方式（WinSCP の SCP と同じ）では SFTP を要求しない
+    if host(config, target).is_some_and(|h| h.ssh.shell_session) {
+        return Protocol::Scp;
+    }
     match host(config, target).and_then(|h| h.protocol) {
         Some(TransferProtocol::Scp) => Protocol::Scp,
         Some(TransferProtocol::Sftp) => Protocol::Sftp,
@@ -26,7 +30,7 @@ pub fn protocol(config: &RemoteConfig, target: &Target, fallback: Protocol) -> P
 /// An explicit transfer protocol always disables automatic agent deployment.
 pub fn use_agent(config: &RemoteConfig, target: &Target, fallback: bool) -> bool {
     match host(config, target) {
-        Some(h) if h.protocol.is_some() => false,
+        Some(h) if h.protocol.is_some() || h.ssh.shell_session => false,
         Some(h) => h.use_agent.unwrap_or(fallback),
         None => fallback,
     }
@@ -90,6 +94,11 @@ mod tests {
             protocol = "sftp"
             [remote.host.agent]
             use_agent = true
+            [remote.host.shell]
+            protocol = "sftp"
+            use_agent = true
+            [remote.host.shell.ssh]
+            shell_session = true
         "#,
         )
         .unwrap()
@@ -105,6 +114,11 @@ mod tests {
         assert_eq!(protocol(&config, &sftp, Protocol::Scp), Protocol::Sftp);
         assert!(!use_agent(&config, &sftp, true));
         assert!(use_agent(&config, &Target::parse("agent").unwrap(), false));
+        // シェル 1 本の方式は SFTP・エージェントを使わない
+        let shell = Target::parse("shell").unwrap();
+        assert_eq!(protocol(&config, &shell, Protocol::Sftp), Protocol::Scp);
+        assert!(!use_agent(&config, &shell, true));
+        assert!(resolver(&config).resolve(&shell).ssh.shell_session);
         assert!(
             listing(&config, &Target::parse("gateway.example").unwrap())
                 .unwrap()

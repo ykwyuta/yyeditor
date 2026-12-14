@@ -91,6 +91,10 @@ impl Transport for LocalTransport {
         }
     }
 
+    fn raw_shell(&self) -> io::Result<Process> {
+        self.spawn(Command::new("sh"))
+    }
+
     fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Relaxed)
     }

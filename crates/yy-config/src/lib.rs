@@ -733,6 +733,10 @@ pub enum TransferProtocol {
 pub struct SshSettings {
     /// exec要求の代わりにPTYなしのshell要求でコマンドを開始する。
     pub exec_via_shell: bool,
+    /// WinSCPのSCPと同じく、PTYなしのshellチャネルを1本だけ開き、その中で一覧・SCP転送の
+    /// コマンドを順に実行する（exec・subsystemを拒否する、チャネルを1本に限る、EOFを中継しない
+    /// ゲートウェイ向け）。転送方式はSCPとして扱う。
+    pub shell_session: bool,
     pub connect_timeout_secs: u32,
     pub keepalive_secs: Option<u32>,
     pub keepalive_max: u32,
@@ -749,6 +753,7 @@ impl Default for SshSettings {
     fn default() -> Self {
         Self {
             exec_via_shell: false,
+            shell_session: false,
             connect_timeout_secs: 20,
             keepalive_secs: None,
             keepalive_max: 3,

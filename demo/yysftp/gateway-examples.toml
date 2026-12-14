@@ -35,3 +35,12 @@ user = "server-user"
 proxy_jump = "gateway"
 sftp_server = "/usr/lib/openssh/sftp-server"
 # Do not also specify sftp_subsystem on this host.
+
+# 4. Gateway that accepts only one shell channel (like WinSCP's SCP protocol).
+# Use when exec/subsystem requests are refused, only one channel is allowed per
+# connection, or EOF is not relayed. Listing and SCP run inside that one shell.
+[remote.host.shell-gateway]
+hostname = "gateway.example.com"
+user = "provided-login-name"
+[remote.host.shell-gateway.ssh]
+shell_session = true

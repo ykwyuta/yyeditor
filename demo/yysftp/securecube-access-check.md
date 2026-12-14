@@ -23,4 +23,6 @@ user = "provided-login-name"     # 接続先指定を含む場合も、案内さ
 
 yysftpを再起動し、`access-check`へ接続します。パスワードやOTPは接続時の質問に答えます。`proxy_jump`、`jump_command`、`sftp_server`、`sftp_subsystem`は、製品側から明示的な指定がない限り設定しません。RHEL上の製品であることから、ゲートウェイ上のOpenSSHプログラムを直接起動できると推定することはできません。
 
+WinSCPのSCPでは転送できるのにyysftpで失敗する場合は、`[remote.host.access-check.ssh]`に`shell_session = true`を追加してください。WinSCPと同じく、PTYなしのshellチャネル1本の中で一覧とSCPを実行します（exec要求・複数チャネル・EOFの中継を必要としません）。
+
 SCPモード・エージェント無効時の一覧は、接続先のPOSIXシェルとGNU find/stat/realpath等を使い、SFTPサブシステムを要求しません。転送には既存のSCP転送機構を使います。中継先がGNUコマンドのないOSの場合、または製品が一覧用のexec要求を拒否する場合は、この一覧方式は利用できません。対話シェルの接続先選択メニューを自動操作する機能はありません。
