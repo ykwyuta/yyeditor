@@ -77,6 +77,7 @@ impl dyn RemoteFs + '_ {
                     attrs_of(e.info.as_ref())
                 },
                 name: e.name,
+                longname: Vec::new(),
             })
             .collect())
     }
