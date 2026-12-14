@@ -9,6 +9,7 @@
 //! （`yy_remote::xfer`。SFTP・SCP）を使う。接続（組み込みの SSH・踏み台・プロキシ・ホスト鍵・
 //! 保存したパスワード・接続の記録）、同梱フォント、設定、ダイアログはエディタ・ターミナルと共通。
 
+mod props;
 mod queue;
 
 use std::cell::RefCell;
@@ -782,6 +783,23 @@ fn create_menu() -> Result<HMENU> {
         item(edit, ID_NEW_FOLDER, w!("新しいフォルダ(&N)\tCtrl+Shift+N"))?;
         sep(edit)?;
         item(edit, ID_COPY_PATH, w!("パスをコピー(&C)"))?;
+        sep(edit)?;
+        item(edit, props::ID_PROPERTIES, w!("プロパティ(&P)\tAlt+Enter"))?;
+        item(edit, props::ID_CHMOD, w!("権限の変更(&H)..."))?;
+        item(edit, props::ID_CHOWN, w!("所有者の変更(&O)..."))?;
+        item(edit, props::ID_TOUCH, w!("更新日時の変更(&T)..."))?;
+        item(
+            edit,
+            props::ID_SYMLINK,
+            w!("シンボリックリンクを作る(&L)..."),
+        )?;
+        item(edit, props::ID_DUPLICATE, w!("接続先で複製(&U)..."))?;
+        item(
+            edit,
+            props::ID_CHECKSUM,
+            w!("ハッシュ (SHA-256) を計算(&K)"),
+        )?;
+        item(edit, props::ID_SPACE, w!("空き容量(&V)"))?;
         let view = CreatePopupMenu()?;
         item(view, ID_REFRESH, w!("最新の情報に更新(&R)\tF5"))?;
         item(view, ID_HIDDEN, w!("隠しファイルを表示(&H)"))?;
@@ -861,6 +879,7 @@ fn shortcut(msg: &MSG) -> bool {
             VK_LEFT => ID_BACK,
             VK_RIGHT => ID_FORWARD,
             VK_UP => ID_UP,
+            VK_RETURN if in_list => props::ID_PROPERTIES,
             _ => return false,
         };
         post_command(frame, cmd);
@@ -1736,7 +1755,7 @@ extern "system" fn frame_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
 }
 
 fn command(hwnd: HWND, id: u16) {
-    if crate::diagnosticui::command(hwnd, id) {
+    if crate::diagnosticui::command(hwnd, id) || props::command(hwnd, id) {
         return;
     }
     match id {
@@ -2332,13 +2351,24 @@ fn list_menu(hwnd: HWND) {
             let _ = sep();
             if sel == 1 {
                 let _ = item(ID_RENAME, "名前の変更(&M)");
+                let _ = item(props::ID_DUPLICATE, "接続先で複製(&U)...");
+                let _ = item(props::ID_SYMLINK, "シンボリックリンクを作る(&L)...");
             }
             let _ = item(ID_DELETE, "削除(&X)");
             let _ = item(ID_COPY_PATH, "パスをコピー(&C)");
             let _ = sep();
+            let _ = item(props::ID_CHMOD, "権限の変更(&H)...");
+            let _ = item(props::ID_CHOWN, "所有者の変更(&O)...");
+            let _ = item(props::ID_TOUCH, "更新日時の変更(&I)...");
+            let _ = item(props::ID_CHECKSUM, "ハッシュ (SHA-256) を計算(&K)");
+            let _ = item(props::ID_PROPERTIES, "プロパティ(&P)\tAlt+Enter");
+            let _ = sep();
         } else {
             let _ = item(ID_TERMINAL, "このフォルダをターミナルで開く(&T)");
             let _ = item(ID_COPY_PATH, "パスをコピー(&C)");
+            let _ = item(props::ID_SYMLINK, "シンボリックリンクを作る(&L)...");
+            let _ = item(props::ID_SPACE, "空き容量(&V)");
+            let _ = item(props::ID_PROPERTIES, "このフォルダのプロパティ(&P)");
             let _ = sep();
         }
         let _ = item(ID_UPLOAD, "ファイルをアップロード(&U)...");

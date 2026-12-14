@@ -148,6 +148,124 @@ impl dyn RemoteFs + '_ {
     }
 }
 
+/// 権限の入力を読む: 8 進（`644`・`0755`・`4755`）か `rwxr-xr-x` の形（`s`・`S`・`t`・`T` も）。
+pub fn parse_mode(text: &str) -> Option<u32> {
+    let t = text.trim();
+    if !t.is_empty() && t.len() <= 5 && t.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+        let m = u32::from_str_radix(t, 8).ok()?;
+        return (m <= 0o7777).then_some(m);
+    }
+    // 先頭の種類の 1 文字（`-`・`d`・`l`）は付けてもよい
+    let t = if t.len() == 10 { &t[1..] } else { t };
+    let b = t.as_bytes();
+    if b.len() != 9 {
+        return None;
+    }
+    let mut m = 0u32;
+    for (i, &c) in b.iter().enumerate() {
+        let (group, pos) = (i / 3, i % 3);
+        let bit = 1 << ((2 - group) * 3 + (2 - pos));
+        let special = match group {
+            0 => 0o4000,
+            1 => 0o2000,
+            _ => 0o1000,
+        };
+        let ok = match (pos, c) {
+            (_, b'-') => true,
+            (0, b'r') | (1, b'w') | (2, b'x') => {
+                m |= bit;
+                true
+            }
+            (2, b's') if group < 2 => {
+                m |= bit | special;
+                true
+            }
+            (2, b'S') if group < 2 => {
+                m |= special;
+                true
+            }
+            (2, b't') if group == 2 => {
+                m |= bit | special;
+                true
+            }
+            (2, b'T') if group == 2 => {
+                m |= special;
+                true
+            }
+            _ => false,
+        };
+        if !ok {
+            return None;
+        }
+    }
+    Some(m)
+}
+
+/// 所有者・グループの入力（`所有者:グループ`・`所有者`・`:グループ`）を読む。空なら変えない。
+pub fn parse_owner(text: &str) -> Owner {
+    let t = text.trim();
+    let some = |s: &str| {
+        let s = s.trim();
+        (!s.is_empty()).then(|| s.to_owned())
+    };
+    match t.split_once(':') {
+        Some((o, g)) => Owner {
+            owner: some(o),
+            group: some(g),
+        },
+        None => Owner {
+            owner: some(t),
+            group: None,
+        },
+    }
+}
+
+/// 日時の入力（`2026/12/14 09:30`・`2026-12-14 09:30:15`・`2026/12/14`）を読む（年, 月, 日, 時, 分, 秒）。
+pub fn parse_datetime(text: &str) -> Option<(i32, u32, u32, u32, u32, u32)> {
+    let t = text.trim();
+    let (date, time) = match t.split_once([' ', 'T']) {
+        Some((d, tm)) => (d, tm.trim()),
+        None => (t, ""),
+    };
+    let mut d = date.split(['/', '-']);
+    let y: i32 = d.next()?.parse().ok()?;
+    let mo: u32 = d.next()?.parse().ok()?;
+    let da: u32 = d.next()?.parse().ok()?;
+    if d.next().is_some() {
+        return None;
+    }
+    let mut tm = time.split(':').filter(|s| !s.is_empty());
+    let h: u32 = tm.next().map_or(Some(0), |s| s.parse().ok())?;
+    let mi: u32 = tm.next().map_or(Some(0), |s| s.parse().ok())?;
+    let se: u32 = tm.next().map_or(Some(0), |s| s.parse().ok())?;
+    if tm.next().is_some() {
+        return None;
+    }
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let days = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    let ok = (1970..=9999).contains(&y)
+        && (1..=12).contains(&mo)
+        && da >= 1
+        && da <= days[(mo - 1) as usize]
+        && h < 24
+        && mi < 60
+        && se < 60;
+    ok.then_some((y, mo, da, h, mi, se))
+}
+
 /// `stat --printf` の出力（`%f %u %g %U %G %s %Y %X` を NUL 区切り）と、続く `L` + リンク先 を読む。
 pub(crate) fn parse_stat_details(out: &[u8]) -> Option<Details> {
     let mut f = out.split(|&b| b == 0);
@@ -227,6 +345,44 @@ mod tests {
         assert_eq!(l.owner, "");
         assert_eq!(l.link_target.as_deref(), Some(&b"../a b\n"[..]));
         assert!(parse_stat_details(b"zz\x00").is_none());
+    }
+
+    #[test]
+    fn parses_inputs() {
+        assert_eq!(parse_mode("644"), Some(0o644));
+        assert_eq!(parse_mode(" 0755 "), Some(0o755));
+        assert_eq!(parse_mode("4755"), Some(0o4755));
+        assert_eq!(parse_mode("rwxr-x---"), Some(0o750));
+        assert_eq!(parse_mode("-rw-r--r--"), Some(0o644));
+        assert_eq!(parse_mode("drwsr-sr-t"), Some(0o7755));
+        assert_eq!(parse_mode("rwSr-Sr-T"), Some(0o7644));
+        assert_eq!(parse_mode("rwxrwxrwz"), None);
+        assert_eq!(parse_mode("8"), None);
+        assert_eq!(parse_mode("77777"), None);
+        assert_eq!(parse_mode(""), None);
+        assert_eq!(
+            parse_owner("yamada:dev"),
+            Owner {
+                owner: Some("yamada".into()),
+                group: Some("dev".into())
+            }
+        );
+        assert_eq!(parse_owner(":dev").owner, None);
+        assert_eq!(parse_owner("1000").owner.as_deref(), Some("1000"));
+        assert_eq!(parse_owner("  "), Owner::default());
+        assert_eq!(
+            parse_datetime("2026/12/14 09:30"),
+            Some((2026, 12, 14, 9, 30, 0))
+        );
+        assert_eq!(
+            parse_datetime("2024-02-29T23:59:59"),
+            Some((2024, 2, 29, 23, 59, 59))
+        );
+        assert_eq!(parse_datetime("2026/12/14"), Some((2026, 12, 14, 0, 0, 0)));
+        assert_eq!(parse_datetime("2023-02-29"), None);
+        assert_eq!(parse_datetime("2026/13/01"), None);
+        assert_eq!(parse_datetime("2026/12/14 24:00"), None);
+        assert_eq!(parse_datetime("昨日"), None);
     }
 
     #[test]
