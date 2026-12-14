@@ -1042,6 +1042,21 @@ pub(crate) fn transport(
     Ok(t)
 }
 
+/// 端末（PTY）に使う接続。`ssh.shell_session` のホストは、一覧・転送が使うシェル（チャネル 1 本）と
+/// 分けるため、別の接続にする（チャネルを 1 本に限るゲートウェイでも端末とファイル操作を両立する。
+/// WinSCP が PuTTY を別の接続で開くのと同じ）。ほかのホストは [`transport`] と同じ接続を使う。
+pub(crate) fn terminal_transport(
+    target: &Target,
+    show: &dyn Fn(&str),
+) -> Result<Arc<dyn Transport>, String> {
+    if host_settings(target).is_some_and(|h| h.ssh.shell_session) {
+        return connect(target, show, move |connector, spec, prompter, log| {
+            connector.connect(&spec, &prompter, &log)
+        });
+    }
+    transport(target, show)
+}
+
 /// `target` に接続する（`op` を接続中の問い合わせを受けるスレッドで行う）。接続の記録を残し、
 /// 失敗したらその最後の部分を添えた説明を返す。
 fn connect<T: Send + 'static>(

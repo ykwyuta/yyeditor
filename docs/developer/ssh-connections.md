@@ -69,6 +69,8 @@ yy-sshの接続はこの設定のとき、SshTransportを包んだSessionTranspo
 - 実行は1つずつ（Condvar）。Processを途中で捨てた場合は終わりの印まで最大8MiB／30秒読み捨て、
   読み切れなければシェルを閉じて`is_closed()`を真にする。xferは通常の切断として再接続・レジュームする。
 - policyは`shell_session`のホストを常にSCP・エージェントなしにする（yysftp・yyeditor・yytermで共通）。
+- yytermの端末は`remote::terminal_transport`で、`shell_session`のホストだけ別のSSH接続を開く
+  （ファイル操作のshellとPTYを同じ接続のチャネル2本にしない）。
 
 ## 回帰検証
 
