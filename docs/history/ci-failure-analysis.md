@@ -110,3 +110,11 @@ glibcの版が合わないことはログで確認済み。`ubuntu-latest`がgli
 コンテナのイメージを、ランナーの`/etc/os-release`の`ID:VERSION_ID`から決めるよう変更した。実際に使ったイメージ名はログに出す。SSH試験の内容、必須指定（`YYMERGE_REQUIRE_SFTP`）、ホスト鍵拒否の確認は変えていない。ランナーを古い版に固定することや、試験の省略はしていない。
 
 手元は24.04で同じ不一致を再現できず、Dockerもない。そのため、変更後のCIでの成功を検証の条件とする。
+
+## 2026-12-15: 同梱ヘルプを読む試験とWindowsのCRLF
+
+[実行49469817683のWindowsジョブ](https://github.com/ykwyuta/yyeditor/actions/runs/49469817683/job/152289980200)（SHA `4d8711164546ff14b4854d2e62ec08b42a73093d`）の`test`ステップで、`yy-config`の`connections::tests::gateway_guide_example_loads`が`Option::unwrap`で失敗した。
+
+原因は確認済み。試験は`include_str!`で同梱ヘルプ（`crates/yy-win/help/help.md`）を読み、`` ```toml\n `` で設定例を探す。Windowsのチェックアウトでは改行がCRLFになり、LFを前提にした検索が一致しなかった（[Zstd参照CSVの改行変換](#2026-10-29-zstd参照csvのwindows改行変換)と同じ種類）。Linuxでは再現しない。
+
+ヘルプはWindowsの利用者が開く文書なので`.gitattributes`で改行を固定せず、試験側で読み込んだ文字列のCRLFをLFにそろえてから探すよう修正した。Linuxで同試験・書式・Clippyが成功したことを確認し、Windowsでの成功は修正後のCIで確認する。
