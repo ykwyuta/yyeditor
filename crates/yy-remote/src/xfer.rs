@@ -333,6 +333,8 @@ pub struct Context<'a> {
     pub transport: Option<Arc<dyn Transport>>,
     /// 送り終えた内容を SHA-256 で照合する（`None` なら大きさと末尾の照合だけ）
     pub hasher: Option<&'a Hasher<'a>>,
+    /// 速度の上限（バイト/秒。0 なら制限しない。WinSCP の速度の設定）
+    pub speed_limit: u64,
 }
 
 impl Context<'_> {
@@ -403,6 +405,7 @@ impl Meter {
 
     /// 進んだ（`job.current` は更新済み。`confirmed` なら `job.done` も進んだ）。
     fn tick(&mut self, job: &Job, cx: &mut Context, confirmed: bool) {
+        self.throttle(job, cx);
         let now = Instant::now();
         if now - self.last_progress >= Duration::from_millis(200) {
             self.last_progress = now;
@@ -440,6 +443,22 @@ impl Meter {
             );
             self.last_note = now;
             self.last_note_bytes = job.current;
+        }
+    }
+
+    /// 速度の上限を超えていれば、平均がそれに収まるまで待つ（一時停止は待たずに受け付ける）。
+    fn throttle(&self, job: &Job, cx: &Context) {
+        if cx.speed_limit == 0 {
+            return;
+        }
+        let sent = job.current.saturating_sub(self.start_bytes);
+        let due = self.start + Duration::from_secs_f64(sent as f64 / cx.speed_limit as f64);
+        while !cx.cancelled() {
+            let now = Instant::now();
+            if now >= due {
+                break;
+            }
+            std::thread::sleep((due - now).min(Duration::from_millis(50)));
         }
     }
 

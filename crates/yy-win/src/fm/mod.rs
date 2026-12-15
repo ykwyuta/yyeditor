@@ -410,7 +410,7 @@ fn is_network(p: &Path) -> bool {
 }
 
 /// ごみ箱へ送る。
-fn recycle(path: &Path) -> std::io::Result<()> {
+pub(crate) fn recycle(path: &Path) -> std::io::Result<()> {
     use windows::Win32::UI::Shell::{
         FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHFILEOPSTRUCTW,
         SHFileOperationW,

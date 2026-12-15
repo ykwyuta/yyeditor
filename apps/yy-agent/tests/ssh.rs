@@ -1188,6 +1188,7 @@ fn transfers_files_over_sftp_with_the_journal() {
         scp_chunk: 1 << 20,
         transport: None,
         hasher: Some(&hasher),
+        speed_limit: 0,
     };
     let mut job = xfer::upload_job(1, xfer::Protocol::Sftp, &src, remote.clone(), false).unwrap();
     xfer::run(&mut job, &mut cx);

@@ -153,6 +153,7 @@ jobs:
           Copy-Item target/release/yyeditor.exe dist/
           Copy-Item target/release/yyterm.exe dist/
           Copy-Item target/release/yysftp.exe dist/
+          Copy-Item target/release/yysftpcmd.exe dist/
           Copy-Item target/release/yysheet.exe dist/
           Copy-Item target/release/yyfilemanager.exe dist/
           Copy-Item target/release/yyclip.exe dist/
@@ -513,7 +514,7 @@ jobs:
             Move-Item -LiteralPath "dist/yymerge/$taskApp.exe" -Destination dist/
           }
           Move-Item -LiteralPath dist/yydbmanager/yydbmanager.exe -Destination dist/
-          foreach ($taskApp in @('yyeditor', 'yyterm', 'yysftp', 'yysheet', 'yyfilemanager', 'yyclip', 'yybrowser', 'yydraw', 'yytoolbox', 'yytoolbox-cli', 'yymerge', 'yymergew', 'yydbmanager')) {
+          foreach ($taskApp in @('yyeditor', 'yyterm', 'yysftp', 'yysftpcmd', 'yysheet', 'yyfilemanager', 'yyclip', 'yybrowser', 'yydraw', 'yytoolbox', 'yytoolbox-cli', 'yymerge', 'yymergew', 'yydbmanager')) {
             if (-not (Test-Path "dist/$taskApp.exe")) { throw "Missing application: $taskApp" }
           }
       - uses: actions/upload-artifact@v4

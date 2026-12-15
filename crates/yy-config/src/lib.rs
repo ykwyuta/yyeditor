@@ -336,6 +336,10 @@ pub struct TransferConfig {
     pub retries: u32,
     /// SCP のアップロードで 1 回に送る量（MiB。切断で失うのは多くてもこの量）
     pub scp_chunk_mb: u32,
+    /// 転送の速度の上限（KiB/秒。0 なら制限しない。転送 1 件ごと）
+    pub speed_limit_kb: u64,
+    /// 同時に転送する数（1〜8。WinSCP と同じく既定は 2）
+    pub parallel: u32,
     /// 名前が `.` で始まるファイルも表示する
     pub show_hidden: bool,
     /// ダウンロードの既定の保存先（空ならダウンロード フォルダ）
@@ -351,6 +355,8 @@ impl Default for TransferConfig {
             protocol: "sftp".into(),
             retries: 10,
             scp_chunk_mb: 32,
+            speed_limit_kb: 0,
+            parallel: 2,
             show_hidden: false,
             download_dir: String::new(),
             use_agent: false,
@@ -719,6 +725,15 @@ pub struct RemoteHost {
     pub terminal_multiplexer: TerminalMultiplexer,
     /// セッション名に付けるプレフィクス。有効にするときは必須。
     pub terminal_session_prefix: String,
+    /// この接続先へ同時に転送する数（省略すると `[transfer]` の `parallel`。シェル 1 本の方式・
+    /// exec を shell で行う接続先は 1）
+    pub parallel: Option<u32>,
+    /// この接続先の SCP のアップロードで 1 回に送る量（MiB。省略すると `[transfer]` の値）
+    pub scp_chunk_mb: Option<u32>,
+    /// この接続先の転送の速度の上限（KiB/秒。0 なら制限しない。省略すると `[transfer]` の値）
+    pub speed_limit_kb: Option<u64>,
+    /// この接続先で、進みがないまま再接続してよい回数（省略すると `[transfer]` の値）
+    pub retries: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

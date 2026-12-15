@@ -19,6 +19,7 @@ use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, PWSTR, Result, w};
 use yy_config::TransferConfig;
+use yy_remote::filemask::{Candidate, FileMask};
 use yy_remote::log::TransferLog;
 use yy_remote::xfer::{self, Direction, Job, Journal, Protocol, State};
 use yy_remote::{RemoteFs, RemoteUri, Transport};
@@ -34,6 +35,8 @@ use crate::util::{Context, error_box, info_box};
 const LOG_LIMIT: usize = 512 * 1024;
 /// フォルダをたどる深さの上限
 const MAX_DEPTH: usize = 64;
+/// 同時に転送する数の上限
+const MAX_PARALLEL: usize = 8;
 
 /// 作業スレッドから UI への知らせ。
 enum Event {
@@ -55,6 +58,11 @@ struct Work {
     transport: Option<Arc<dyn Transport>>,
     retry: xfer::Retry,
     scp_chunk: u64,
+    /// 速度の上限（バイト/秒。0 なら制限しない）
+    speed_limit: u64,
+    /// 接続先（同時に転送する数を数える単位）と、そこへ同時に転送してよい数
+    host: String,
+    host_limit: usize,
     /// 送り終えた内容を接続先のエージェントで SHA-256 を計算して照合する（エージェントを使うとき）
     hasher: Option<crate::remote::BackgroundHasher>,
 }
@@ -113,7 +121,8 @@ pub(super) struct Queue {
     tx: Option<mpsc::Sender<Work>>,
     events: mpsc::Receiver<Event>,
     notify: Arc<Notify>,
-    worker: Option<std::thread::JoinHandle<()>>,
+    /// 作業スレッド（同時に転送する数だけ）
+    workers: Vec<std::thread::JoinHandle<()>>,
     journal: Option<Arc<Journal>>,
     tlog: Arc<TransferLog>,
     next_id: u64,
@@ -149,6 +158,7 @@ impl Queue {
         instance: HINSTANCE,
         ui_font: HFONT,
         dpi: u32,
+        parallel: usize,
     ) -> Result<Queue> {
         unsafe {
             let child = |class: PCWSTR, style: WINDOW_STYLE, ex: WINDOW_EX_STYLE, id: u16| {
@@ -284,15 +294,20 @@ impl Queue {
             };
             install_panic_log(tlog.clone());
             let (wtx, wrx) = mpsc::channel::<Work>();
-            let worker = {
-                let notify = notify.clone();
-                let tlog = tlog.clone();
-                let journal = journal.clone();
-                std::thread::Builder::new()
-                    .name("yysftp-transfer".into())
-                    .spawn(move || worker(wrx, notify, tlog, journal))
-                    .ok()
-            };
+            // 同時に転送する数だけ作業スレッドを置き、待ち行列を分け合う（接続先ごとの上限は Shared）
+            let wrx = Arc::new(Shared::new(wrx));
+            let workers: Vec<_> = (0..parallel.clamp(1, MAX_PARALLEL))
+                .filter_map(|n| {
+                    let notify = notify.clone();
+                    let tlog = tlog.clone();
+                    let journal = journal.clone();
+                    let wrx = wrx.clone();
+                    std::thread::Builder::new()
+                        .name(format!("yysftp-transfer-{n}"))
+                        .spawn(move || worker(wrx, notify, tlog, journal))
+                        .ok()
+                })
+                .collect();
             tlog.line(
                 None,
                 &format!(
@@ -317,7 +332,7 @@ impl Queue {
                 tx: Some(wtx),
                 events: erx,
                 notify,
-                worker,
+                workers,
                 journal,
                 tlog,
                 next_id,
@@ -394,8 +409,8 @@ impl Queue {
             e.cancel.store(true, Ordering::Relaxed);
         }
         self.tx = None;
-        if let Some(h) = self.worker.take() {
-            let until = Instant::now() + Duration::from_secs(3);
+        let until = Instant::now() + Duration::from_secs(3);
+        for h in std::mem::take(&mut self.workers) {
             while !h.is_finished() && Instant::now() < until {
                 std::thread::sleep(Duration::from_millis(50));
             }
@@ -691,8 +706,10 @@ impl Queue {
             self.tlog
                 .line(Some(e.job.id), &format!("ジャーナルを書けません: {err}"));
         }
+        // 接続先ごとの調整（ゲートウェイは同時に 1 つなど）
+        let tuning = crate::remote::tuning(&target, cfg);
         let retry = xfer::Retry {
-            attempts: cfg.retries.max(1),
+            attempts: tuning.retries,
             ..Default::default()
         };
         let work = Work {
@@ -703,7 +720,10 @@ impl Queue {
             connect: Some(connect),
             transport,
             retry,
-            scp_chunk: u64::from(cfg.scp_chunk_mb.max(1)) << 20,
+            scp_chunk: tuning.scp_chunk,
+            speed_limit: tuning.speed_limit,
+            host: host_key(&target),
+            host_limit: tuning.parallel,
             hasher: (e.job.protocol != Protocol::Scp && crate::remote::agent_for(&target))
                 .then(|| crate::remote::background_hasher(&target)),
         };
@@ -806,6 +826,9 @@ impl Queue {
                 connect: None,
                 retry: xfer::Retry::default(),
                 scp_chunk: 0,
+                speed_limit: 0,
+                host: String::new(),
+                host_limit: 0,
                 hasher: None,
             };
             if let Some(tx) = &self.tx {
@@ -903,15 +926,116 @@ fn install_panic_log(tlog: Arc<TransferLog>) {
 
 // ---- 作業スレッド -----------------------------------------------------------------
 
+/// 同時に転送する数を数える接続先の名前。
+fn host_key(target: &yy_remote::uri::Target) -> String {
+    target.to_string().to_lowercase()
+}
+
+/// 作業スレッドが分け合う待ち行列と、接続先ごとの転送中の数。
+///
+/// 接続先ごとの上限（ゲートウェイは 1 など）に達している転送は後回しにし、ほかの接続先の転送を
+/// 先に始める。後回しにした転送は、その接続先の転送が終わった作業スレッドが拾う。
+pub(super) struct Shared {
+    rx: std::sync::Mutex<mpsc::Receiver<Work>>,
+    state: std::sync::Mutex<Slots>,
+}
+
+#[derive(Default)]
+struct Slots {
+    running: std::collections::HashMap<String, usize>,
+    deferred: std::collections::VecDeque<Work>,
+}
+
+impl Slots {
+    /// 始めてよいか（一時停止・取り消しはすぐ処理するので数えない）。
+    fn can_start(&self, w: &Work) -> bool {
+        w.cancel.load(Ordering::Relaxed)
+            || w.connect.is_none()
+            || self.has_room(&w.host, w.host_limit)
+    }
+
+    fn has_room(&self, host: &str, limit: usize) -> bool {
+        self.running.get(host).copied().unwrap_or(0) < limit.max(1)
+    }
+
+    fn start(&mut self, w: &Work) {
+        self.begin(&w.host);
+    }
+
+    fn begin(&mut self, host: &str) {
+        *self.running.entry(host.to_owned()).or_default() += 1;
+    }
+
+    fn finish(&mut self, host: &str) {
+        if let Some(n) = self.running.get_mut(host) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.running.remove(host);
+            }
+        }
+    }
+}
+
+impl Shared {
+    fn new(rx: mpsc::Receiver<Work>) -> Shared {
+        Shared {
+            rx: std::sync::Mutex::new(rx),
+            state: std::sync::Mutex::new(Slots::default()),
+        }
+    }
+
+    /// 次に行う転送（なければ届くまで待つ。待ち行列が閉じたら `None`）。返した転送は数に入る。
+    fn next(&self) -> Option<Work> {
+        loop {
+            {
+                let mut s = self.state.lock().ok()?;
+                if let Some(i) = s.deferred.iter().position(|w| s.can_start(w)) {
+                    let w = s.deferred.remove(i)?;
+                    s.start(&w);
+                    return Some(w);
+                }
+            }
+            let w = self.rx.lock().ok()?.recv().ok()?;
+            let mut s = self.state.lock().ok()?;
+            if s.can_start(&w) {
+                s.start(&w);
+                return Some(w);
+            }
+            s.deferred.push_back(w);
+        }
+    }
+
+    fn done(&self, host: &str) {
+        if let Ok(mut s) = self.state.lock() {
+            s.finish(host);
+        }
+    }
+}
+
 fn worker(
-    rx: mpsc::Receiver<Work>,
+    rx: Arc<Shared>,
     notify: Arc<Notify>,
     tlog: Arc<TransferLog>,
     journal: Option<Arc<Journal>>,
 ) {
     // 前の転送の接続（同じ接続先なら使い回す）
     let mut reuse: Option<(yy_remote::uri::Target, Arc<dyn Transport>)> = None;
-    while let Ok(w) = rx.recv() {
+    while let Some(w) = rx.next() {
+        let host = w.host.clone();
+        run_work(w, &notify, &tlog, journal.as_deref(), &mut reuse);
+        rx.done(&host);
+    }
+}
+
+/// 1 件の転送を行う（作業スレッドから）。
+fn run_work(
+    w: Work,
+    notify: &Arc<Notify>,
+    tlog: &TransferLog,
+    journal: Option<&Journal>,
+    reuse: &mut Option<(yy_remote::uri::Target, Arc<dyn Transport>)>,
+) {
+    {
         let mut job = w.job;
         let target = job.remote.target();
         let mut used = w.transport.clone().filter(|t| !t.is_closed()).or_else(|| {
@@ -924,7 +1048,7 @@ fn worker(
             if !w.discard.load(Ordering::Relaxed) {
                 job.state = State::Interrupted;
                 job.message = "一時停止しました".into();
-                if let Some(j) = &journal {
+                if let Some(j) = journal {
                     let _ = j.save(&job);
                 }
             }
@@ -939,14 +1063,15 @@ fn worker(
             };
             let mut cx = xfer::Context {
                 connect: &**connect,
-                log: &tlog,
-                journal: journal.as_deref(),
+                log: tlog,
+                journal,
                 cancel: &w.cancel,
                 progress: &mut progress,
                 retry: w.retry.clone(),
                 scp_chunk: w.scp_chunk,
                 transport: used.clone(),
                 hasher: w.hasher.as_deref().map(|h| h as &xfer::Hasher),
+                speed_limit: w.speed_limit,
             };
             // 転送の中の思わぬ失敗（panic）で作業スレッドが止まらないようにする。ジャーナルは
             // 確かな位置までしか進めていないので、その転送も後で再開できる
@@ -962,7 +1087,7 @@ fn worker(
                 job.state = State::Failed;
                 job.message = format!("内部エラーで止まりました（再開できます）: {msg}");
                 job.current = job.done;
-                if let Some(j) = &journal {
+                if let Some(j) = journal {
                     let _ = j.save(&job);
                 }
                 tlog.line(
@@ -976,12 +1101,12 @@ fn worker(
             }
             if let Some(t) = cx.transport.take() {
                 used = Some(t.clone());
-                reuse = Some((target.clone(), t));
+                *reuse = Some((target.clone(), t));
             }
         }
         if w.discard.load(Ordering::Relaxed) && job.state != State::Done {
-            discard(&job, journal.as_deref(), &tlog, used.as_deref());
-            continue;
+            discard(&job, journal, tlog, used.as_deref());
+            return;
         }
         notify.send(Event::Progress { run: w.run, job });
     }
@@ -1338,11 +1463,73 @@ fn ask_conflict(owner: HWND, names: &[String]) -> Option<Conflict> {
     }
 }
 
+/// 転送するものの絞り込み（転送の設定のファイルマスク）。
+pub(super) struct Filter {
+    pub mask: FileMask,
+    /// 選んだものが入っているフォルダ（`/` 区切り。マスクのパスの基準）
+    pub base: String,
+    /// マスクで除いたファイルの数
+    pub excluded: usize,
+}
+
+impl Filter {
+    pub(super) fn new(mask: FileMask, base: String) -> Filter {
+        Filter {
+            mask,
+            base,
+            excluded: 0,
+        }
+    }
+
+    fn candidate<'a>(
+        name: &'a str,
+        dir: &'a str,
+        is_dir: bool,
+        size: u64,
+        mtime: i64,
+        local: bool,
+    ) -> Candidate<'a> {
+        Candidate {
+            name,
+            dir,
+            is_dir,
+            size: (!is_dir).then_some(size),
+            mtime: (!is_dir).then_some(mtime),
+            local,
+        }
+    }
+
+    /// ファイルを送るか（除いたら数える）。
+    fn file(&mut self, name: &str, dir: &str, size: u64, mtime: i64, local: bool) -> bool {
+        let ok = self.mask.matches_path(
+            &Self::candidate(name, dir, false, size, mtime, local),
+            &self.base,
+        );
+        if !ok {
+            self.excluded += 1;
+        }
+        ok
+    }
+
+    /// フォルダの中を辿るか（除くフォルダのマスクに合えば辿らない）。
+    fn dir(&self, name: &str, dir: &str, local: bool) -> bool {
+        !self
+            .mask
+            .excludes_dir(&Self::candidate(name, dir, true, 0, 0, local))
+    }
+}
+
+/// 手元のパスをマスクに当てる形（`/` 区切り）にする。
+pub(super) fn slashed(p: &Path) -> String {
+    p.to_string_lossy().replace('\\', "/")
+}
+
 /// 手元のフォルダをたどる: 作るフォルダ（`base` からの相対）と、送るファイル。
 fn walk_local(
     dir: &Path,
     rel: &[u8],
     depth: usize,
+    filter: &mut Filter,
     dirs: &mut Vec<Vec<u8>>,
     files: &mut Vec<(PathBuf, Vec<u8>)>,
 ) {
@@ -1355,13 +1542,23 @@ fn walk_local(
     };
     let mut entries: Vec<_> = rd.flatten().collect();
     entries.sort_by_key(|e| e.file_name());
+    let here = slashed(dir);
     for e in entries {
         let name = e.file_name().to_string_lossy().into_owned();
         let child = yy_remote::join_remote(rel, name.as_bytes());
         let path = e.path();
         match std::fs::metadata(&path) {
-            Ok(m) if m.is_dir() => walk_local(&path, &child, depth + 1, dirs, files),
-            Ok(m) if m.is_file() => files.push((path, child)),
+            Ok(m) if m.is_dir() => {
+                if filter.dir(&name, &here, true) {
+                    walk_local(&path, &child, depth + 1, filter, dirs, files);
+                }
+            }
+            Ok(m)
+                if m.is_file()
+                    && filter.file(&name, &here, m.len(), xfer::mtime_of(&m) as i64, true) =>
+            {
+                files.push((path, child));
+            }
             _ => {}
         }
     }
@@ -1377,9 +1574,12 @@ pub(super) fn upload(hwnd: HWND, paths: Vec<PathBuf>) {
         return;
     };
     let protocol = super::protocol_for(&loc.target);
+    let options = super::xferopts::current();
     // 送るもの（接続先のパスは表示しているフォルダからの相対）
     let mut dirs: Vec<Vec<u8>> = Vec::new();
     let mut files: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+    let base = paths[0].parent().map(slashed).unwrap_or_default();
+    let mut filter = Filter::new(options.mask.clone(), base);
     for p in &paths {
         let name = p
             .file_name()
@@ -1388,9 +1588,18 @@ pub(super) fn upload(hwnd: HWND, paths: Vec<PathBuf>) {
         if name.is_empty() {
             continue;
         }
+        let here = p.parent().map(slashed).unwrap_or_default();
         match std::fs::metadata(p) {
-            Ok(m) if m.is_dir() => walk_local(p, name.as_bytes(), 0, &mut dirs, &mut files),
-            Ok(_) => files.push((p.clone(), name.into_bytes())),
+            Ok(m) if m.is_dir() => {
+                if filter.dir(&name, &here, true) {
+                    walk_local(p, name.as_bytes(), 0, &mut filter, &mut dirs, &mut files);
+                }
+            }
+            Ok(m) => {
+                if filter.file(&name, &here, m.len(), xfer::mtime_of(&m) as i64, true) {
+                    files.push((p.clone(), name.into_bytes()));
+                }
+            }
             Err(e) => {
                 error_box(hwnd, &format!("{} を読めません。\n{e}", p.display()));
                 return;
@@ -1398,6 +1607,15 @@ pub(super) fn upload(hwnd: HWND, paths: Vec<PathBuf>) {
         }
     }
     if files.is_empty() && dirs.is_empty() {
+        if filter.excluded > 0 {
+            info_box(
+                hwnd,
+                &format!(
+                    "転送の設定のファイルマスク（{}）で、送るものがすべて除かれました（{} 件）。",
+                    options.mask, filter.excluded
+                ),
+            );
+        }
         return;
     }
     // 接続先でフォルダを作り、同じ名前のファイルがあるか確かめる
@@ -1428,10 +1646,14 @@ pub(super) fn upload(hwnd: HWND, paths: Vec<PathBuf>) {
                 None => s.make_dir(d)?,
             }
         }
+        // 既にあるものの更新日時（秒）
         check
             .iter()
-            .map(|p| Ok(s.try_stat(p)?.is_some()))
-            .collect::<std::io::Result<Vec<bool>>>()
+            .map(|p| {
+                Ok(s.try_stat(p)?
+                    .map(|i| i.id.mtime_ns.div_euclid(1_000_000_000)))
+            })
+            .collect::<std::io::Result<Vec<Option<i64>>>>()
     }) {
         Ok(v) => v,
         Err(e) => {
@@ -1439,28 +1661,62 @@ pub(super) fn upload(hwnd: HWND, paths: Vec<PathBuf>) {
             return;
         }
     };
-    let conflicts: Vec<String> = files
-        .iter()
-        .zip(&exists)
-        .filter(|(_, e)| **e)
-        .map(|((_, r), _)| yy_remote::display(r))
-        .collect();
+    // 新しいものだけ: 送り先の方が新しいか同じものは飛ばし、残りは確かめずに置き換える
+    let mut not_newer = 0usize;
+    let mut todo: Vec<(&PathBuf, &Vec<u8>, bool)> = Vec::new();
+    for ((local, rel), remote) in files.iter().zip(&exists) {
+        match remote {
+            Some(r) if options.newer_only => {
+                let l = std::fs::metadata(local).map_or(0, |m| xfer::mtime_of(&m) as i64);
+                if l <= *r {
+                    not_newer += 1;
+                } else {
+                    todo.push((local, rel, true));
+                }
+            }
+            Some(_) => todo.push((local, rel, true)),
+            None => todo.push((local, rel, false)),
+        }
+    }
+    let conflicts: Vec<String> = if options.newer_only {
+        Vec::new()
+    } else {
+        todo.iter()
+            .filter(|t| t.2)
+            .map(|t| yy_remote::display(t.1))
+            .collect()
+    };
     let Some(answer) = ask_conflict(hwnd, &conflicts) else {
         return;
     };
     let mut jobs = Vec::new();
     let mut errors = Vec::new();
-    for ((local, rel), exists) in files.iter().zip(&exists) {
-        if *exists && matches!(answer, Conflict::Skip) {
+    for (local, rel, exists) in todo {
+        if exists && !options.newer_only && matches!(answer, Conflict::Skip) {
             continue;
         }
         let remote = loc.child(rel).uri();
-        match xfer::upload_job(0, protocol, local, remote, *exists) {
+        match xfer::upload_job(0, protocol, local, remote, exists) {
             Ok(j) => jobs.push(j),
             Err(e) => errors.push(format!("{}: {e}", local.display())),
         }
     }
     enqueue(hwnd, jobs, errors);
+    note_skipped(filter.excluded, not_newer);
+}
+
+/// 転送の設定で飛ばしたものを知らせる（ステータスバー）。
+fn note_skipped(excluded: usize, not_newer: usize) {
+    let mut parts = Vec::new();
+    if excluded > 0 {
+        parts.push(format!("ファイルマスクで除いたもの {excluded} 件"));
+    }
+    if not_newer > 0 {
+        parts.push(format!("送り先の方が新しいか同じもの {not_newer} 件"));
+    }
+    if !parts.is_empty() {
+        super::set_status(&format!("転送しませんでした: {}", parts.join("、")));
+    }
 }
 
 /// 接続先のフォルダをたどる: 作るフォルダと、受け取るファイル（パス・相対パス・大きさ・更新日時）。
@@ -1471,6 +1727,7 @@ fn walk_remote(
     path: &[u8],
     rel: &[u8],
     depth: usize,
+    filter: &mut Filter,
     dirs: &mut Vec<Vec<u8>>,
     files: &mut Vec<RemoteFile>,
 ) -> std::io::Result<()> {
@@ -1480,10 +1737,12 @@ fn walk_remote(
     }
     let mut entries = s.entries(path)?;
     entries.sort_by(|a, b| a.name.cmp(&b.name));
+    let here = yy_remote::display(path);
     for e in entries {
         if e.name == b"." || e.name == b".." {
             continue;
         }
+        let name = yy_remote::display(&e.name);
         let full = yy_remote::join_remote(path, &e.name);
         let child = yy_remote::join_remote(rel, &e.name);
         let attrs = if e.attrs.is_symlink() {
@@ -1497,8 +1756,16 @@ fn walk_remote(
             e.attrs
         };
         if attrs.is_dir() {
-            walk_remote(s, &full, &child, depth + 1, dirs, files)?;
-        } else {
+            if filter.dir(&name, &here, false) {
+                walk_remote(s, &full, &child, depth + 1, filter, dirs, files)?;
+            }
+        } else if filter.file(
+            &name,
+            &here,
+            attrs.size.unwrap_or(0),
+            attrs.mtime.map_or(0, i64::from),
+            false,
+        ) {
             files.push((
                 full,
                 child,
@@ -1564,21 +1831,34 @@ fn download_items(
         return;
     }
     let base = loc.path.clone();
+    let options = super::xferopts::current();
+    let mask = options.mask.clone();
     let listed = super::remote_op(
         &loc.target,
         "受け取るものを調べています…（Esc で中止）",
         move |s: &dyn RemoteFs| {
             let mut dirs = Vec::new();
             let mut files = Vec::new();
+            let here = yy_remote::display(&base);
+            let mut filter = Filter::new(mask.clone(), here.clone());
             for (name, attrs) in &items {
+                let n = yy_remote::display(name);
                 let full = yy_remote::join_remote(&base, name);
                 let attrs = match attrs {
                     Some(a) if !a.is_symlink() => a.clone(),
                     _ => s.attrs(&full)?,
                 };
                 if attrs.is_dir() {
-                    walk_remote(s, &full, name, 0, &mut dirs, &mut files)?;
-                } else {
+                    if filter.dir(&n, &here, false) {
+                        walk_remote(s, &full, name, 0, &mut filter, &mut dirs, &mut files)?;
+                    }
+                } else if filter.file(
+                    &n,
+                    &here,
+                    attrs.size.unwrap_or(0),
+                    attrs.mtime.map_or(0, i64::from),
+                    false,
+                ) {
                     files.push((
                         full,
                         name.clone(),
@@ -1587,10 +1867,10 @@ fn download_items(
                     ));
                 }
             }
-            Ok((dirs, files))
+            Ok((dirs, files, filter.excluded))
         },
     );
-    let (dirs, files) = match listed {
+    let (dirs, files, excluded) = match listed {
         Ok(v) => v,
         Err(e) => {
             error_box(hwnd, &format!("受け取るものを調べられませんでした。\n{e}"));
@@ -1618,19 +1898,40 @@ fn download_items(
             return;
         }
     }
-    let conflicts: Vec<String> = files
+    // 新しいものだけ: 手元の方が新しいか同じものは飛ばし、残りは確かめずに置き換える
+    let mut not_newer = 0usize;
+    let files: Vec<&RemoteFile> = files
         .iter()
-        .filter(|f| local_of(&f.1).exists())
-        .map(|f| local_of(&f.1).display().to_string())
+        .filter(|f| {
+            if !options.newer_only {
+                return true;
+            }
+            match std::fs::metadata(local_of(&f.1)) {
+                Ok(m) if xfer::mtime_of(&m) >= f.3 => {
+                    not_newer += 1;
+                    false
+                }
+                _ => true,
+            }
+        })
         .collect();
+    let conflicts: Vec<String> = if options.newer_only {
+        Vec::new()
+    } else {
+        files
+            .iter()
+            .filter(|f| local_of(&f.1).exists())
+            .map(|f| local_of(&f.1).display().to_string())
+            .collect()
+    };
     let Some(answer) = ask_conflict(hwnd, &conflicts) else {
         return;
     };
     let mut jobs = Vec::new();
-    for (full, rel, size, mtime) in &files {
+    for (full, rel, size, mtime) in files {
         let local = local_of(rel);
         let exists = local.exists();
-        if exists && matches!(answer, Conflict::Skip) {
+        if exists && !options.newer_only && matches!(answer, Conflict::Skip) {
             continue;
         }
         let mut uri = loc.uri();
@@ -1640,6 +1941,7 @@ fn download_items(
         ));
     }
     enqueue(hwnd, jobs, Vec::new());
+    note_skipped(excluded, not_newer);
 }
 
 /// Windows のファイル名に使えない文字を置き換える。
@@ -1661,9 +1963,17 @@ fn sanitize(name: &str) -> String {
 }
 
 /// 番号を振って一覧に加え、作業スレッドに送る。
-fn enqueue(hwnd: HWND, jobs: Vec<Job>, mut errors: Vec<String>) {
+pub(super) fn enqueue(hwnd: HWND, jobs: Vec<Job>, mut errors: Vec<String>) {
+    let (count, total, failed) = add_jobs(jobs);
+    errors.extend(failed.into_iter().map(|(_, e)| e));
+    report_added(hwnd, count, total, errors);
+}
+
+/// 一覧に加える（知らせは出さない）。加えた数・大きさと、加えられなかったもの（同じ転送が転送中など）。
+pub(super) fn add_jobs(jobs: Vec<Job>) -> (usize, u64, Vec<(Job, String)>) {
     let mut count = 0usize;
     let mut total = 0u64;
+    let mut failed = Vec::new();
     for mut job in jobs {
         let t = browsing_transport(&job.remote);
         let r = with(|a| {
@@ -1687,10 +1997,14 @@ fn enqueue(hwnd: HWND, jobs: Vec<Job>, mut errors: Vec<String>) {
                 count += 1;
                 total += job.size;
             }
-            Some(Err(e)) => errors.push(e),
+            Some(Err(e)) => failed.push((job, e)),
             None => {}
         }
     }
+    (count, total, failed)
+}
+
+fn report_added(hwnd: HWND, count: usize, total: u64, mut errors: Vec<String>) {
     if count > 0 {
         with(|a| {
             a.queue.show_tab(0);
@@ -1756,6 +2070,25 @@ mod tests {
     }
 
     #[test]
+    fn limits_transfers_per_host() {
+        let mut s = Slots::default();
+        // ゲートウェイ（上限 1）は 1 つ転送中なら次を待たせ、ほかの接続先は始める
+        assert!(s.has_room("gw", 1));
+        s.begin("gw");
+        assert!(!s.has_room("gw", 1));
+        assert!(s.has_room("web", 2));
+        s.begin("web");
+        assert!(s.has_room("web", 2));
+        s.begin("web");
+        assert!(!s.has_room("web", 2));
+        s.finish("gw");
+        assert!(s.has_room("gw", 1));
+        assert!(!s.running.contains_key("gw"));
+        // 上限 0 は 1 とみなす
+        assert!(s.has_room("other", 0));
+    }
+
+    #[test]
     fn walks_local_folders() {
         let dir = std::env::temp_dir().join(format!("yysftp-walk-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1763,10 +2096,21 @@ mod tests {
         std::fs::write(dir.join("top").join("a.txt"), b"a").unwrap();
         std::fs::write(dir.join("top").join("sub").join("b.txt"), b"b").unwrap();
         let (mut dirs, mut files) = (Vec::new(), Vec::new());
-        walk_local(&dir.join("top"), b"top", 0, &mut dirs, &mut files);
+        let base = slashed(&dir);
+        let mut all = Filter::new(FileMask::all(), base.clone());
+        walk_local(&dir.join("top"), b"top", 0, &mut all, &mut dirs, &mut files);
         assert_eq!(dirs, vec![b"top".to_vec(), b"top/sub".to_vec()]);
         let rel: Vec<&[u8]> = files.iter().map(|(_, r)| r.as_slice()).collect();
         assert_eq!(rel, vec![&b"top/a.txt"[..], &b"top/sub/b.txt"[..]]);
+        // 転送の設定のマスク: 除くフォルダの中は辿らず、合わないファイルは数える
+        std::fs::write(dir.join("top").join("c.log"), b"c").unwrap();
+        let (mut dirs, mut files) = (Vec::new(), Vec::new());
+        let mut f = Filter::new(FileMask::parse("*.txt|sub/").unwrap(), base);
+        walk_local(&dir.join("top"), b"top", 0, &mut f, &mut dirs, &mut files);
+        assert_eq!(dirs, vec![b"top".to_vec()]);
+        let rel: Vec<&[u8]> = files.iter().map(|(_, r)| r.as_slice()).collect();
+        assert_eq!(rel, vec![&b"top/a.txt"[..]]);
+        assert_eq!(f.excluded, 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

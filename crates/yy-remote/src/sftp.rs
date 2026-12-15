@@ -34,12 +34,15 @@ const SSH_FXP_RMDIR: u8 = 15;
 const SSH_FXP_REALPATH: u8 = 16;
 const SSH_FXP_STAT: u8 = 17;
 const SSH_FXP_RENAME: u8 = 18;
+const SSH_FXP_READLINK: u8 = 19;
+const SSH_FXP_SYMLINK: u8 = 20;
 const SSH_FXP_STATUS: u8 = 101;
 const SSH_FXP_HANDLE: u8 = 102;
 const SSH_FXP_DATA: u8 = 103;
 const SSH_FXP_NAME: u8 = 104;
 const SSH_FXP_ATTRS: u8 = 105;
 const SSH_FXP_EXTENDED: u8 = 200;
+const SSH_FXP_EXTENDED_REPLY: u8 = 201;
 
 // 状態の番号
 const SSH_FX_OK: u32 = 0;
@@ -120,10 +123,75 @@ impl Attrs {
 }
 
 /// ディレクトリの 1 項目。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Entry {
     pub name: Vec<u8>,
     pub attrs: Attrs,
+    /// サーバーが付ける `ls -l` 形式の行（所有者・グループの名前を読む。空のこともある）
+    pub longname: Vec<u8>,
+}
+
+impl Entry {
+    /// `ls -l` 形式の行から所有者とグループの名前を読む（読めなければ `None`）。
+    pub fn owner_group(&self) -> Option<(String, String)> {
+        let text = String::from_utf8_lossy(&self.longname);
+        let mut f = text.split_whitespace();
+        let mode = f.next()?;
+        if mode.len() < 10 {
+            return None;
+        }
+        let _links = f.next()?;
+        let owner = f.next()?.to_owned();
+        let group = f.next()?.to_owned();
+        Some((owner, group))
+    }
+}
+
+/// ファイルシステムの容量（`statvfs@openssh.com`）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FsStats {
+    pub block_size: u64,
+    pub fragment_size: u64,
+    pub blocks: u64,
+    pub blocks_free: u64,
+    pub blocks_available: u64,
+    pub files: u64,
+    pub files_free: u64,
+    pub files_available: u64,
+    pub fsid: u64,
+    pub flags: u64,
+    pub name_max: u64,
+}
+
+impl FsStats {
+    fn unit(&self) -> u64 {
+        if self.fragment_size > 0 {
+            self.fragment_size
+        } else {
+            self.block_size
+        }
+    }
+    /// 全体の大きさ（バイト）。
+    pub fn total_bytes(&self) -> u64 {
+        self.blocks.saturating_mul(self.unit())
+    }
+    /// 一般の利用者が使える空き（バイト）。
+    pub fn available_bytes(&self) -> u64 {
+        self.blocks_available.saturating_mul(self.unit())
+    }
+    /// 空き（バイト。管理者の予約分を含む）。
+    pub fn free_bytes(&self) -> u64 {
+        self.blocks_free.saturating_mul(self.unit())
+    }
+}
+
+/// サーバーの上限（`limits@openssh.com`。0 は上限なし・不明）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Limits {
+    pub max_packet: u64,
+    pub max_read: u64,
+    pub max_write: u64,
+    pub max_open_handles: u64,
 }
 
 /// 開いたファイル・ディレクトリ。
@@ -133,11 +201,16 @@ pub struct Handle(Vec<u8>);
 /// 応答。
 #[derive(Debug)]
 enum Reply {
-    Status { code: u32, message: String },
+    Status {
+        code: u32,
+        message: String,
+    },
     Handle(Vec<u8>),
     Data(Vec<u8>),
     Name(Vec<Entry>),
     Attrs(Attrs),
+    /// 拡張の応答（`SSH_FXP_EXTENDED_REPLY` の中身）
+    Extended(Vec<u8>),
 }
 
 /// SFTP の状態をエラーにする（接続が切れた場合は再接続して続けられる種類にする）。
@@ -306,13 +379,18 @@ fn parse_reply(kind: u8, c: &mut Cursor) -> Option<Reply> {
             let mut v = Vec::with_capacity(n.min(4096) as usize);
             for _ in 0..n {
                 let name = c.bytes()?.to_vec();
-                let _long = c.bytes()?;
+                let longname = c.bytes()?.to_vec();
                 let attrs = c.attrs()?;
-                v.push(Entry { name, attrs });
+                v.push(Entry {
+                    name,
+                    attrs,
+                    longname,
+                });
             }
             Reply::Name(v)
         }
         SSH_FXP_ATTRS => Reply::Attrs(c.attrs()?),
+        SSH_FXP_EXTENDED_REPLY => Reply::Extended(c.b.get(c.pos..)?.to_vec()),
         _ => return None,
     })
 }
@@ -478,7 +556,8 @@ impl Sftp {
         &self.extensions
     }
 
-    fn has_extension(&self, name: &str) -> bool {
+    /// サーバーがその拡張を持っているか。
+    pub fn has_extension(&self, name: &str) -> bool {
         self.extensions.iter().any(|(n, _)| n == name)
     }
 
@@ -722,6 +801,201 @@ impl Sftp {
         )
     }
 
+    /// シンボリックリンクの指す先。
+    pub fn readlink(&self, path: &[u8]) -> io::Result<Vec<u8>> {
+        let what = Sftp::what("リンク先の読み出し", path);
+        match self.call(SSH_FXP_READLINK, |p| p.bytes(path))? {
+            Reply::Name(mut v) if !v.is_empty() => Ok(v.remove(0).name),
+            Reply::Status { code, message } => Err(status_error(code, &message, &what)),
+            _ => Err(bad_reply(&what)),
+        }
+    }
+
+    /// シンボリックリンク `link` を作り、`target` を指させる。
+    ///
+    /// OpenSSH の sftp-server は規格（draft）と引数の順が逆（指す先が先）なので、その順で送る
+    /// （WinSCP と同じ扱い）。
+    pub fn symlink(&self, target: &[u8], link: &[u8]) -> io::Result<()> {
+        let what = format!(
+            "シンボリックリンクの作成 {} → {}",
+            crate::display(link),
+            crate::display(target)
+        );
+        Sftp::status(
+            self.call(SSH_FXP_SYMLINK, |p| p.bytes(target).bytes(link))?,
+            &what,
+        )
+    }
+
+    /// 拡張の要求を送り、応答の中身（`SSH_FXP_EXTENDED_REPLY`）か状態を返す。
+    /// 状態 OK は空の中身として返す。
+    pub fn extended(&self, name: &str, build: impl FnOnce(&mut Vec<u8>)) -> io::Result<Vec<u8>> {
+        let mut body = Vec::new();
+        build(&mut body);
+        let r = self.call(SSH_FXP_EXTENDED, |p| {
+            let mut p = p.bytes(name.as_bytes());
+            p.0.extend_from_slice(&body);
+            p
+        })?;
+        match r {
+            Reply::Extended(b) => Ok(b),
+            Reply::Status {
+                code: SSH_FX_OK, ..
+            } => Ok(Vec::new()),
+            Reply::Status { code, message } => Err(status_error(code, &message, name)),
+            _ => Err(bad_reply(name)),
+        }
+    }
+
+    fn require(&self, name: &str) -> io::Result<()> {
+        if self.has_extension(name) {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("接続先の SFTP サーバーは {name} に対応していません"),
+            ))
+        }
+    }
+
+    /// ハードリンク `new` を作る（`hardlink@openssh.com`）。
+    pub fn hardlink(&self, old: &[u8], new: &[u8]) -> io::Result<()> {
+        self.require("hardlink@openssh.com")?;
+        self.extended("hardlink@openssh.com", |b| {
+            put_bytes(b, old);
+            put_bytes(b, new);
+        })
+        .map(|_| ())
+    }
+
+    /// `path` のあるファイルシステムの容量（`statvfs@openssh.com`）。
+    pub fn statvfs(&self, path: &[u8]) -> io::Result<FsStats> {
+        self.require("statvfs@openssh.com")?;
+        let b = self.extended("statvfs@openssh.com", |b| put_bytes(b, path))?;
+        let mut c = Cursor { b: &b, pos: 0 };
+        let mut next = || c.u64().ok_or_else(|| bad_reply("statvfs@openssh.com"));
+        Ok(FsStats {
+            block_size: next()?,
+            fragment_size: next()?,
+            blocks: next()?,
+            blocks_free: next()?,
+            blocks_available: next()?,
+            files: next()?,
+            files_free: next()?,
+            files_available: next()?,
+            fsid: next()?,
+            flags: next()?,
+            name_max: next()?,
+        })
+    }
+
+    /// サーバーの上限（`limits@openssh.com`）。
+    pub fn limits(&self) -> io::Result<Limits> {
+        self.require("limits@openssh.com")?;
+        let b = self.extended("limits@openssh.com", |_| {})?;
+        let mut c = Cursor { b: &b, pos: 0 };
+        let mut next = || c.u64().ok_or_else(|| bad_reply("limits@openssh.com"));
+        Ok(Limits {
+            max_packet: next()?,
+            max_read: next()?,
+            max_write: next()?,
+            max_open_handles: next()?,
+        })
+    }
+
+    /// 番号から利用者とグループの名前を引く（`users-groups-by-id@openssh.com`）。
+    /// 引けない番号は空の名前になる。
+    pub fn names_by_id(
+        &self,
+        uids: &[u32],
+        gids: &[u32],
+    ) -> io::Result<(Vec<String>, Vec<String>)> {
+        self.require("users-groups-by-id@openssh.com")?;
+        let list = |ids: &[u32]| -> Vec<u8> { ids.iter().flat_map(|i| i.to_be_bytes()).collect() };
+        let b = self.extended("users-groups-by-id@openssh.com", |b| {
+            put_bytes(b, &list(uids));
+            put_bytes(b, &list(gids));
+        })?;
+        let mut c = Cursor { b: &b, pos: 0 };
+        let mut names = |n: usize| -> io::Result<Vec<String>> {
+            let block = c
+                .bytes()
+                .ok_or_else(|| bad_reply("users-groups-by-id@openssh.com"))?;
+            let mut inner = Cursor { b: block, pos: 0 };
+            let mut out = Vec::with_capacity(n);
+            for _ in 0..n {
+                out.push(
+                    inner
+                        .bytes()
+                        .map(|s| String::from_utf8_lossy(s).into_owned())
+                        .unwrap_or_default(),
+                );
+            }
+            Ok(out)
+        };
+        let users = names(uids.len())?;
+        let groups = names(gids.len())?;
+        Ok((users, groups))
+    }
+
+    /// 接続先の中でファイルの中身を写す（`copy-data`）。`from` の `offset` から `len`（0 は終わりまで）を
+    /// `to` の `to_offset` に書く。
+    pub fn copy_data(
+        &self,
+        from: &Handle,
+        offset: u64,
+        len: u64,
+        to: &Handle,
+        to_offset: u64,
+    ) -> io::Result<()> {
+        self.require("copy-data")?;
+        self.extended("copy-data", |b| {
+            put_bytes(b, &from.0);
+            b.extend_from_slice(&offset.to_be_bytes());
+            b.extend_from_slice(&len.to_be_bytes());
+            put_bytes(b, &to.0);
+            b.extend_from_slice(&to_offset.to_be_bytes());
+        })
+        .map(|_| ())
+    }
+
+    /// 接続先のファイルのハッシュ（`check-file-name`。`algorithms` は `sha256,sha1,md5` のような
+    /// 候補の並び）。サーバーが選んだ方式とハッシュを返す。
+    pub fn check_file(&self, path: &[u8], algorithms: &str) -> io::Result<(String, Vec<u8>)> {
+        self.require("check-file-name")?;
+        let b = self.extended("check-file-name", |b| {
+            put_bytes(b, path);
+            put_bytes(b, algorithms.as_bytes());
+            b.extend_from_slice(&0u64.to_be_bytes());
+            b.extend_from_slice(&0u64.to_be_bytes());
+            b.extend_from_slice(&0u32.to_be_bytes());
+        })?;
+        let mut c = Cursor { b: &b, pos: 0 };
+        // 応答の名前（"check-file"）を付けるサーバーと付けないサーバーがある
+        let first = c.bytes().ok_or_else(|| bad_reply("check-file-name"))?;
+        let alg = if first == b"check-file" {
+            c.bytes().ok_or_else(|| bad_reply("check-file-name"))?
+        } else {
+            first
+        };
+        let hash = c.b.get(c.pos..).unwrap_or_default().to_vec();
+        Ok((String::from_utf8_lossy(alg).into_owned(), hash))
+    }
+
+    /// 属性をシンボリックリンクそのものに設定する（`lsetstat@openssh.com`。なければ `setstat`）。
+    pub fn lsetstat(&self, path: &[u8], attrs: &Attrs) -> io::Result<()> {
+        if !self.has_extension("lsetstat@openssh.com") {
+            return self.setstat(path, attrs);
+        }
+        let mut a = Packet(Vec::new());
+        a = a.attrs(attrs);
+        self.extended("lsetstat@openssh.com", |b| {
+            put_bytes(b, path);
+            b.extend_from_slice(&a.0);
+        })
+        .map(|_| ())
+    }
+
     /// フォルダを中身ごと消す。
     pub fn remove_all(&self, path: &[u8]) -> io::Result<()> {
         let a = self.lstat(path)?;
@@ -764,6 +1038,11 @@ impl WriteReply {
     pub fn wait(self) -> io::Result<()> {
         Sftp::status(self.0.wait()?, "書き込み")
     }
+}
+
+fn put_bytes(b: &mut Vec<u8>, s: &[u8]) {
+    b.extend_from_slice(&(s.len() as u32).to_be_bytes());
+    b.extend_from_slice(s);
 }
 
 fn read_packet(r: &mut dyn Read) -> io::Result<(u8, Vec<u8>)> {
@@ -876,6 +1155,82 @@ mod tests {
                 .as_os_str()
                 .as_bytes()
         );
+    }
+
+    #[test]
+    fn openssh_extensions() {
+        let Some(s) = client() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().as_os_str().as_bytes().to_vec();
+        let p = |n: &str| crate::join_remote(&d, n.as_bytes());
+        std::fs::write(dir.path().join("a.txt"), "hello").unwrap();
+        // シンボリックリンク（OpenSSH の引数の順）と読み出し
+        s.symlink(b"a.txt", &p("link")).unwrap();
+        assert_eq!(s.readlink(&p("link")).unwrap(), b"a.txt");
+        assert!(s.lstat(&p("link")).unwrap().is_symlink());
+        assert_eq!(
+            std::fs::read_link(dir.path().join("link")).unwrap(),
+            std::path::Path::new("a.txt")
+        );
+        // 一覧の長い形式（ls -l 相当）
+        let e = s
+            .read_dir(&d)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.name == b"a.txt")
+            .unwrap();
+        assert!(e.longname.starts_with(b"-"), "{:?}", e.longname);
+        if s.has_extension("hardlink@openssh.com") {
+            s.hardlink(&p("a.txt"), &p("hard")).unwrap();
+            assert_eq!(std::fs::read(dir.path().join("hard")).unwrap(), b"hello");
+        }
+        if s.has_extension("statvfs@openssh.com") {
+            let v = s.statvfs(&d).unwrap();
+            assert!(v.total_bytes() > 0);
+            assert!(v.available_bytes() <= v.total_bytes());
+        }
+        if s.has_extension("limits@openssh.com") {
+            let l = s.limits().unwrap();
+            assert!(l.max_read > 0 && l.max_write > 0);
+        }
+        if s.has_extension("users-groups-by-id@openssh.com") {
+            let (u, g) = s.names_by_id(&[0], &[0]).unwrap();
+            assert_eq!(u.len(), 1);
+            assert_eq!(g.len(), 1);
+        }
+        if s.has_extension("copy-data") {
+            let from = s.open(&p("a.txt"), open::READ, &Attrs::default()).unwrap();
+            let to = s
+                .open(
+                    &p("copy.txt"),
+                    open::WRITE | open::CREATE | open::TRUNCATE,
+                    &Attrs::default(),
+                )
+                .unwrap();
+            s.copy_data(&from, 0, 0, &to, 0).unwrap();
+            s.close(&from).unwrap();
+            s.close(&to).unwrap();
+            assert_eq!(
+                std::fs::read(dir.path().join("copy.txt")).unwrap(),
+                b"hello"
+            );
+        }
+        // 権限をリンクそのものではなく指す先に設定しない（lsetstat、なければ setstat）
+        s.lsetstat(
+            &p("a.txt"),
+            &Attrs {
+                mtime: Some(1_000_000_000),
+                atime: Some(1_000_000_000),
+                ..Attrs::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(s.stat(&p("a.txt")).unwrap().mtime, Some(1_000_000_000));
+        // 対応していない拡張は Unsupported
+        if !s.has_extension("check-file-name") {
+            let e = s.check_file(&p("a.txt"), "sha256").unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::Unsupported);
+        }
     }
 
     #[test]

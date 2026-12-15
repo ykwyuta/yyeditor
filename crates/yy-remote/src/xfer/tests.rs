@@ -181,6 +181,8 @@ struct Harness {
     journal: Journal,
     /// シェル 1 本の方式（[`crate::shellsession`]）で接続する
     shell_session: bool,
+    /// 速度の上限（バイト/秒）
+    speed_limit: u64,
 }
 
 impl Harness {
@@ -196,6 +198,7 @@ impl Harness {
             connections: AtomicI64::new(0),
             journal: Journal::new(dir.join("journal")),
             shell_session: false,
+            speed_limit: 0,
         }
     }
 
@@ -249,6 +252,7 @@ impl Harness {
             scp_chunk,
             transport: None,
             hasher,
+            speed_limit: self.speed_limit,
         };
         run(job, &mut cx);
     }
@@ -309,6 +313,51 @@ fn sftp_upload_resumes_after_disconnects() {
 #[test]
 fn scp_upload_resumes_after_disconnects() {
     upload(Protocol::Scp, 3_000_000, &[700_000, 900_000], 256 << 10);
+}
+
+/// 速度の上限を守る（平均がそれを超えない）。
+fn limited(protocol: Protocol, direction: Direction) {
+    if !tools(protocol) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src.bin");
+    let content = data(600_000);
+    std::fs::write(&src, &content).unwrap();
+    let dst = dir.path().join("dst.bin");
+    let mut h = Harness::new(dir.path(), &[]);
+    h.speed_limit = 2_000_000;
+    let mut job = match direction {
+        Direction::Upload => upload_job(1, protocol, &src, uri(&dst), false).unwrap(),
+        Direction::Download => download_job(
+            1,
+            protocol,
+            uri(&src),
+            content.len() as u64,
+            mtime_of(&std::fs::metadata(&src).unwrap()),
+            &dst,
+            false,
+        ),
+    };
+    let start = std::time::Instant::now();
+    h.run(&mut job, 1, 64 << 10);
+    let took = start.elapsed();
+    assert_eq!(job.state, State::Done, "{}", h.dump());
+    assert_eq!(std::fs::read(&dst).unwrap(), content);
+    // 600 KB を 2 MB/秒 なら 0.3 秒（最後の端数の分だけ早く終わることがある）
+    assert!(
+        took >= Duration::from_millis(200),
+        "{protocol:?} {direction:?} {took:?}"
+    );
+}
+
+#[test]
+fn transfers_keep_to_the_speed_limit() {
+    for protocol in [Protocol::Sftp, Protocol::Scp] {
+        for direction in [Direction::Upload, Direction::Download] {
+            limited(protocol, direction);
+        }
+    }
 }
 
 fn download(protocol: Protocol) {

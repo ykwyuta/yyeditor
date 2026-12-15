@@ -9,7 +9,15 @@
 //! （`yy_remote::xfer`。SFTP・SCP）を使う。接続（組み込みの SSH・踏み台・プロキシ・ホスト鍵・
 //! 保存したパスワード・接続の記録）、同梱フォント、設定、ダイアログはエディタ・ターミナルと共通。
 
+mod bookmarks;
+mod console;
+mod findui;
+mod keepui;
+pub use console::run_sftp_console;
+mod props;
 mod queue;
+mod syncui;
+mod xferopts;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -695,7 +703,13 @@ fn create(ssh: Option<yy_remote::ConnectorFactory>) -> Result<HWND> {
                 Some(LPARAM(&col as *const _ as isize)),
             );
         }
-        let queue = queue::Queue::create(frame, instance, ui_font, dpi)?;
+        let queue = queue::Queue::create(
+            frame,
+            instance,
+            ui_font,
+            dpi,
+            config.transfer.parallel as usize,
+        )?;
         crate::remote::install(
             crate::remote::RemoteState::new(ssh, config.remote.clone()),
             crate::remote::Host {
@@ -782,6 +796,24 @@ fn create_menu() -> Result<HMENU> {
         item(edit, ID_NEW_FOLDER, w!("新しいフォルダ(&N)\tCtrl+Shift+N"))?;
         sep(edit)?;
         item(edit, ID_COPY_PATH, w!("パスをコピー(&C)"))?;
+        item(edit, findui::ID_FIND, w!("ファイルの検索(&F)...\tCtrl+F"))?;
+        sep(edit)?;
+        item(edit, props::ID_PROPERTIES, w!("プロパティ(&P)\tAlt+Enter"))?;
+        item(edit, props::ID_CHMOD, w!("権限の変更(&H)..."))?;
+        item(edit, props::ID_CHOWN, w!("所有者の変更(&O)..."))?;
+        item(edit, props::ID_TOUCH, w!("更新日時の変更(&T)..."))?;
+        item(
+            edit,
+            props::ID_SYMLINK,
+            w!("シンボリックリンクを作る(&L)..."),
+        )?;
+        item(edit, props::ID_DUPLICATE, w!("接続先で複製(&U)..."))?;
+        item(
+            edit,
+            props::ID_CHECKSUM,
+            w!("ハッシュ (SHA-256) を計算(&K)"),
+        )?;
+        item(edit, props::ID_SPACE, w!("空き容量(&V)"))?;
         let view = CreatePopupMenu()?;
         item(view, ID_REFRESH, w!("最新の情報に更新(&R)\tF5"))?;
         item(view, ID_HIDDEN, w!("隠しファイルを表示(&H)"))?;
@@ -790,6 +822,17 @@ fn create_menu() -> Result<HMENU> {
         item(view, ID_FORWARD, w!("進む(&F)\tAlt+→"))?;
         item(view, ID_UP, w!("上のフォルダ(&U)\tAlt+↑"))?;
         item(view, ID_FOCUS_ADDRESS, w!("アドレスバー(&A)\tCtrl+L"))?;
+        sep(view)?;
+        item(
+            view,
+            bookmarks::ID_BOOKMARKS,
+            w!("ブックマーク(&K)...\tCtrl+B"),
+        )?;
+        item(
+            view,
+            bookmarks::ID_BOOKMARK_ADD,
+            w!("このフォルダをブックマーク(&M)\tCtrl+Shift+B"),
+        )?;
         sep(view)?;
         item(view, ID_SHOW_JOBS, w!("転送の一覧(&J)"))?;
         item(view, ID_SHOW_LOG, w!("転送の記録(&L)"))?;
@@ -801,6 +844,22 @@ fn create_menu() -> Result<HMENU> {
             xfer,
             ID_DOWNLOAD_TO,
             w!("保存先を選んでダウンロード(&S)..."),
+        )?;
+        sep(xfer)?;
+        item(
+            xfer,
+            syncui::ID_SYNC,
+            w!("同期(&Y)...（手元のフォルダと比べて合わせる）"),
+        )?;
+        item(
+            xfer,
+            xferopts::ID_XFER_OPTIONS,
+            w!("転送の設定(&O)...（ファイルマスク・新しいものだけ）"),
+        )?;
+        item(
+            xfer,
+            keepui::ID_KEEP,
+            w!("最新に保つ(&K)...（手元のフォルダの変更を送り続ける）"),
         )?;
         sep(xfer)?;
         item(xfer, ID_PROTO_SFTP, w!("SFTP で転送する"))?;
@@ -861,6 +920,7 @@ fn shortcut(msg: &MSG) -> bool {
             VK_LEFT => ID_BACK,
             VK_RIGHT => ID_FORWARD,
             VK_UP => ID_UP,
+            VK_RETURN if in_list => props::ID_PROPERTIES,
             _ => return false,
         };
         post_command(frame, cmd);
@@ -872,6 +932,9 @@ fn shortcut(msg: &MSG) -> bool {
         (true, false, VK_U) => ID_UPLOAD,
         (true, false, VK_D) => ID_DOWNLOAD,
         (true, false, VK_L) => ID_FOCUS_ADDRESS,
+        (true, false, VK_F) => findui::ID_FIND,
+        (true, false, VK_B) => bookmarks::ID_BOOKMARKS,
+        (true, true, VK_B) => bookmarks::ID_BOOKMARK_ADD,
         (true, true, VK_N) => ID_NEW_FOLDER,
         (true, false, VK_A) if in_list => ID_SELECT_ALL,
         (false, false, VK_F2) if in_list => ID_RENAME,
@@ -1038,6 +1101,7 @@ impl App {
             check(ID_PROTO_SFTP, protocol == Protocol::Sftp);
             check(ID_PROTO_SCP, protocol == Protocol::Scp);
             check(ID_HIDDEN, self.show_hidden);
+            check(keepui::ID_KEEP, keepui::active());
             check(ID_USE_AGENT, crate::remote::use_agent());
         }
     }
@@ -1677,6 +1741,10 @@ extern "system" fn frame_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
             on_rename(hwnd, wparam, lparam);
             LRESULT(0)
         }
+        keepui::WM_APP_KEEP => {
+            keepui::on_changes(hwnd);
+            LRESULT(0)
+        }
         WM_APP_XFER_REFRESH => {
             if with(|a| a.queue.take_refresh(a.loc.as_ref())) == Some(true) {
                 refresh();
@@ -1728,6 +1796,7 @@ extern "system" fn frame_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
             LRESULT(0)
         }
         WM_DESTROY => {
+            keepui::stop();
             unsafe { PostQuitMessage(0) };
             LRESULT(0)
         }
@@ -1736,7 +1805,31 @@ extern "system" fn frame_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
 }
 
 fn command(hwnd: HWND, id: u16) {
-    if crate::diagnosticui::command(hwnd, id) {
+    if crate::diagnosticui::command(hwnd, id) || props::command(hwnd, id) {
+        return;
+    }
+    if id == syncui::ID_SYNC {
+        syncui::run(hwnd);
+        return;
+    }
+    if id == bookmarks::ID_BOOKMARK_ADD {
+        bookmarks::add(hwnd);
+        return;
+    }
+    if id == bookmarks::ID_BOOKMARKS {
+        bookmarks::show(hwnd);
+        return;
+    }
+    if id == keepui::ID_KEEP {
+        keepui::toggle(hwnd);
+        return;
+    }
+    if id == xferopts::ID_XFER_OPTIONS {
+        xferopts::run(hwnd);
+        return;
+    }
+    if id == findui::ID_FIND {
+        findui::run(hwnd);
         return;
     }
     match id {
@@ -1924,16 +2017,16 @@ fn command(hwnd: HWND, id: u16) {
                 let Some(path) = yy_config::connections::default_path() else {
                     return;
                 };
-                let mut host = crate::remote::host_settings(&target).unwrap_or_default();
+                // 使っている設定（ホスト名で接続していても、その接続名の設定）に保存する
+                let (name, mut host) = crate::remote::host_entry(&target)
+                    .unwrap_or_else(|| (target.host.clone(), Default::default()));
                 host.protocol = Some(if id == ID_PROTO_SCP {
                     yy_config::TransferProtocol::Scp
                 } else {
                     yy_config::TransferProtocol::Sftp
                 });
                 host.use_agent = Some(false);
-                if let Err(e) =
-                    yy_config::connections::Profiles::edit(&path, &target.host, Some(host))
-                {
+                if let Err(e) = yy_config::connections::Profiles::edit(&path, &name, Some(host)) {
                     error_box(hwnd, &e);
                     return;
                 }
@@ -2332,13 +2425,24 @@ fn list_menu(hwnd: HWND) {
             let _ = sep();
             if sel == 1 {
                 let _ = item(ID_RENAME, "名前の変更(&M)");
+                let _ = item(props::ID_DUPLICATE, "接続先で複製(&U)...");
+                let _ = item(props::ID_SYMLINK, "シンボリックリンクを作る(&L)...");
             }
             let _ = item(ID_DELETE, "削除(&X)");
             let _ = item(ID_COPY_PATH, "パスをコピー(&C)");
             let _ = sep();
+            let _ = item(props::ID_CHMOD, "権限の変更(&H)...");
+            let _ = item(props::ID_CHOWN, "所有者の変更(&O)...");
+            let _ = item(props::ID_TOUCH, "更新日時の変更(&I)...");
+            let _ = item(props::ID_CHECKSUM, "ハッシュ (SHA-256) を計算(&K)");
+            let _ = item(props::ID_PROPERTIES, "プロパティ(&P)\tAlt+Enter");
+            let _ = sep();
         } else {
             let _ = item(ID_TERMINAL, "このフォルダをターミナルで開く(&T)");
             let _ = item(ID_COPY_PATH, "パスをコピー(&C)");
+            let _ = item(props::ID_SYMLINK, "シンボリックリンクを作る(&L)...");
+            let _ = item(props::ID_SPACE, "空き容量(&V)");
+            let _ = item(props::ID_PROPERTIES, "このフォルダのプロパティ(&P)");
             let _ = sep();
         }
         let _ = item(ID_UPLOAD, "ファイルをアップロード(&U)...");

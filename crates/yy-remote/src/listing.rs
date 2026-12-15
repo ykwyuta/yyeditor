@@ -224,6 +224,33 @@ impl RemoteFs for CommandListFs {
     fn hash(&self, path: &[u8], len: u64) -> io::Result<Option<Vec<u8>>> {
         self.inner.hash(path, len)
     }
+    fn details(&self, path: &[u8]) -> io::Result<crate::ops::Details> {
+        self.inner.details(path)
+    }
+    fn set_mode(&self, path: &[u8], mode: u32) -> io::Result<()> {
+        self.inner.set_mode(path, mode)
+    }
+    fn set_mtime(&self, path: &[u8], mtime: i64) -> io::Result<()> {
+        self.inner.set_mtime(path, mtime)
+    }
+    fn set_owner(&self, path: &[u8], owner: &crate::ops::Owner) -> io::Result<()> {
+        self.inner.set_owner(path, owner)
+    }
+    fn symlink(&self, target: &[u8], link: &[u8]) -> io::Result<()> {
+        self.inner.symlink(target, link)
+    }
+    fn read_link(&self, path: &[u8]) -> io::Result<Vec<u8>> {
+        self.inner.read_link(path)
+    }
+    fn copy(&self, from: &[u8], to: &[u8]) -> io::Result<()> {
+        self.inner.copy(from, to)
+    }
+    fn checksum(&self, path: &[u8], alg: crate::ops::HashAlg) -> io::Result<String> {
+        self.inner.checksum(path, alg)
+    }
+    fn space(&self, path: &[u8]) -> io::Result<crate::ops::Space> {
+        self.inner.space(path)
+    }
     fn read_dir(&self, path: &[u8]) -> io::Result<Vec<DirEntry>> {
         let span = self.transport.diagnostics().span("directory.list");
         span.metadata(&[

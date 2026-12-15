@@ -3,6 +3,7 @@
 use std::io;
 use std::sync::Arc;
 
+use crate::ops::{Details, HashAlg, Owner, Space};
 use crate::{DirEntry, FileId, FileInfo, FileKind, RemoteFs, Transport, run, shell_quote};
 
 // A tag plus six NUL-delimited stat fields. Non-UTF8/newline names are preserved.
@@ -211,6 +212,104 @@ impl RemoteFs for ShellFs {
             cmd.extend_from_slice(b"; fi");
         }
         self.command(&cmd).map(|_| ())
+    }
+    fn details(&self, path: &[u8]) -> io::Result<Details> {
+        let mut cmd = b"p=".to_vec();
+        cmd.extend(shell_quote(&self.path(path)?));
+        cmd.extend_from_slice(
+            b"; if [ ! -e \"$p\" ] && [ ! -L \"$p\" ]; then exit 73; fi; \
+stat --printf='%f\\0%u\\0%g\\0%U\\0%G\\0%s\\0%Y\\0%X\\0' -- \"$p\" || exit 74; \
+if [ -L \"$p\" ]; then printf L; readlink -z -- \"$p\"; fi",
+        );
+        let out = self.command(&cmd)?;
+        crate::ops::parse_stat_details(&out).ok_or_else(bad)
+    }
+    fn set_mode(&self, path: &[u8], mode: u32) -> io::Result<()> {
+        let mut cmd = format!("chmod {:o} -- ", mode & 0o7777).into_bytes();
+        cmd.extend(shell_quote(&self.path(path)?));
+        self.command(&cmd).map(|_| ())
+    }
+    fn set_mtime(&self, path: &[u8], mtime: i64) -> io::Result<()> {
+        let mut cmd = format!("touch -h -m -d @{mtime} -- ").into_bytes();
+        cmd.extend(shell_quote(&self.path(path)?));
+        self.command(&cmd).map(|_| ())
+    }
+    fn set_owner(&self, path: &[u8], owner: &Owner) -> io::Result<()> {
+        let clean = |v: &Option<String>| -> io::Result<Option<String>> {
+            match v.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                None => Ok(None),
+                Some(s) if s.starts_with('-') || s.contains([':', '\0']) => Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("所有者・グループの名前が正しくありません: {s}"),
+                )),
+                Some(s) => Ok(Some(s.to_owned())),
+            }
+        };
+        let spec = match (clean(&owner.owner)?, clean(&owner.group)?) {
+            (None, None) => return Ok(()),
+            (Some(o), None) => o,
+            (None, Some(g)) => format!(":{g}"),
+            (Some(o), Some(g)) => format!("{o}:{g}"),
+        };
+        let mut cmd = b"chown -h -- ".to_vec();
+        cmd.extend(shell_quote(spec.as_bytes()));
+        cmd.push(b' ');
+        cmd.extend(shell_quote(&self.path(path)?));
+        self.command(&cmd).map(|_| ())
+    }
+    fn symlink(&self, target: &[u8], link: &[u8]) -> io::Result<()> {
+        if target.contains(&0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "パスにNULを含められません",
+            ));
+        }
+        let link = shell_quote(&self.path(link)?);
+        let mut cmd = b"if [ -e ".to_vec();
+        cmd.extend(&link);
+        cmd.extend_from_slice(b" ] || [ -L ");
+        cmd.extend(&link);
+        cmd.extend_from_slice(b" ]; then exit 75; fi; ln -s -- ");
+        cmd.extend(shell_quote(target));
+        cmd.push(b' ');
+        cmd.extend(&link);
+        self.command(&cmd).map(|_| ())
+    }
+    fn read_link(&self, path: &[u8]) -> io::Result<Vec<u8>> {
+        let mut cmd = b"readlink -z -- ".to_vec();
+        cmd.extend(shell_quote(&self.path(path)?));
+        let out = self.command(&cmd)?;
+        out.strip_suffix(&[0]).map(<[u8]>::to_vec).ok_or_else(bad)
+    }
+    fn copy(&self, from: &[u8], to: &[u8]) -> io::Result<()> {
+        let from = self.path(from)?;
+        let to = self.path(to)?;
+        if to.starts_with(&from) && to.get(from.len()) == Some(&b'/') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "フォルダをその中に複製できません",
+            ));
+        }
+        let (from, to) = (shell_quote(&from), shell_quote(&to));
+        let mut cmd = b"if [ -e ".to_vec();
+        cmd.extend(&to);
+        cmd.extend_from_slice(b" ] || [ -L ");
+        cmd.extend(&to);
+        cmd.extend_from_slice(b" ]; then exit 75; fi; cp -pPR -- ");
+        cmd.extend(&from);
+        cmd.push(b' ');
+        cmd.extend(&to);
+        self.command(&cmd).map(|_| ())
+    }
+    fn checksum(&self, path: &[u8], alg: HashAlg) -> io::Result<String> {
+        let mut cmd = format!("{} -b -- ", alg.command()).into_bytes();
+        cmd.extend(shell_quote(&self.path(path)?));
+        crate::ops::parse_sum(&self.command(&cmd)?).ok_or_else(bad)
+    }
+    fn space(&self, path: &[u8]) -> io::Result<Space> {
+        let mut cmd = b"LC_ALL=C df -Pk -- ".to_vec();
+        cmd.extend(shell_quote(&self.path(path)?));
+        crate::ops::parse_df(&self.command(&cmd)?).ok_or_else(bad)
     }
 }
 

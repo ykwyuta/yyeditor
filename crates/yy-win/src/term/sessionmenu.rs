@@ -192,11 +192,7 @@ fn fill_hosts(menu: HMENU) {
         let Some(target) = Target::parse(&name) else {
             continue;
         };
-        let configured = config
-            .host
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(&target.host))
-            .map(|(_, h)| h);
+        let configured = yy_remote::policy::host(&config, &target);
         let kind = configured.and_then(|h| match h.terminal_multiplexer {
             TerminalMultiplexer::None => None,
             TerminalMultiplexer::Tmux => Some(Multiplexer::Tmux),
