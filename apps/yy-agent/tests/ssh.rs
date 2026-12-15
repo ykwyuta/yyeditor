@@ -40,6 +40,8 @@ struct TestServer {
     host_key: PublicKey,
     /// 認証の試行回数
     auth_attempts: Arc<AtomicUsize>,
+    /// 受けた認証要求の方式（none・keyboard-interactive・password・publickey）の順
+    auth_methods: Arc<Mutex<Vec<&'static str>>>,
     /// 踏み台として中継を頼まれた接続先
     forwards: Arc<Mutex<Vec<String>>>,
     /// 端末の要求（`pty xterm-256color 80x24`・`resize 100x30`）
@@ -51,31 +53,71 @@ struct TestServer {
 struct Handler {
     allowed_keys: Arc<Vec<PublicKey>>,
     auth_attempts: Arc<AtomicUsize>,
+    auth_methods: Arc<Mutex<Vec<&'static str>>>,
+    /// この接続で最初に受けた none 以外の認証要求の方式。認証を中継するゲートウェイと同じく、
+    /// keyboard-interactive が先に来た接続ではパスワードを受け付けない。
+    first_method: Option<&'static str>,
     channels: Arc<Mutex<HashMap<ChannelId, Channel<Msg>>>>,
     forwards: Arc<Mutex<Vec<String>>>,
     ptys: Arc<Mutex<Vec<String>>>,
 }
 
+impl Handler {
+    fn record(&mut self, method: &'static str) {
+        self.auth_methods.lock().unwrap().push(method);
+        self.first_method.get_or_insert(method);
+    }
+}
+
+/// 公開鍵とパスワードだけを受け付ける（keyboard-interactive は受け付けない）。
+fn password_or_key() -> Auth {
+    Auth::Reject {
+        proceed_with_methods: Some(MethodSet::from(
+            &[MethodKind::Password, MethodKind::PublicKey][..],
+        )),
+        partial_success: false,
+    }
+}
+
 impl server::Handler for Handler {
     type Error = russh::Error;
 
+    async fn auth_none(&mut self, _: &str) -> Result<Auth, Self::Error> {
+        self.auth_methods.lock().unwrap().push("none");
+        Ok(password_or_key())
+    }
+
+    async fn auth_keyboard_interactive<'a>(
+        &'a mut self,
+        _: &str,
+        _: &str,
+        _: Option<server::Response<'a>>,
+    ) -> Result<Auth, Self::Error> {
+        self.record("keyboard-interactive");
+        Ok(password_or_key())
+    }
+
     async fn auth_password(&mut self, _: &str, password: &str) -> Result<Auth, Self::Error> {
         self.auth_attempts.fetch_add(1, Ordering::SeqCst);
+        self.record("password");
         // OpenSSH と同じく、間違えてもパスワードを入れ直せる
-        Ok(if password == PASSWORD {
-            Auth::Accept
-        } else {
-            Auth::Reject {
-                proceed_with_methods: Some(MethodSet::from(
-                    &[MethodKind::Password, MethodKind::PublicKey][..],
-                )),
-                partial_success: false,
-            }
-        })
+        Ok(
+            if password == PASSWORD && self.first_method == Some("password") {
+                Auth::Accept
+            } else {
+                Auth::Reject {
+                    proceed_with_methods: Some(MethodSet::from(
+                        &[MethodKind::Password, MethodKind::PublicKey][..],
+                    )),
+                    partial_success: false,
+                }
+            },
+        )
     }
 
     async fn auth_publickey(&mut self, _: &str, key: &PublicKey) -> Result<Auth, Self::Error> {
         self.auth_attempts.fetch_add(1, Ordering::SeqCst);
+        self.record("publickey");
         let ok = self
             .allowed_keys
             .iter()
@@ -320,12 +362,15 @@ impl TestServer {
             ..server::Config::default()
         });
         let auth_attempts = Arc::new(AtomicUsize::new(0));
+        let auth_methods = Arc::new(Mutex::new(Vec::new()));
         let forwards = Arc::new(Mutex::new(Vec::new()));
         let ptys = Arc::new(Mutex::new(Vec::new()));
         let handler = Handler {
             ptys: ptys.clone(),
             allowed_keys: Arc::new(allowed_keys),
             auth_attempts: auth_attempts.clone(),
+            auth_methods: auth_methods.clone(),
+            first_method: None,
             channels: Arc::default(),
             forwards: forwards.clone(),
         };
@@ -348,6 +393,7 @@ impl TestServer {
             port,
             host_key,
             auth_attempts,
+            auth_methods,
             forwards,
             ptys,
             _rt: rt,
@@ -956,9 +1002,17 @@ fn remembers_passwords() {
         save: true,
         ..Answers::default()
     };
-    c.connect(&server.spec(vec![]), &p, &ConnectLog::new())
-        .unwrap();
+    let log = ConnectLog::new();
+    c.connect(&server.spec(vec![]), &p, &log).unwrap();
     assert_eq!(p.log(), ["password", "password"]);
+    // WinSCP（PuTTY）と同じく none で受け付ける方法を尋ね、受け付けない keyboard-interactive は送らない
+    // （送ると、認証を中継するゲートウェイでは正しいパスワードも通らない）
+    assert_eq!(
+        *server.auth_methods.lock().unwrap(),
+        ["none", "password", "password"]
+    );
+    assert!(log.contains("サーバーが受け付ける方法: password, publickey"));
+    assert!(!log.contains("keyboard-interactive"));
     assert_eq!(store.load(&key).unwrap().password, PASSWORD);
 
     // 次からは尋ねない
