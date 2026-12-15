@@ -221,7 +221,8 @@ mod tests {
     /// 同梱ヘルプの「WinSCPで接続できるゲートウェイにyysftpで接続する」の例がそのまま読める。
     #[test]
     fn gateway_guide_example_loads() {
-        let help = include_str!("../../yy-win/help/help.md");
+        // Windowsのチェックアウトでは改行がCRLFになる。
+        let help = include_str!("../../yy-win/help/help.md").replace("\r\n", "\n");
         let section = &help[help.find("{#sftp-gateway-winscp}").unwrap()..];
         let start = section.find("```toml\n").unwrap() + "```toml\n".len();
         let text = &section[start..start + section[start..].find("```").unwrap()];
