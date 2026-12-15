@@ -1,5 +1,7 @@
 # SSHゲートウェイ経由の転送
 
+WinSCPで接続できているゲートウェイなら、まず同梱ヘルプの[WinSCPで接続できるゲートウェイにyysftpで接続する](../../crates/yy-win/help/help.md#sftp-gateway-winscp)の手順で、WinSCPの設定を写してください。以下は設定ファイルで書く場合の例です。
+
 [設定例](gateway-examples.toml)から必要な項目を、ヘルプ → 設定ファイルを開くで開いた`config.toml`へ統合してください。実際のホスト名・ユーザー名・許可された接続方式へ置き換え、yysftpを再起動します。既存の`[transfer]`等がある場合、同名のセクションを重複させず項目を追加・変更します。
 
 接続先に`internal`、`sftp-proxy`または`sftp-command`を指定します。方式の選び方と制約は[同梱ヘルプ](../../crates/yy-win/help/help.md#sftp-gateway)を参照してください。

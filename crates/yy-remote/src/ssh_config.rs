@@ -189,6 +189,59 @@ pub struct HostOverride {
     pub sftp_server: Option<String>,
 }
 
+/// 接続先の設定の候補（[`find_host`] に渡す）。
+pub struct HostKey<'a> {
+    /// 接続名
+    pub name: &'a str,
+    pub hostname: Option<&'a str>,
+    pub user: Option<&'a str>,
+    pub port: Option<u16>,
+}
+
+/// `target` に使う接続先の設定（`keys` の位置）を選ぶ。
+///
+/// 1. 接続名が同じもの（大文字と小文字は区別しない）。
+/// 2. なければ、ホスト名（`hostname`）とポート（省略は 22）が同じもの。ユーザー名も同じものがあればそれを
+///    優先する。それでも 2 つ以上あれば、どれを使うか決められないので使わない（`Err` に候補の名前）。
+///
+/// ゲートウェイの設定（シェル 1 本の方式など）を、接続名ではなく実際のホスト名・IP アドレスで接続したときや、
+/// ワークスペース・履歴に実際のホスト名で残っているときにも使うため。
+pub fn find_host(keys: &[HostKey<'_>], target: &Target) -> Result<Option<usize>, Vec<String>> {
+    if let Some(i) = keys
+        .iter()
+        .position(|k| k.name.eq_ignore_ascii_case(&target.host))
+    {
+        return Ok(Some(i));
+    }
+    let port = target.port.unwrap_or(22);
+    let same: Vec<usize> = keys
+        .iter()
+        .enumerate()
+        .filter(|(_, k)| {
+            k.hostname
+                .is_some_and(|h| !h.contains('%') && h.eq_ignore_ascii_case(&target.host))
+                && k.port.unwrap_or(22) == port
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let narrowed: Vec<usize> = match &target.user {
+        Some(u) if same.len() > 1 => {
+            let by_user: Vec<usize> = same
+                .iter()
+                .copied()
+                .filter(|&i| keys[i].user == Some(u.as_str()))
+                .collect();
+            if by_user.is_empty() { same } else { by_user }
+        }
+        _ => same,
+    };
+    match narrowed.as_slice() {
+        [] => Ok(None),
+        [i] => Ok(Some(*i)),
+        many => Err(many.iter().map(|&i| keys[i].name.to_owned()).collect()),
+    }
+}
+
 /// 接続先を解決するための材料。
 #[derive(Clone, Debug, Default)]
 pub struct Resolver {
@@ -229,6 +282,21 @@ impl Resolver {
         }
     }
 
+    /// `target` に使う接続先の設定の位置（[`find_host`]。決められなければ `None`）。
+    pub fn find(&self, target: &Target) -> Option<usize> {
+        let keys: Vec<HostKey<'_>> = self
+            .hosts
+            .iter()
+            .map(|(name, h)| HostKey {
+                name,
+                hostname: h.hostname.as_deref(),
+                user: h.user.as_deref(),
+                port: h.port,
+            })
+            .collect();
+        find_host(&keys, target).ok().flatten()
+    }
+
     /// 接続先を解決する。
     pub fn resolve(&self, target: &Target) -> HostSpec {
         self.resolve_at(target, 0)
@@ -236,10 +304,8 @@ impl Resolver {
 
     fn resolve_at(&self, target: &Target, depth: usize) -> HostSpec {
         let own = self
-            .hosts
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(&target.host))
-            .map(|(_, h)| h.clone())
+            .find(target)
+            .map(|i| self.hosts[i].1.clone())
             .unwrap_or_default();
         let sc = parse_for_host(&self.ssh_config, &target.host);
         let hostname = own

@@ -43,6 +43,8 @@ pub struct Conn {
     pub protocol: Protocol,
     /// 最初に開くフォルダ（`sftp://host/path` のパス。なければホーム）
     pub initial_dir: Option<Vec<u8>>,
+    /// 接続先ごとの転送の調整（`None` ならスクリプトの既定）
+    pub tuning: Option<crate::policy::Tuning>,
 }
 
 /// `open` の相手に接続するもの。
@@ -144,8 +146,10 @@ pub struct Script<'a> {
     interactive: bool,
     /// SCP のアップロードで 1 回に送る量
     pub scp_chunk: u64,
-    /// 速度の上限（バイト/秒。0 なら制限しない。`option speed`）
+    /// 速度の上限（バイト/秒。0 なら制限しない。接続先の設定がなければこれ）
     pub speed_limit: u64,
+    /// `option speed` で決めた速度の上限（接続先の設定より優先）
+    speed_override: Option<u64>,
 }
 
 impl<'a> Script<'a> {
@@ -161,6 +165,7 @@ impl<'a> Script<'a> {
             interactive: false,
             scp_chunk: 32 << 20,
             speed_limit: 0,
+            speed_override: None,
         }
     }
 
@@ -608,13 +613,13 @@ impl<'a> Script<'a> {
             },
             // 速度の上限（KiB/秒。0・unlimited なら制限しない）
             "speed" => {
-                self.speed_limit = match v.as_str() {
+                self.speed_override = Some(match v.as_str() {
                     "" | "0" | "unlimited" => 0,
                     n => n
                         .parse::<u64>()
                         .map_err(|_| err("option speed は KiB/秒の数か unlimited です"))?
                         .saturating_mul(1024),
-                };
+                });
             }
             // 確かめる問い合わせはスクリプトでは出さない
             "confirm" | "echo" | "failonnomatch" | "reconnecttime" => {}
@@ -704,17 +709,24 @@ impl<'a> Script<'a> {
             };
         let cancel = AtomicBool::new(false);
         let mut progress = |_: &xfer::Job| {};
+        let tuning = c.tuning;
         let mut cx = xfer::Context {
             connect: &connect,
             log: &log,
             journal: None,
             cancel: &cancel,
             progress: &mut progress,
-            retry: xfer::Retry::default(),
-            scp_chunk: self.scp_chunk,
+            retry: xfer::Retry {
+                attempts: tuning.map_or(xfer::Retry::default().attempts, |t| t.retries),
+                ..xfer::Retry::default()
+            },
+            scp_chunk: tuning.map_or(self.scp_chunk, |t| t.scp_chunk),
             transport: Some(c.transport.clone()),
             hasher: None,
-            speed_limit: self.speed_limit,
+            speed_limit: self
+                .speed_override
+                .or(tuning.map(|t| t.speed_limit))
+                .unwrap_or(self.speed_limit),
         };
         xfer::run(&mut job, &mut cx);
         match job.state {
@@ -1097,6 +1109,7 @@ mod tests {
                     fs,
                     protocol,
                     initial_dir: path,
+                    tuning: None,
                 })
             }
         }

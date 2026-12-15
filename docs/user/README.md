@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | yyeditor | [同梱ヘルプ](../../crates/yy-win/help/help.md) / [アウトライン編集](outline.md) / [バイナリテンプレート](binary-templates.md) / [Markdown埋め込み](markdown-embeds.md) | [アウトライン作例](../../demo/outline/example.yyoutline) / [バイナリ定義](../../demo/binary-templates/) / [埋め込み作例](../../demo/markdown-embeds/main.md) |
 | yyterm | [同梱ヘルプのターミナル項目](../../crates/yy-win/help/help.md)（SSH、3270、tmux/screen、マクロ、タブログ） | [SSHマクロ](../../demo/yyterm/README.md) |
-| yysftp | [同梱ヘルプ](../../crates/yy-win/help/help.md#sftp-gateway) | [ゲートウェイ設定例](../../demo/yysftp/README.md) |
+| yysftp | [同梱ヘルプ](../../crates/yy-win/help/help.md#transfer) / [WinSCPで接続できるゲートウェイに接続する手順](../../crates/yy-win/help/help.md#sftp-gateway-winscp) / [ゲートウェイの方式と制約](../../crates/yy-win/help/help.md#sftp-gateway) | [ゲートウェイ設定例](../../demo/yysftp/README.md) |
 | yysheet | [同梱ヘルプ](../../crates/yy-win/help/sheet.md) | CSV・固定長ファイルを開く |
 | yyclip | [履歴・テンプレート・ファイル履歴](../../apps/yyclip/README.md) / [期限・定期作業](yyclip-deadlines.md) | 通知領域から起動 |
 | yytoolbox | [使い方](yytoolbox.md) / [同梱ヘルプ](../../apps/yytoolbox/help/help.md) | [ダミーCSVの8分野の定義](../../demo/yytoolbox/README.md) |

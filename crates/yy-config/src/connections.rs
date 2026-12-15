@@ -129,6 +129,15 @@ pub fn validate_host(h: &RemoteHost) -> Result<(), String> {
     if h.port == Some(0) {
         return Err("ポートは1～65535です".into());
     }
+    if h.parallel.is_some_and(|n| !(1..=8).contains(&n)) {
+        return Err("同時に転送する数は1～8です".into());
+    }
+    if h.scp_chunk_mb.is_some_and(|n| !(1..=4096).contains(&n)) {
+        return Err("SCPで1回に送る量は1～4096 MiBです".into());
+    }
+    if h.retries == Some(0) {
+        return Err("再接続の回数は1以上です".into());
+    }
     if h.protocol.is_some() && h.use_agent == Some(true) {
         return Err("SFTP/SCP指定と専用エージェントは併用できません".into());
     }
@@ -207,6 +216,26 @@ mod tests {
         let before = std::fs::read(&path).unwrap();
         assert!(Profiles::edit(&path, "bad name", Some(RemoteHost::default())).is_err());
         assert_eq!(std::fs::read(path).unwrap(), before);
+    }
+
+    /// 同梱ヘルプの「WinSCPで接続できるゲートウェイにyysftpで接続する」の例がそのまま読める。
+    #[test]
+    fn gateway_guide_example_loads() {
+        let help = include_str!("../../yy-win/help/help.md");
+        let section = &help[help.find("{#sftp-gateway-winscp}").unwrap()..];
+        let start = section.find("```toml\n").unwrap() + "```toml\n".len();
+        let text = &section[start..start + section[start..].find("```").unwrap()];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("connections.toml");
+        std::fs::write(&path, text).unwrap();
+        let p = Profiles::load(&path).unwrap();
+        let h = &p.hosts["gw-prod"];
+        assert!(h.ssh.shell_session);
+        assert_eq!(h.hostname.as_deref(), Some("gateway.example.com"));
+        assert_eq!(
+            h.identity_file.as_deref(),
+            Some(r"C:\Users\yamada\.ssh\id_ed25519")
+        );
     }
 
     #[test]

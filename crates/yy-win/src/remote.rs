@@ -769,7 +769,25 @@ pub(crate) fn use_agent() -> bool {
 }
 
 pub(crate) fn host_settings(target: &Target) -> Option<yy_config::RemoteHost> {
-    with_state(|r| yy_remote::policy::host(&r.config, target).cloned()).flatten()
+    host_entry(target).map(|(_, h)| h)
+}
+
+/// `target` への転送の調整（接続先の設定、なければ `[transfer]` の値。ゲートウェイは同時に 1 つ）。
+pub(crate) fn tuning(
+    target: &Target,
+    transfer: &yy_config::TransferConfig,
+) -> yy_remote::policy::Tuning {
+    with_state(|r| yy_remote::policy::tuning(&r.config, transfer, target)).unwrap_or_else(|| {
+        yy_remote::policy::tuning(&yy_config::RemoteConfig::default(), transfer, target)
+    })
+}
+
+/// `target` に使う接続先の設定とその接続名（接続名か、ホスト名・ポートが同じもの）。
+pub(crate) fn host_entry(target: &Target) -> Option<(String, yy_config::RemoteHost)> {
+    with_state(|r| {
+        yy_remote::policy::host_entry(&r.config, target).map(|(n, h)| (n.to_owned(), h.clone()))
+    })
+    .flatten()
 }
 
 pub(crate) fn reload_settings(config: yy_config::RemoteConfig) {
@@ -1092,15 +1110,19 @@ fn connect<T: Send + 'static>(
                 "読まない"
             }
         ));
-        if let Some(name) = r
-            .config
-            .host
-            .keys()
-            .find(|n| n.eq_ignore_ascii_case(&target.host))
-        {
-            log.note(format!(
-                "yyeditor の接続設定 [remote.host.{name}] を使います"
-            ));
+        match yy_remote::policy::lookup(&r.config, target) {
+            Ok(Some((name, _))) if name.eq_ignore_ascii_case(&target.host) => {
+                log.note(format!("yyeditor の接続設定 [remote.host.{name}] を使います"));
+            }
+            Ok(Some((name, _))) => log.note(format!(
+                "ホスト名が同じ接続設定 [remote.host.{name}] を使います（接続名で接続しても同じです）"
+            )),
+            Ok(None) => {}
+            Err(names) => log.note(format!(
+                "ホスト名が同じ接続設定が複数あり（{}）、どれを使うか決められないので使いません。\
+                 接続名で接続してください",
+                names.join("、")
+            )),
         }
         let spec = r.resolver().resolve(target);
         r.connector().map(|c| (c, spec))

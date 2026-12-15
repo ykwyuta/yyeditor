@@ -272,10 +272,10 @@ const LABELS: [&str; 36] = [
     "シェル1本で一覧・SCP（WinSCP方式）",
     "端末の永続セッション",
     "セッション名プレフィクス",
-    "",
-    "",
-    "",
-    "",
+    "同時に転送する数（空欄=既定）",
+    "SCPで1回に送る量（MiB）",
+    "速度の上限（KiB/秒、0=なし）",
+    "再接続の回数",
     "接続タイムアウト（秒）",
     "死活確認（秒、0=無効）",
     "未応答上限回数",
@@ -293,7 +293,7 @@ const PAGES: [&str; 6] = [
     "基本",
     "秘密鍵・接続経路",
     "SFTP・SCP／一覧・ポート転送",
-    "端末・セッション",
+    "端末・セッション／転送の調整",
     "SSH認証・接続維持",
     "SSH暗号・互換性",
 ];
@@ -303,6 +303,7 @@ fn choices(field: usize) -> &'static [&'static str] {
         10 => &["", "false", "true"],
         15 => &["", "lines", "nul", "ls"],
         18 => &["none", "tmux", "screen"],
+        20 => &["", "1", "2", "3", "4", "5", "6", "7", "8"],
         17 | 27..=29 | 34..=35 => &["false", "true"],
         _ => &[],
     }
@@ -358,6 +359,13 @@ impl Draft {
         }
         .into();
         values[19] = host.terminal_session_prefix.clone();
+        values[20] = host.parallel.map(|n| n.to_string()).unwrap_or_default();
+        values[21] = host.scp_chunk_mb.map(|n| n.to_string()).unwrap_or_default();
+        values[22] = host
+            .speed_limit_kb
+            .map(|n| n.to_string())
+            .unwrap_or_default();
+        values[23] = host.retries.map(|n| n.to_string()).unwrap_or_default();
         values[24] = host.ssh.connect_timeout_secs.to_string();
         values[25] = host
             .ssh
@@ -431,6 +439,20 @@ impl Draft {
             _ => return Err("端末セッションはnone/tmux/screenです".into()),
         };
         h.terminal_session_prefix = v[19].clone();
+        let number = |index: usize| -> Result<Option<u64>, String> {
+            option(&v[index])
+                .map(|s| {
+                    s.trim()
+                        .parse()
+                        .map_err(|_| format!("{}は整数です", LABELS[index]))
+                })
+                .transpose()
+        };
+        let small = |n: Option<u64>| n.map(|n| u32::try_from(n).unwrap_or(u32::MAX));
+        h.parallel = small(number(20)?);
+        h.scp_chunk_mb = small(number(21)?);
+        h.speed_limit_kb = number(22)?;
+        h.retries = small(number(23)?);
         for (index, target) in [
             (24, &mut h.ssh.connect_timeout_secs),
             (26, &mut h.ssh.keepalive_max),

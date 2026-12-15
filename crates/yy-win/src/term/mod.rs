@@ -832,12 +832,8 @@ fn tab_binding(
         return Ok(None);
     };
     let (kind, prefix) = with(|a| {
-        a.config
-            .remote
-            .host
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(&target.host))
-            .map(|(_, h)| (h.terminal_multiplexer, h.terminal_session_prefix.clone()))
+        yy_remote::policy::host(&a.config.remote, target)
+            .map(|h| (h.terminal_multiplexer, h.terminal_session_prefix.clone()))
             .unwrap_or_default()
     })
     .unwrap_or_default();

@@ -2017,16 +2017,16 @@ fn command(hwnd: HWND, id: u16) {
                 let Some(path) = yy_config::connections::default_path() else {
                     return;
                 };
-                let mut host = crate::remote::host_settings(&target).unwrap_or_default();
+                // 使っている設定（ホスト名で接続していても、その接続名の設定）に保存する
+                let (name, mut host) = crate::remote::host_entry(&target)
+                    .unwrap_or_else(|| (target.host.clone(), Default::default()));
                 host.protocol = Some(if id == ID_PROTO_SCP {
                     yy_config::TransferProtocol::Scp
                 } else {
                     yy_config::TransferProtocol::Sftp
                 });
                 host.use_agent = Some(false);
-                if let Err(e) =
-                    yy_config::connections::Profiles::edit(&path, &target.host, Some(host))
-                {
+                if let Err(e) = yy_config::connections::Profiles::edit(&path, &name, Some(host)) {
                     error_box(hwnd, &e);
                     return;
                 }

@@ -107,6 +107,8 @@ fn status(text: &str) {
 /// yysftp と同じ設定で接続する。
 struct UiOpener {
     default: Protocol,
+    /// `[transfer]`（接続先の設定がない項目の既定）
+    transfer: yy_config::TransferConfig,
 }
 
 impl Opener for UiOpener {
@@ -127,7 +129,20 @@ impl Opener for UiOpener {
         };
         let (target, dir) = parse_place(rest)
             .ok_or_else(|| io::Error::other(format!("接続先（{spec}）を読めません")))?;
-        let protocol = forced.unwrap_or_else(|| crate::remote::protocol(&target, self.default));
+        // シェル 1 本の方式の接続先は SFTP を使えない（ゲートウェイが拒否する）ので、sftp:// でも SCP
+        let shell_session =
+            crate::remote::host_settings(&target).is_some_and(|h| h.ssh.shell_session);
+        let protocol = match forced {
+            Some(Protocol::Sftp) if shell_session => {
+                status(&format!(
+                    "{target} はシェル 1 本の方式（shell_session）の接続先なので、SCP で転送します"
+                ));
+                Protocol::Scp
+            }
+            Some(p) => p,
+            None => crate::remote::protocol(&target, self.default),
+        };
+        let tuning = crate::remote::tuning(&target, &self.transfer);
         let to_io = io::Error::other;
         let transport = crate::remote::transport(&target, &status).map_err(to_io)?;
         let fs: Arc<dyn RemoteFs> = match protocol {
@@ -155,6 +170,7 @@ impl Opener for UiOpener {
             fs,
             protocol,
             initial_dir: dir,
+            tuning: Some(tuning),
         })
     }
 }
@@ -229,6 +245,7 @@ pub fn run_sftp_console(
         } else {
             Protocol::Sftp
         },
+        transfer: config.transfer.clone(),
     };
     let mut stdout = io::stdout();
     let mut script = Script::new(&opener, &mut stdout);

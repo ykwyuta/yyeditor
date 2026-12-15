@@ -60,6 +60,9 @@ struct Work {
     scp_chunk: u64,
     /// 速度の上限（バイト/秒。0 なら制限しない）
     speed_limit: u64,
+    /// 接続先（同時に転送する数を数える単位）と、そこへ同時に転送してよい数
+    host: String,
+    host_limit: usize,
     /// 送り終えた内容を接続先のエージェントで SHA-256 を計算して照合する（エージェントを使うとき）
     hasher: Option<crate::remote::BackgroundHasher>,
 }
@@ -291,8 +294,8 @@ impl Queue {
             };
             install_panic_log(tlog.clone());
             let (wtx, wrx) = mpsc::channel::<Work>();
-            // 同時に転送する数だけ作業スレッドを置き、待ち行列を分け合う
-            let wrx = Arc::new(std::sync::Mutex::new(wrx));
+            // 同時に転送する数だけ作業スレッドを置き、待ち行列を分け合う（接続先ごとの上限は Shared）
+            let wrx = Arc::new(Shared::new(wrx));
             let workers: Vec<_> = (0..parallel.clamp(1, MAX_PARALLEL))
                 .filter_map(|n| {
                     let notify = notify.clone();
@@ -703,8 +706,10 @@ impl Queue {
             self.tlog
                 .line(Some(e.job.id), &format!("ジャーナルを書けません: {err}"));
         }
+        // 接続先ごとの調整（ゲートウェイは同時に 1 つなど）
+        let tuning = crate::remote::tuning(&target, cfg);
         let retry = xfer::Retry {
-            attempts: cfg.retries.max(1),
+            attempts: tuning.retries,
             ..Default::default()
         };
         let work = Work {
@@ -715,8 +720,10 @@ impl Queue {
             connect: Some(connect),
             transport,
             retry,
-            scp_chunk: u64::from(cfg.scp_chunk_mb.max(1)) << 20,
-            speed_limit: cfg.speed_limit_kb.saturating_mul(1024),
+            scp_chunk: tuning.scp_chunk,
+            speed_limit: tuning.speed_limit,
+            host: host_key(&target),
+            host_limit: tuning.parallel,
             hasher: (e.job.protocol != Protocol::Scp && crate::remote::agent_for(&target))
                 .then(|| crate::remote::background_hasher(&target)),
         };
@@ -820,6 +827,8 @@ impl Queue {
                 retry: xfer::Retry::default(),
                 scp_chunk: 0,
                 speed_limit: 0,
+                host: String::new(),
+                host_limit: 0,
                 hasher: None,
             };
             if let Some(tx) = &self.tx {
@@ -917,20 +926,116 @@ fn install_panic_log(tlog: Arc<TransferLog>) {
 
 // ---- 作業スレッド -----------------------------------------------------------------
 
+/// 同時に転送する数を数える接続先の名前。
+fn host_key(target: &yy_remote::uri::Target) -> String {
+    target.to_string().to_lowercase()
+}
+
+/// 作業スレッドが分け合う待ち行列と、接続先ごとの転送中の数。
+///
+/// 接続先ごとの上限（ゲートウェイは 1 など）に達している転送は後回しにし、ほかの接続先の転送を
+/// 先に始める。後回しにした転送は、その接続先の転送が終わった作業スレッドが拾う。
+pub(super) struct Shared {
+    rx: std::sync::Mutex<mpsc::Receiver<Work>>,
+    state: std::sync::Mutex<Slots>,
+}
+
+#[derive(Default)]
+struct Slots {
+    running: std::collections::HashMap<String, usize>,
+    deferred: std::collections::VecDeque<Work>,
+}
+
+impl Slots {
+    /// 始めてよいか（一時停止・取り消しはすぐ処理するので数えない）。
+    fn can_start(&self, w: &Work) -> bool {
+        w.cancel.load(Ordering::Relaxed)
+            || w.connect.is_none()
+            || self.has_room(&w.host, w.host_limit)
+    }
+
+    fn has_room(&self, host: &str, limit: usize) -> bool {
+        self.running.get(host).copied().unwrap_or(0) < limit.max(1)
+    }
+
+    fn start(&mut self, w: &Work) {
+        self.begin(&w.host);
+    }
+
+    fn begin(&mut self, host: &str) {
+        *self.running.entry(host.to_owned()).or_default() += 1;
+    }
+
+    fn finish(&mut self, host: &str) {
+        if let Some(n) = self.running.get_mut(host) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.running.remove(host);
+            }
+        }
+    }
+}
+
+impl Shared {
+    fn new(rx: mpsc::Receiver<Work>) -> Shared {
+        Shared {
+            rx: std::sync::Mutex::new(rx),
+            state: std::sync::Mutex::new(Slots::default()),
+        }
+    }
+
+    /// 次に行う転送（なければ届くまで待つ。待ち行列が閉じたら `None`）。返した転送は数に入る。
+    fn next(&self) -> Option<Work> {
+        loop {
+            {
+                let mut s = self.state.lock().ok()?;
+                if let Some(i) = s.deferred.iter().position(|w| s.can_start(w)) {
+                    let w = s.deferred.remove(i)?;
+                    s.start(&w);
+                    return Some(w);
+                }
+            }
+            let w = self.rx.lock().ok()?.recv().ok()?;
+            let mut s = self.state.lock().ok()?;
+            if s.can_start(&w) {
+                s.start(&w);
+                return Some(w);
+            }
+            s.deferred.push_back(w);
+        }
+    }
+
+    fn done(&self, host: &str) {
+        if let Ok(mut s) = self.state.lock() {
+            s.finish(host);
+        }
+    }
+}
+
 fn worker(
-    rx: Arc<std::sync::Mutex<mpsc::Receiver<Work>>>,
+    rx: Arc<Shared>,
     notify: Arc<Notify>,
     tlog: Arc<TransferLog>,
     journal: Option<Arc<Journal>>,
 ) {
     // 前の転送の接続（同じ接続先なら使い回す）
     let mut reuse: Option<(yy_remote::uri::Target, Arc<dyn Transport>)> = None;
-    loop {
-        // 受け取る間だけ借りる（転送している間はほかの作業スレッドが受け取れる）
-        let next = rx.lock().map(|r| r.recv());
-        let Ok(Ok(w)) = next else {
-            break;
-        };
+    while let Some(w) = rx.next() {
+        let host = w.host.clone();
+        run_work(w, &notify, &tlog, journal.as_deref(), &mut reuse);
+        rx.done(&host);
+    }
+}
+
+/// 1 件の転送を行う（作業スレッドから）。
+fn run_work(
+    w: Work,
+    notify: &Arc<Notify>,
+    tlog: &TransferLog,
+    journal: Option<&Journal>,
+    reuse: &mut Option<(yy_remote::uri::Target, Arc<dyn Transport>)>,
+) {
+    {
         let mut job = w.job;
         let target = job.remote.target();
         let mut used = w.transport.clone().filter(|t| !t.is_closed()).or_else(|| {
@@ -943,7 +1048,7 @@ fn worker(
             if !w.discard.load(Ordering::Relaxed) {
                 job.state = State::Interrupted;
                 job.message = "一時停止しました".into();
-                if let Some(j) = &journal {
+                if let Some(j) = journal {
                     let _ = j.save(&job);
                 }
             }
@@ -958,8 +1063,8 @@ fn worker(
             };
             let mut cx = xfer::Context {
                 connect: &**connect,
-                log: &tlog,
-                journal: journal.as_deref(),
+                log: tlog,
+                journal,
                 cancel: &w.cancel,
                 progress: &mut progress,
                 retry: w.retry.clone(),
@@ -982,7 +1087,7 @@ fn worker(
                 job.state = State::Failed;
                 job.message = format!("内部エラーで止まりました（再開できます）: {msg}");
                 job.current = job.done;
-                if let Some(j) = &journal {
+                if let Some(j) = journal {
                     let _ = j.save(&job);
                 }
                 tlog.line(
@@ -996,12 +1101,12 @@ fn worker(
             }
             if let Some(t) = cx.transport.take() {
                 used = Some(t.clone());
-                reuse = Some((target.clone(), t));
+                *reuse = Some((target.clone(), t));
             }
         }
         if w.discard.load(Ordering::Relaxed) && job.state != State::Done {
-            discard(&job, journal.as_deref(), &tlog, used.as_deref());
-            continue;
+            discard(&job, journal, tlog, used.as_deref());
+            return;
         }
         notify.send(Event::Progress { run: w.run, job });
     }
@@ -1962,6 +2067,25 @@ mod tests {
         assert!(fourth.is_some() && crashed.is_none());
         drop(fourth);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn limits_transfers_per_host() {
+        let mut s = Slots::default();
+        // ゲートウェイ（上限 1）は 1 つ転送中なら次を待たせ、ほかの接続先は始める
+        assert!(s.has_room("gw", 1));
+        s.begin("gw");
+        assert!(!s.has_room("gw", 1));
+        assert!(s.has_room("web", 2));
+        s.begin("web");
+        assert!(s.has_room("web", 2));
+        s.begin("web");
+        assert!(!s.has_room("web", 2));
+        s.finish("gw");
+        assert!(s.has_room("gw", 1));
+        assert!(!s.running.contains_key("gw"));
+        // 上限 0 は 1 とみなす
+        assert!(s.has_room("other", 0));
     }
 
     #[test]
