@@ -749,6 +749,24 @@ fn authenticate(
         Ok(())
     };
 
+    // WinSCP（PuTTY）・OpenSSH と同じく、まず none で受け付ける方法を尋ねる。
+    // 認証を中継するゲートウェイには、最初の認証要求の方式で中継先との認証を決めるものがあり、
+    // 受け付けない方式（keyboard-interactive など）を先に送ると、正しいパスワードも通らなくなる。
+    match rt.block_on(handle.authenticate_none(user.clone())) {
+        Ok(r) if r.success() => return succeeded("認証なし（none）"),
+        Ok(AuthResult::Failure {
+            remaining_methods, ..
+        }) => {
+            methods = Some(remaining_methods.iter().copied().collect());
+            log.note(format!(
+                "サーバーが受け付ける方法: {}",
+                method_names(&methods)
+            ));
+        }
+        Ok(_) => {}
+        Err(e) => return Err(ssh_error(e)),
+    }
+
     for path in spec
         .identity_files
         .iter()

@@ -48,7 +48,10 @@ SCPではnoclobberで一時パスを予約し、GNU `mv -T -f` で置換する�
 
 HostOverride／HostSpecは共有のSshSettingsを保持し、踏み台ごとにrusshのConfigを生成する。
 タイムアウト、keepalive、認証方式、暗号・鍵交換・ホスト鍵・MAC・圧縮を反映する。
-公開鍵→keyboard-interactive→passwordの既存順序は維持し、無効な方法を試さない。
+最初に `none` 認証を送り、サーバーが受け付ける方法を得る（OpenSSH・PuTTY／WinSCPと同じ）。
+その後、公開鍵→keyboard-interactive→passwordの順で、受け付ける方法と設定で有効な方法だけを試す。
+認証を中継するゲートウェイには最初の認証要求の方式で中継先との認証を決めるものがあり、
+受け付けないkeyboard-interactiveを先に送ると正しいパスワードも拒否される（`apps/yy-agent/tests/ssh.rs`の試験サーバーで再現）。
 不明な暗号等は入力エラーにし、既定値へ黙って戻さない。OpenSSH方式の正式名を使い、WinSCP raw名は解釈しない。
 
 `exec_via_shell` はPTYなしshellを要求し、Success後に境界マーカーと `exec sh -c <quoted command>` を送る。
