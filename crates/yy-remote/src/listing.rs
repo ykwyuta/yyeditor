@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use std::io;
 use std::sync::Arc;
 
-use crate::{DirEntry, FileInfo, RemoteFs, Transport, run, shell_quote};
+use crate::{DirEntry, FileId, FileInfo, FileKind, RemoteFs, Transport, run, shell_quote};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListCommand {
@@ -38,26 +38,48 @@ impl ListCommand {
         }))
     }
 
+    #[cfg(test)]
     fn names(&self, output: &[u8]) -> io::Result<Vec<Vec<u8>>> {
-        if self.long {
+        Ok(self.entries(output)?.into_iter().map(|e| e.0).collect())
+    }
+
+    /// 一覧の出力を名前（`ls` 長形式なら、その行から読んだ情報も）に分ける。
+    /// `lines` でも出力がすべて `ls -l` の行なら長形式として読む
+    /// （WinSCP と同じく `ls -la` を一覧コマンドにして、形式を変えずにおいた場合）。
+    fn entries(&self, output: &[u8]) -> io::Result<Vec<(Vec<u8>, Option<LsInfo>)>> {
+        if self.long || (!self.nul && looks_like_ls_long(output)) {
             let mut names = Vec::new();
+            let mut infos = Vec::new();
             for line in output.split(|&b| b == b'\n') {
                 let line = line.strip_suffix(b"\r").unwrap_or(line);
                 if line.is_empty() {
                     continue;
                 }
-                if let Some(name) = ls_name(line)? {
+                if let Some((name, info)) = ls_line(line)?
+                    && !matches!(name, b"." | b"..")
+                {
                     names.extend(name);
                     names.push(b'\n');
+                    infos.push(info);
                 }
             }
-            return Self {
+            // 名前の検査（パス・重複）は lines と同じ
+            let plain = Self {
                 command: String::new(),
                 nul: false,
                 long: false,
-            }
-            .names(&names);
+            };
+            let names = plain.names_only(&names)?;
+            return Ok(names.into_iter().zip(infos.into_iter().map(Some)).collect());
         }
+        Ok(self
+            .names_only(output)?
+            .into_iter()
+            .map(|n| (n, None))
+            .collect())
+    }
+
+    fn names_only(&self, output: &[u8]) -> io::Result<Vec<Vec<u8>>> {
         if output.is_empty() {
             return Ok(vec![]);
         }
@@ -97,7 +119,127 @@ impl ListCommand {
     }
 }
 
-fn ls_name(mut line: &[u8]) -> io::Result<Option<&[u8]>> {
+/// `ls -l` の 1 行から読んだ情報（stat を使えないときに使う）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LsInfo {
+    kind: u8,
+    mode: u32,
+    nlink: u64,
+    len: u64,
+    /// 接続先の時刻のまま UTC とみなした秒（年が書かれていない行は `None` の年）
+    mtime: Option<i64>,
+}
+
+impl LsInfo {
+    fn file_info(&self) -> FileInfo {
+        FileInfo {
+            kind: match self.kind {
+                b'd' => FileKind::Dir,
+                b'-' => FileKind::File,
+                _ => FileKind::Other,
+            },
+            link: self.kind == b'l',
+            mode: self.mode,
+            nlink: self.nlink,
+            id: FileId {
+                dev: 0,
+                ino: 0,
+                len: self.len,
+                mtime_ns: self.mtime.unwrap_or(0).saturating_mul(1_000_000_000),
+            },
+        }
+    }
+}
+
+/// 出力の空でない行がすべて `ls -l` の行（`total` の行を含む）か。
+fn looks_like_ls_long(output: &[u8]) -> bool {
+    let mut lines = output
+        .split(|&b| b == b'\n')
+        .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
+        .filter(|l| !l.is_empty())
+        .peekable();
+    lines.peek().is_some() && lines.all(|l| ls_line(l).is_ok())
+}
+
+/// 権限の 9 文字（`rwxr-sr-t` など）を Unix のモードの下位 12 ビットにする。
+fn permission_bits(p: &[u8]) -> u32 {
+    let mut mode = 0;
+    for (i, &c) in p.iter().take(9).enumerate() {
+        let bit = 1 << (8 - i);
+        let exec = i % 3 == 2;
+        match c {
+            b'r' | b'w' | b'x' => mode |= bit,
+            b's' | b't' if exec => mode |= bit,
+            _ => {}
+        }
+        if exec && matches!(c, b's' | b'S' | b't' | b'T') {
+            mode |= match i {
+                2 => 0o4000,
+                5 => 0o2000,
+                _ => 0o1000,
+            };
+        }
+    }
+    mode
+}
+
+fn month(m: &[u8]) -> Option<u32> {
+    const NAMES: [&[u8]; 12] = [
+        b"Jan", b"Feb", b"Mar", b"Apr", b"May", b"Jun", b"Jul", b"Aug", b"Sep", b"Oct", b"Nov",
+        b"Dec",
+    ];
+    NAMES
+        .iter()
+        .position(|n| n.eq_ignore_ascii_case(m))
+        .map(|i| i as u32 + 1)
+}
+
+/// 年月日時分秒（UTC とみなす）から UNIX 時刻。
+fn unix_time(y: i64, m: u32, d: u32, h: u32, min: u32, sec: u32) -> Option<i64> {
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || h > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    // Howard Hinnant の days_from_civil
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (i64::from(m) + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + i64::from(d) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + i64::from(h) * 3600 + i64::from(min) * 60 + i64::from(sec))
+}
+
+fn number<T: std::str::FromStr>(b: &[u8]) -> Option<T> {
+    std::str::from_utf8(b).ok()?.parse().ok()
+}
+
+/// `HH:MM` または `HH:MM:SS(.frac)`。
+fn clock(t: &[u8]) -> Option<(u32, u32, u32)> {
+    let mut parts = t.split(|&b| b == b':');
+    let h = number(parts.next()?)?;
+    let m = number(parts.next()?)?;
+    let s = match parts.next() {
+        Some(s) => number(s.split(|&b| b == b'.').next()?)?,
+        None => 0,
+    };
+    Some((h, m, s))
+}
+
+/// 年が書かれていない日付（半年以内）の年: 今の年で未来になるなら前の年。
+fn recent_year(m: u32, d: u32, h: u32, min: u32) -> Option<i64> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs() as i64;
+    let year = 1970 + now.div_euclid(31_556_952);
+    // 年の境目の誤差を避けるため、前後の年から未来でない最も新しいものを選ぶ
+    (year - 1..=year + 1)
+        .rev()
+        .find(|&y| unix_time(y, m, d, h, min, 0).is_some_and(|t| t <= now + 86_400))
+}
+
+fn ls_line(mut line: &[u8]) -> io::Result<Option<(&[u8], LsInfo)>> {
     fn bad() -> io::Error {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -130,19 +272,41 @@ fn ls_name(mut line: &[u8]) -> io::Result<Option<&[u8]>> {
     {
         return Err(bad());
     }
-    for _ in 0..3 {
-        token(&mut line)?;
-    } // link count, owner, group
+    let nlink = number(token(&mut line)?).unwrap_or(1);
+    token(&mut line)?; // owner
+    token(&mut line)?; // group
     let size = token(&mut line)?;
-    if matches!(mode[0], b'b' | b'c') && size.ends_with(b",") {
+    let len = if matches!(mode[0], b'b' | b'c') && size.ends_with(b",") {
         token(&mut line)?;
-    }
+        0
+    } else {
+        number(size).ok_or_else(bad)?
+    };
     let date = token(&mut line)?;
     let iso = date.len() == 10 && date[4] == b'-' && date[7] == b'-';
-    token(&mut line)?;
+    let second = token(&mut line)?;
+    let mtime;
     if !iso {
-        token(&mut line)?;
+        let third = token(&mut line)?;
+        // "Mar 31 2026" / "Sep 8 06:46"（ロケールが C 以外で月が数字の形式は時刻なし）
+        mtime = month(date)
+            .zip(number::<u32>(second))
+            .and_then(|(m, d)| match clock(third) {
+                Some((h, min, _)) => {
+                    recent_year(m, d, h, min).and_then(|y| unix_time(y, m, d, h, min, 0))
+                }
+                None => unix_time(number(third)?, m, d, 0, 0, 0),
+            });
     } else {
+        let (h, min, sec) = clock(second).unwrap_or((0, 0, 0));
+        mtime = unix_time(
+            number(&date[..4]).ok_or_else(bad)?,
+            number(&date[5..7]).ok_or_else(bad)?,
+            number(&date[8..10]).ok_or_else(bad)?,
+            h,
+            min,
+            sec,
+        );
         let probe = line.trim_ascii_start();
         let zone = probe
             .split(u8::is_ascii_whitespace)
@@ -172,7 +336,14 @@ fn ls_name(mut line: &[u8]) -> io::Result<Option<&[u8]>> {
     {
         return Err(bad());
     }
-    Ok(Some(name))
+    let info = LsInfo {
+        kind: mode[0],
+        mode: permission_bits(&mode[1..10]),
+        nlink,
+        len,
+        mtime,
+    };
+    Ok(Some((name, info)))
 }
 
 /// Override read_dir only; metadata and all other operations retain their backend.
@@ -297,13 +468,26 @@ impl CommandListFs {
             )));
         }
         // Validate the entire response before issuing metadata requests.
-        let names = self.listing.names(&output.stdout)?;
+        let names = self.listing.entries(&output.stdout)?;
         let mut entries = Vec::with_capacity(names.len());
-        for name in names {
-            let info = match self.inner.stat(&crate::join_remote(&path, &name)) {
-                Ok(info) => Some(info),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-                Err(e) => return Err(e),
+        // 正確な時刻・リンク先のため stat で確かめる。stat を使えない接続先（GNU の
+        // コマンドがないなど）では、ls の行から読んだ情報を使う（WinSCP と同じ）
+        let mut use_stat = true;
+        for (name, ls) in names {
+            let info = if use_stat {
+                match self.inner.stat(&crate::join_remote(&path, &name)) {
+                    Ok(info) => Some(info),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                    Err(e) => match ls {
+                        Some(ls) => {
+                            use_stat = false;
+                            (ls.kind != b'l').then(|| ls.file_info())
+                        }
+                        None => return Err(e),
+                    },
+                }
+            } else {
+                ls.and_then(|ls| (ls.kind != b'l').then(|| ls.file_info()))
             };
             entries.push(DirEntry { name, info });
         }
@@ -338,6 +522,104 @@ mod tests {
             assert!(listing.names(bad).is_err());
         }
     }
+    /// `list_command = "ls -la"` のまま `list_format = "lines"` にした接続先（SELinux の `.` 付き）。
+    #[test]
+    fn ls_long_output_is_read_even_when_the_format_says_lines() {
+        let listing = ListCommand::from_settings(Some("ls -la"), Some("lines"))
+            .unwrap()
+            .unwrap();
+        let data = "total 1234\r\n\
+drwx------. 5 ec2-user ec2-user 4096 Dec 15 03:53 .\r\n\
+drwxr-xr-x. 3 root     root       22 Jan 28  2023 ..\r\n\
+-rw-------. 1 ec2-user ec2-user 45104 Nov 30 03:53 .bash_history\r\n\
+-rw-r--r--. 1 ec2-user ec2-user 158019 Mar  9  2026 amazon-corretto-25-x64-al2023-jdk.rpm\r\n\
+lrwxrwxrwx. 1 ec2-user ec2-user     7 Jan  2  2024 link name -> target\r\n\
+drwsr-sr-t+ 2 ec2-user ec2-user  4096 2026-03-09 12:34 dir\r\n";
+        let entries = listing.entries(data.as_bytes()).unwrap();
+        let names: Vec<&[u8]> = entries.iter().map(|e| e.0.as_slice()).collect();
+        assert_eq!(
+            names,
+            [
+                b".bash_history".as_slice(),
+                b"amazon-corretto-25-x64-al2023-jdk.rpm",
+                b"link name",
+                b"dir"
+            ]
+        );
+        let info = |i: usize| entries[i].1.unwrap();
+        assert_eq!(
+            (info(0).kind, info(0).mode, info(0).len),
+            (b'-', 0o600, 45104)
+        );
+        assert_eq!(info(1).mtime, unix_time(2026, 3, 9, 0, 0, 0));
+        assert_eq!(info(1).mtime, Some(1_773_014_400));
+        assert!(info(0).mtime.is_some());
+        assert_eq!(info(2).kind, b'l');
+        assert_eq!(info(3).file_info().kind, FileKind::Dir);
+        assert_eq!(info(3).mode, 0o7755);
+        assert_eq!(info(3).mtime, unix_time(2026, 3, 9, 12, 34, 0));
+        // ファイル名だけの出力は従来どおり名前として読む
+        assert_eq!(listing.entries(b"-rw-r--r--\nplain\n").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn reads_permissions_and_dates() {
+        assert_eq!(permission_bits(b"rwxr-xr-x"), 0o755);
+        assert_eq!(permission_bits(b"rwSr-Sr-T"), 0o7644);
+        assert_eq!(permission_bits(b"rwsr-sr-t"), 0o7755);
+        assert_eq!(unix_time(1970, 1, 1, 0, 0, 0), Some(0));
+        assert_eq!(unix_time(2000, 2, 29, 12, 0, 0), Some(951_825_600));
+        assert_eq!(unix_time(2000, 13, 1, 0, 0, 0), None);
+    }
+
+    /// stat を使えない接続先では ls の行から読んだ情報を使う。
+    #[test]
+    fn falls_back_to_ls_information_when_stat_is_unavailable() {
+        struct NoStat;
+        impl RemoteFs for NoStat {
+            fn kind(&self) -> &'static str {
+                "SCP"
+            }
+            fn home(&self) -> &[u8] {
+                b"/home/u"
+            }
+            fn is_closed(&self) -> bool {
+                false
+            }
+            fn real_path(&self, p: &[u8]) -> io::Result<Vec<u8>> {
+                Ok(p.to_vec())
+            }
+            fn stat(&self, _: &[u8]) -> io::Result<FileInfo> {
+                Err(io::Error::other("stat: command not found"))
+            }
+            fn read_dir(&self, _: &[u8]) -> io::Result<Vec<DirEntry>> {
+                unreachable!()
+            }
+            fn make_dir(&self, _: &[u8]) -> io::Result<()> {
+                unreachable!()
+            }
+            fn rename(&self, _: &[u8], _: &[u8]) -> io::Result<()> {
+                unreachable!()
+            }
+            fn remove(&self, _: &[u8], _: bool) -> io::Result<()> {
+                unreachable!()
+            }
+        }
+        let transport = Arc::new(crate::local::LocalTransport::new());
+        let listing = ListCommand::from_settings(
+            Some("printf 'total 8\\n-rw-r--r--. 1 u g 12 Mar  9  2026 a.txt\\ndrwxr-xr-x. 2 u g 6 Mar  9  2026 sub\\n'"),
+            Some("lines"),
+        )
+        .unwrap()
+        .unwrap();
+        let fs = CommandListFs::new(Arc::new(NoStat), transport, listing);
+        let entries = fs.read_dir(b"/").unwrap();
+        assert_eq!(entries.len(), 2);
+        let a = entries[0].info.as_ref().unwrap();
+        assert_eq!((a.kind, a.mode, a.len()), (FileKind::File, 0o644, 12));
+        assert!(entries[1].info.as_ref().unwrap().is_dir());
+    }
+
     #[cfg(unix)]
     #[test]
     fn real_ls_long_listing_retains_names_and_metadata() {
