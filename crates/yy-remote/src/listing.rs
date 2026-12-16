@@ -605,14 +605,30 @@ drwsr-sr-t+ 2 ec2-user ec2-user  4096 2026-03-09 12:34 dir\r\n";
                 unreachable!()
             }
         }
-        let transport = Arc::new(crate::local::LocalTransport::new());
-        let listing = ListCommand::from_settings(
-            Some("printf 'total 8\\n-rw-r--r--. 1 u g 12 Mar  9  2026 a.txt\\ndrwxr-xr-x. 2 u g 6 Mar  9  2026 sub\\n'"),
-            Some("lines"),
-        )
-        .unwrap()
-        .unwrap();
-        let fs = CommandListFs::new(Arc::new(NoStat), transport, listing);
+        /// 一覧コマンドの出力を返すだけの接続（Windows でも動かす）
+        struct Fixed;
+        impl Transport for Fixed {
+            fn is_closed(&self) -> bool {
+                false
+            }
+            fn exec(&self, _: &[u8]) -> io::Result<crate::Process> {
+                let out = b"total 8\r\n-rw-r--r--. 1 u g 12 Mar  9  2026 a.txt\r\ndrwxr-xr-x. 2 u g 6 Mar  9  2026 sub\r\n";
+                Ok(crate::Process::new(
+                    Box::new(io::sink()),
+                    Box::new(io::Cursor::new(out.to_vec())),
+                    Box::new(|| {
+                        Ok(crate::Exit {
+                            status: Some(0),
+                            stderr: vec![],
+                        })
+                    }),
+                ))
+            }
+        }
+        let listing = ListCommand::from_settings(Some("ls -la"), Some("lines"))
+            .unwrap()
+            .unwrap();
+        let fs = CommandListFs::new(Arc::new(NoStat), Arc::new(Fixed), listing);
         let entries = fs.read_dir(b"/").unwrap();
         assert_eq!(entries.len(), 2);
         let a = entries[0].info.as_ref().unwrap();

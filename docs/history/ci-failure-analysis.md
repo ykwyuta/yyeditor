@@ -118,3 +118,11 @@ glibcの版が合わないことはログで確認済み。`ubuntu-latest`がgli
 原因は確認済み。試験は`include_str!`で同梱ヘルプ（`crates/yy-win/help/help.md`）を読み、`` ```toml\n `` で設定例を探す。Windowsのチェックアウトでは改行がCRLFになり、LFを前提にした検索が一致しなかった（[Zstd参照CSVの改行変換](#2026-10-29-zstd参照csvのwindows改行変換)と同じ種類）。Linuxでは再現しない。
 
 ヘルプはWindowsの利用者が開く文書なので`.gitattributes`で改行を固定せず、試験側で読み込んだ文字列のCRLFをLFにそろえてから探すよう修正した。Linuxで同試験・書式・Clippyが成功したことを確認し、Windowsでの成功は修正後のCIで確認する。
+
+## 2026-12-16: Unix専用の試験用接続をOS共通の試験で使用
+
+[masterのWindowsジョブ](https://github.com/ykwyuta/yyeditor/actions/runs/49716389344/job/153153105758)（SHA `f2f69f8`、#43のマージ後）の`test`ステップで、`yy-remote`の試験がコンパイルできなかった（`cannot find local in the crate root`）。
+
+原因は確認済み。#43で追加した`listing::tests::falls_back_to_ls_information_when_stat_is_unavailable`が、`cfg(unix)`のモジュール`crate::local::LocalTransport`を使っていた。Linuxでの試験とWindowsターゲットのClippy（`yy-win`等の指定）では`yy-remote`自身の試験をWindows向けにコンパイルしていなかった。
+
+試験は一覧の出力を返すだけの接続に置き換え、Windowsでも実行するようにした。Linuxでの試験と、`cargo clippy --target x86_64-pc-windows-msvc -p yy-remote --all-targets`の成功を確認した。OS共通の試験を追加したときは、そのクレートもWindowsターゲットで`--all-targets`検査する。
