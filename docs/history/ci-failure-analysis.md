@@ -126,3 +126,11 @@ glibcの版が合わないことはログで確認済み。`ubuntu-latest`がgli
 原因は確認済み。#43で追加した`listing::tests::falls_back_to_ls_information_when_stat_is_unavailable`が、`cfg(unix)`のモジュール`crate::local::LocalTransport`を使っていた。Linuxでの試験とWindowsターゲットのClippy（`yy-win`等の指定）では`yy-remote`自身の試験をWindows向けにコンパイルしていなかった。
 
 試験は一覧の出力を返すだけの接続に置き換え、Windowsでも実行するようにした。Linuxでの試験と、`cargo clippy --target x86_64-pc-windows-msvc -p yy-remote --all-targets`の成功を確認した。OS共通の試験を追加したときは、そのクレートもWindowsターゲットで`--all-targets`検査する。
+
+## 2026-12-18: 表記をそろえる検索と、UI試験の期待値
+
+[実行50205803007のWindowsジョブ](https://github.com/ykwyuta/yyeditor/actions/runs/50205803007/job/154841982632)（SHA `b8f5d98`、#45）の`test`ステップで、`yy-win`の`draw::tests::yydraw_native_edit_connect_save_and_export`が失敗した（`assertion failed: a.palette_state.items[0].category.contains("「+」に一致")`）。
+
+原因は確認済み。図形検索は全角・半角をそろえて比べる。「+」で検索すると、図形名「＋ 加算」の全角「＋」が名前として一致する。そのため、別名で一致したときだけ出す「〜に一致」は表示されない。製品の動作は意図どおりで、試験の期待値が誤っていた。Windows UI試験はこの環境で実行できないため、Windowsターゲットのコンパイル検査だけで見落とした。
+
+試験を直した。「+」では図形が先頭に出ることを確かめ、一致した言葉の表示は名前にない別名「足し算」で確かめる。「足し算」で先頭に出て「『足し算』に一致」と表示されることは、同じ点数計算を使ってLinuxで確認した。UI試験の成功は修正後のCIで確認する。検索・並べ替えの規則を変えたときは、UI試験で使う検索語が名前・別名のどちらで一致するかを、点数計算で確かめてから期待値を書く。
