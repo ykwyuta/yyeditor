@@ -2709,12 +2709,21 @@ mod tests {
             );
             assert_eq!(with(|a| a.palette_state.items.len()).unwrap(), 6);
             let filter = with(|a| a.filter).unwrap();
+            // 名前にない別名で見つけたときは、一致した言葉を分類の横に出す。
+            SetWindowTextW(filter, w!("足し算")).unwrap();
+            with(|a| {
+                assert!(matches!(a.palette_tools[0], Tool::Shape(Shape::Plus)));
+                assert!(
+                    a.palette_state.items[0]
+                        .category
+                        .contains("「足し算」に一致")
+                );
+            });
             SetWindowTextW(filter, w!("+")).unwrap();
             with(|a| {
-                // 検索は分類をまたぐ。別名「+」を持つ図形が最初に出る。
+                // 検索は分類をまたぐ。名前「＋ 加算」は全角でも「+」に一致し、最初に出る。
                 assert!(a.palette_state.items.len() > 1);
                 assert!(matches!(a.palette_tools[0], Tool::Shape(Shape::Plus)));
-                assert!(a.palette_state.items[0].category.contains("「+」に一致"));
                 SendMessageW(a.palette, LB_SETCURSEL, Some(WPARAM(0)), None);
                 a.choose_palette();
             });
