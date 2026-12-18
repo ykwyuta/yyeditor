@@ -237,3 +237,198 @@ pub fn junction(doc: &mut Document, p: Point, tolerance: f64) -> Id {
     }
     id
 }
+
+/// サイズ変更のつまみ（四隅と各辺の中央）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Handle {
+    TopLeft,
+    Top,
+    TopRight,
+    Right,
+    BottomRight,
+    Bottom,
+    BottomLeft,
+    Left,
+}
+impl Handle {
+    pub const ALL: [Handle; 8] = [
+        Handle::TopLeft,
+        Handle::Top,
+        Handle::TopRight,
+        Handle::Right,
+        Handle::BottomRight,
+        Handle::Bottom,
+        Handle::BottomLeft,
+        Handle::Left,
+    ];
+    /// 横・縦の向き（-1 は左・上の辺、1 は右・下の辺、0 は動かさない）。
+    pub fn direction(self) -> (i8, i8) {
+        match self {
+            Handle::TopLeft => (-1, -1),
+            Handle::Top => (0, -1),
+            Handle::TopRight => (1, -1),
+            Handle::Right => (1, 0),
+            Handle::BottomRight => (1, 1),
+            Handle::Bottom => (0, 1),
+            Handle::BottomLeft => (-1, 1),
+            Handle::Left => (-1, 0),
+        }
+    }
+    pub fn point(self, r: Rect) -> Point {
+        let (dx, dy) = self.direction();
+        Point::new(
+            r.x + r.w * (f64::from(dx) + 1.) / 2.,
+            r.y + r.h * (f64::from(dy) + 1.) / 2.,
+        )
+    }
+    /// `p` から `tolerance` 以内のつまみ（いちばん近いもの）。
+    pub fn hit(r: Rect, p: Point, tolerance: f64) -> Option<Handle> {
+        Handle::ALL
+            .into_iter()
+            .map(|h| (h, h.point(r).distance(p)))
+            .filter(|(_, d)| *d <= tolerance)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(h, _)| h)
+    }
+    /// つまみを `p` へ動かしたときの枠。反対側の辺・角は動かさない。`keep_ratio` なら
+    /// 元の縦横比を保つ。幅・高さは `min` より小さくしない。
+    pub fn resize(self, original: Rect, p: Point, keep_ratio: bool, min: f64) -> Rect {
+        let (dx, dy) = self.direction();
+        let (mut left, mut top) = (original.x, original.y);
+        let (mut right, mut bottom) = (original.x + original.w, original.y + original.h);
+        match dx {
+            -1 => left = p.x.min(right - min),
+            1 => right = p.x.max(left + min),
+            _ => {}
+        }
+        match dy {
+            -1 => top = p.y.min(bottom - min),
+            1 => bottom = p.y.max(top + min),
+            _ => {}
+        }
+        let mut r = Rect {
+            x: left,
+            y: top,
+            w: right - left,
+            h: bottom - top,
+        };
+        if keep_ratio && original.w > 0. && original.h > 0. {
+            let ratio = original.w / original.h;
+            let (w, h) = match (dx, dy) {
+                // 辺のつまみ: 動かした向きに合わせ、もう一方は中央を保つ
+                (0, _) => (r.h * ratio, r.h),
+                (_, 0) => (r.w, r.w / ratio),
+                // 角: 大きく動かしたほうに合わせる
+                _ if r.w / original.w >= r.h / original.h => (r.w, r.w / ratio),
+                _ => (r.h * ratio, r.h),
+            };
+            let (w, h) = if w < min || h < min {
+                let k = (min / w).max(min / h);
+                (w * k, h * k)
+            } else {
+                (w, h)
+            };
+            r.x = match dx {
+                -1 => right - w,
+                1 => left,
+                _ => original.x + (original.w - w) / 2.,
+            };
+            r.y = match dy {
+                -1 => bottom - h,
+                1 => top,
+                _ => original.y + (original.h - h) / 2.,
+            };
+            r.w = w;
+            r.h = h;
+        }
+        r
+    }
+}
+impl Document {
+    /// 選んだ図形・グループを左右（`horizontal`）または上下に反転する。
+    /// 図形はそれぞれの場所で向きだけを変え、グループはメンバーの配置も入れ替える。
+    /// 文字は反転しない。つないだ接続線は、図形の同じ場所につないだままにする。
+    pub fn flip(&mut self, ids: &[Id], horizontal: bool) {
+        let units = self.layout_units(ids);
+        let mut moved = HashSet::new();
+        let mut olds = vec![];
+        for u in units.iter().filter(|u| !u.locked) {
+            let c = u.bounds.center();
+            let mirror = |p: Point| {
+                if horizontal {
+                    Point::new(2. * c.x - p.x, p.y)
+                } else {
+                    Point::new(p.x, 2. * c.y - p.y)
+                }
+            };
+            for &i in &u.nodes {
+                let id = self.nodes[i].id;
+                moved.insert(id);
+                // 接続点の位置を、反転したあとの図形の上で探し直すために覚える
+                for c in &self.connectors {
+                    for (start, e) in [(true, c.start), (false, c.end)] {
+                        if let Endpoint::Attached { node, .. } = e
+                            && node == id
+                        {
+                            olds.push((c.id, start, mirror(self.endpoint(e))));
+                        }
+                    }
+                }
+            }
+            for &i in &u.nodes {
+                let n = &mut self.nodes[i];
+                let r = n.rect;
+                if horizontal {
+                    n.rect.x = 2. * c.x - r.x - r.w;
+                    n.flip_h = !n.flip_h;
+                } else {
+                    n.rect.y = 2. * c.y - r.y - r.h;
+                    n.flip_v = !n.flip_v;
+                }
+            }
+            for &i in &u.connectors {
+                let con = &mut self.connectors[i];
+                for e in [&mut con.start, &mut con.end] {
+                    if let Endpoint::Free(p) = e {
+                        *p = mirror(*p);
+                    }
+                }
+                for p in &mut con.waypoints {
+                    *p = mirror(*p);
+                }
+            }
+        }
+        for (id, start, p) in olds {
+            let Some(index) = self.connectors.iter().position(|c| c.id == id) else {
+                continue;
+            };
+            let e = if start {
+                self.connectors[index].start
+            } else {
+                self.connectors[index].end
+            };
+            let Endpoint::Attached { node, .. } = e else {
+                continue;
+            };
+            let Some(n) = self.node(node).filter(|n| moved.contains(&n.id)) else {
+                continue;
+            };
+            let side = ports::ids(n)
+                .into_iter()
+                .chain(0..ports::COUNT)
+                .min_by(|a, b| {
+                    ports::point(n, *a)
+                        .distance(p)
+                        .total_cmp(&ports::point(n, *b).distance(p))
+                })
+                .unwrap_or(0);
+            let e = Endpoint::Attached { node, side };
+            let c = &mut self.connectors[index];
+            if start {
+                c.start = e;
+            } else {
+                c.end = e;
+            }
+        }
+    }
+}

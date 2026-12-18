@@ -1,7 +1,7 @@
 //! Editable, font-independent shapes. Canonical contours are cached and shared
 //! by rendering, picking and ports, so their geometry stays consistent.
 use crate::*;
-use std::{collections::HashMap, fmt::Write, sync::OnceLock};
+use std::{borrow::Cow, collections::HashMap, f64::consts::TAU, fmt::Write, sync::OnceLock};
 
 pub const CATEGORIES: &[&str] = &[
     "基本図形 / 図形",
@@ -81,15 +81,62 @@ pub fn default_size(shape: Shape) -> (f64, f64) {
         _ => (144., 80.),
     }
 }
+/// 名前のほかに検索で見つけられる言葉（別名・読み・英語・用途）。
 pub fn search_terms(shape: Shape) -> &'static str {
+    use Shape::*;
     match shape {
-        Shape::Plus => "+ 足し算",
-        Shape::Minus => "- 引き算",
-        Shape::Multiply => "* 掛け算",
-        Shape::Divide => "/ 割り算",
-        Shape::Equals => "= イコール",
-        Shape::NotEqual => "!= <> ノットイコール",
-        _ => "",
+        Rectangle => "四角 四角形 長方形 正方形 箱 ボックス 処理 rectangle square box process",
+        Rounded => "角丸 丸角 四角 ボタン rounded rectangle button",
+        Ellipse => "円 丸 まる 楕円 だえん circle ellipse oval",
+        Diamond => "ひし形 菱形 判断 分岐 条件 decision diamond",
+        Triangle => "三角 さんかく 警告 triangle",
+        Cylinder => "データベース DB 円柱 円筒 ストレージ 保存 database cylinder storage",
+        Cloud => "雲 くも クラウド インターネット cloud",
+        Text => "テキスト 文字 文章 ラベル 注記 text label",
+        Frame => "枠 領域 範囲 グループ 境界 frame boundary",
+        Junction => "接続点 分岐点 合流 点 junction point",
+        RightTriangle => "直角 三角 right triangle",
+        Parallelogram => "平行四辺形 入出力 データ parallelogram input output",
+        Trapezoid => "台形 手操作 trapezoid",
+        Pentagon => "五角形 ホームベース pentagon",
+        Hexagon => "六角形 準備 hexagon",
+        Octagon => "八角形 停止 ストップ octagon stop",
+        Star4 | Star5 | Star6 | Star8 => "星 ほし スター 強調 star",
+        Heart => "ハート 心 好き heart love",
+        Moon => "月 夜 moon night",
+        Sun => "太陽 晴れ 日 sun",
+        Lightning => "稲妻 雷 電気 障害 lightning bolt",
+        Donut => "ドーナツ 輪 リング donut ring",
+        Plus => "+ 足し算 プラス 追加 plus add",
+        Minus => "- 引き算 マイナス 削除 minus",
+        Multiply => "* 掛け算 かける バツ multiply times",
+        Divide => "/ 割り算 わる divide",
+        Equals => "= イコール 等しい equals",
+        NotEqual => "!= <> ノットイコール 等しくない not equal",
+        LeftBrace | RightBrace | BracePair => "中かっこ 波かっこ ブレース { } brace",
+        LeftBracket | RightBracket | BracketPair => "大かっこ 角かっこ ブラケット [ ] bracket",
+        ArrowRight | ArrowLeft | ArrowUp | ArrowDown | ArrowBoth | ArrowUpDown | ArrowFourWay => {
+            "矢印 やじるし 方向 ブロック矢印 arrow"
+        }
+        ArrowBent => "矢印 曲がる 屈折 折れ arrow bent",
+        ArrowUTurn => "矢印 戻る Uターン 折り返し arrow u-turn",
+        Chevron => "山形 シェブロン 工程 ステップ 矢羽根 chevron step",
+        CalloutRect | CalloutRounded | CalloutOval => {
+            "吹き出し ふきだし 吹出し コメント 注釈 説明 セリフ 会話 callout balloon comment"
+        }
+        CalloutCloud => "吹き出し ふきだし 雲 叫び 強調 callout cloud",
+        CalloutThought => "吹き出し ふきだし 考え 思考 もくもく thought bubble callout",
+        FlowProcessDouble => {
+            "定義済み処理 サブルーチン 関数 フローチャート predefined process subroutine"
+        }
+        FlowDocument => "書類 文書 帳票 ドキュメント フローチャート document",
+        FlowMultiDocument => "複数書類 文書 帳票 フローチャート documents",
+        FlowTerminator => "開始 終了 端子 スタート エンド フローチャート terminator start end",
+        FlowManualInput => "手入力 キーボード 入力 フローチャート manual input",
+        FlowPreparation => "準備 初期化 フローチャート preparation",
+        FlowOffpage => "他ページ 結合子 ページ間 フローチャート off-page connector",
+        FlowDelay => "遅延 待ち 待機 フローチャート delay wait",
+        Icon => "アイコン 画像 icon image",
     }
 }
 #[derive(Clone)]
@@ -100,7 +147,7 @@ enum Command {
     Cubic(Point, Point, Point),
     Close,
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Path {
     commands: Vec<Command>,
     contours: Vec<Vec<Point>>,
@@ -174,6 +221,10 @@ impl Path {
             .c(x + rx * k, y - ry, x + rx, y - ry * k, x + rx, y)
             .z()
     }
+    /// 輪郭を線で近似した点列（図形の座標 0〜100）。
+    pub fn contours(&self) -> &[Vec<Point>] {
+        &self.contours
+    }
     fn transform(&mut self, f: impl Fn(Point) -> Point) {
         for command in &mut self.commands {
             match command {
@@ -227,12 +278,33 @@ impl Path {
         s
     }
 }
+#[derive(Clone)]
 pub struct Geometry {
     pub outline: Path,
     pub detail: Path,
     text: Rect,
 }
 impl Geometry {
+    /// 図形の中で左右・上下に反転する（座標は 0〜100）。
+    fn flip(&mut self, h: bool, v: bool) {
+        if !h && !v {
+            return;
+        }
+        let f = |p: Point| {
+            Point::new(
+                if h { 100. - p.x } else { p.x },
+                if v { 100. - p.y } else { p.y },
+            )
+        };
+        self.outline.transform(f);
+        self.detail.transform(f);
+        if h {
+            self.text.x = 100. - self.text.x - self.text.w;
+        }
+        if v {
+            self.text.y = 100. - self.text.y - self.text.h;
+        }
+    }
     pub fn text_rect(&self, r: Rect) -> Rect {
         Rect {
             x: r.x + self.text.x * r.w / 100.,
@@ -882,6 +954,242 @@ fn build(shape: Shape) -> Geometry {
     Geometry {
         outline: p,
         detail,
+        text,
+    }
+}
+
+/// 吹き出しか。
+pub fn is_callout(shape: Shape) -> bool {
+    matches!(
+        shape,
+        Shape::CalloutRect
+            | Shape::CalloutRounded
+            | Shape::CalloutOval
+            | Shape::CalloutCloud
+            | Shape::CalloutThought
+    )
+}
+
+/// 既定の形の吹き出しの、しっぽの先と本体の下端（図形の座標 0〜100）。
+fn default_tail(shape: Shape) -> Option<(Point, f64)> {
+    Some(match shape {
+        Shape::CalloutRect | Shape::CalloutRounded => (Point::new(15., 100.), 73.),
+        Shape::CalloutOval => (Point::new(95., 100.), 76.),
+        Shape::CalloutCloud => (Point::new(21., 100.), 80.),
+        Shape::CalloutThought => (Point::new(12., 100.), 80.),
+        _ => return None,
+    })
+}
+
+/// 反転・しっぽの位置を反映した、この図形の輪郭（拡張図形だけ）。
+pub fn node_geometry(n: &Node) -> Option<Cow<'static, Geometry>> {
+    let mut g = match n.tail {
+        Some(tip) if is_callout(n.shape) => Cow::Owned(callout(n.shape, tip)),
+        _ => Cow::Borrowed(geometry(n.shape)?),
+    };
+    if n.flip_h || n.flip_v {
+        g.to_mut().flip(n.flip_h, n.flip_v);
+    }
+    Some(g)
+}
+
+/// 図形の座標（0〜100、反転前）を文書の座標にする。
+pub fn to_document(n: &Node, p: Point) -> Point {
+    let x = if n.flip_h { 100. - p.x } else { p.x };
+    let y = if n.flip_v { 100. - p.y } else { p.y };
+    Point::new(
+        n.rect.x + x * n.rect.w / 100.,
+        n.rect.y + y * n.rect.h / 100.,
+    )
+}
+
+/// 文書の座標を図形の座標（0〜100、反転前）にする。
+pub fn to_local(n: &Node, p: Point) -> Point {
+    let x = (p.x - n.rect.x) / n.rect.w * 100.;
+    let y = (p.y - n.rect.y) / n.rect.h * 100.;
+    Point::new(
+        if n.flip_h { 100. - x } else { x },
+        if n.flip_v { 100. - y } else { y },
+    )
+}
+
+/// 吹き出しのしっぽの先（文書の座標）。吹き出しでなければ `None`。
+pub fn tail_point(n: &Node) -> Option<Point> {
+    if !is_callout(n.shape) {
+        return None;
+    }
+    let tip = n.tail.or_else(|| default_tail(n.shape).map(|t| t.0))?;
+    Some(to_document(n, tip))
+}
+
+/// しっぽの先を `p`（文書の座標）に動かす。既定の形のときは、本体の見た目を変えずに
+/// 本体を枠いっぱいにした形へ切り替える（枠の高さを本体に合わせる）。
+pub fn move_tail(n: &mut Node, p: Point) {
+    if !is_callout(n.shape) {
+        return;
+    }
+    if n.tail.is_none()
+        && let Some((_, bottom)) = default_tail(n.shape)
+    {
+        let h = n.rect.h * bottom / 100.;
+        if n.flip_v {
+            n.rect.y += n.rect.h - h;
+        }
+        n.rect.h = h.max(1.);
+    }
+    let local = to_local(n, p);
+    n.tail = Some(Point::new(
+        local.x.clamp(-10000., 10000.),
+        local.y.clamp(-10000., 10000.),
+    ));
+}
+
+/// しっぽを含めた見た目の範囲（文書の座標）。
+pub fn visual_rect(n: &Node) -> Rect {
+    match n.tail.filter(|_| is_callout(n.shape)) {
+        Some(tip) => {
+            let p = to_document(n, tip);
+            n.rect.union(Rect {
+                x: p.x,
+                y: p.y,
+                w: 0.,
+                h: 0.,
+            })
+        }
+        None => n.rect,
+    }
+}
+
+/// 本体を枠いっぱいにして、しっぽの先を `tip` にした吹き出し。
+fn callout(shape: Shape, tip: Point) -> Geometry {
+    let mut p = Path::default();
+    let center = Point::new(50., 50.);
+    let angle = (tip.y - center.y).atan2(tip.x - center.x);
+    let text = match shape {
+        Shape::CalloutRect | Shape::CalloutRounded => {
+            let r = if shape == Shape::CalloutRounded {
+                12.
+            } else {
+                0.
+            };
+            // しっぽの付け根の辺: 中心からしっぽの先へ向かう線が通る辺
+            let (dx, dy) = (tip.x - 50., tip.y - 50.);
+            let side = if dx.abs() * 1. >= dy.abs() {
+                if dx >= 0. { 1 } else { 3 }
+            } else if dy >= 0. {
+                2
+            } else {
+                0
+            };
+            // 付け根の中心（辺に沿った位置）。角の丸みを避けて幅 20 を取る
+            let along = |v: f64| v.clamp(r + 10., 100. - r - 10.);
+            let hit = match side {
+                0 | 2 => along(50. + dx * 50. / dy.abs().max(1e-9)),
+                _ => along(50. + dy * 50. / dx.abs().max(1e-9)),
+            };
+            // 時計回りに 4 辺を描き、選んだ辺の途中でしっぽへ寄る
+            p.m(r, 0.);
+            if side == 0 {
+                p.l(hit - 10., 0.).l(tip.x, tip.y).l(hit + 10., 0.);
+            }
+            p.l(100. - r, 0.);
+            if r > 0. {
+                p.q(100., 0., 100., r);
+            }
+            if side == 1 {
+                p.l(100., hit - 10.).l(tip.x, tip.y).l(100., hit + 10.);
+            }
+            p.l(100., 100. - r);
+            if r > 0. {
+                p.q(100., 100., 100. - r, 100.);
+            }
+            if side == 2 {
+                p.l(hit + 10., 100.).l(tip.x, tip.y).l(hit - 10., 100.);
+            }
+            p.l(r, 100.);
+            if r > 0. {
+                p.q(0., 100., 0., 100. - r);
+            }
+            if side == 3 {
+                p.l(0., hit + 10.).l(tip.x, tip.y).l(0., hit - 10.);
+            }
+            p.l(0., r);
+            if r > 0. {
+                p.q(0., 0., r, 0.);
+            }
+            p.z();
+            Rect {
+                x: 8.,
+                y: 8.,
+                w: 84.,
+                h: 84.,
+            }
+        }
+        Shape::CalloutOval => {
+            // 楕円の周を細かい線で描き、しっぽの方向の付け根でしっぽへ寄る
+            let half = 0.22;
+            let steps = 96;
+            let on = |a: f64| Point::new(50. + 50. * a.cos(), 50. + 50. * a.sin());
+            let start = angle + half;
+            let first = on(start);
+            p.m(first.x, first.y);
+            for i in 1..steps {
+                let q = on(start + (TAU - 2. * half) * i as f64 / steps as f64);
+                p.l(q.x, q.y);
+            }
+            let last = on(angle - half);
+            p.l(last.x, last.y).l(tip.x, tip.y).z();
+            Rect {
+                x: 17.,
+                y: 17.,
+                w: 66.,
+                h: 66.,
+            }
+        }
+        _ => {
+            // 雲: 楕円に沿ったふくらみを 9 つ並べる
+            let bumps = 9;
+            let on = |a: f64, k: f64| Point::new(50. + 44. * k * a.cos(), 50. + 44. * k * a.sin());
+            let step = TAU / bumps as f64;
+            // しっぽの方向にあるふくらみ（雲の吹き出しでは、そこをしっぽにする）
+            let spike = (((angle - step / 2.).rem_euclid(TAU)) / step).round() as usize % bumps;
+            let cloud = shape == Shape::CalloutCloud;
+            let a0 = step / 2.;
+            let first = on(a0, 1.);
+            p.m(first.x, first.y);
+            for i in 0..bumps {
+                let a = a0 + step * i as f64;
+                let b = on(a + step, 1.);
+                if cloud && i == spike {
+                    p.l(tip.x, tip.y).l(b.x, b.y);
+                } else {
+                    let c = on(a + step / 2., 1.3);
+                    p.q(c.x, c.y, b.x, b.y);
+                }
+            }
+            p.z();
+            if !cloud {
+                // 思考の吹き出し: 本体の縁からしっぽの先へ小さな円を並べる
+                let edge = on(angle, 1.13);
+                for (t, r) in [(0.3, 7.), (0.65, 5.), (1., 3.5)] {
+                    let x = edge.x + (tip.x - edge.x) * t;
+                    let y = edge.y + (tip.y - edge.y) * t;
+                    if (x - 50.).hypot(y - 50.) > 50. + r {
+                        p.ellipse(x, y, r, r);
+                    }
+                }
+            }
+            Rect {
+                x: 22.,
+                y: 24.,
+                w: 56.,
+                h: 52.,
+            }
+        }
+    };
+    Geometry {
+        outline: p,
+        detail: Path::default(),
         text,
     }
 }

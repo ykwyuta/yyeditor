@@ -12,6 +12,7 @@ mod pages;
 pub mod ports;
 pub mod render;
 pub mod router;
+pub mod search;
 pub mod shapes;
 
 use serde::{Deserialize, Serialize};
@@ -206,6 +207,16 @@ pub struct Node {
     pub asset: Option<Id>,
     pub group: Option<Id>,
     pub locked: bool,
+    /// 左右反転（文字は反転しない）。旧形式を保つため NSTY チャンクに保存する。
+    #[serde(skip)]
+    pub flip_h: bool,
+    /// 上下反転（文字は反転しない）。
+    #[serde(skip)]
+    pub flip_v: bool,
+    /// 吹き出しのしっぽの先。反転する前の図形の座標（左上 0・右下 100、枠の外も可）。
+    /// `None` は図形ごとの既定の形。
+    #[serde(skip)]
+    pub tail: Option<Point>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Endpoint {
@@ -349,6 +360,9 @@ impl Document {
             asset,
             group: None,
             locked: false,
+            flip_h: false,
+            flip_v: false,
+            tail: None,
         });
         id
     }
@@ -487,7 +501,7 @@ impl Document {
         for r in self
             .nodes
             .iter()
-            .map(|n| n.rect.expand(n.font_size * 2. + n.line_width))
+            .map(|n| shapes::visual_rect(n).expand(n.font_size * 2. + n.line_width))
             .chain(
                 router::Router::new(self)
                     .all()
@@ -564,6 +578,9 @@ impl Document {
                 || !(4.0..=512.).contains(&n.font_size)
                 || !(0.1..=100.).contains(&n.line_width)
                 || n.label.len() > 65536
+                || n.tail.is_some_and(|t| {
+                    !finite(t.x) || !finite(t.y) || t.x.abs() > 10000. || t.y.abs() > 10000.
+                })
             {
                 return Err("図形の寸法・文字が不正です".into());
             }
@@ -584,9 +601,7 @@ impl Document {
                     Endpoint::Free(p) if !finite(p.x) || !finite(p.y) => {
                         return Err("接続位置が不正です".into());
                     }
-                    Endpoint::Attached { node, side }
-                        if self.node(node).is_none() || side >= ports::COUNT =>
-                    {
+                    Endpoint::Attached { node, .. } if self.node(node).is_none() => {
                         return Err("接続先が不正です".into());
                     }
                     _ => {}

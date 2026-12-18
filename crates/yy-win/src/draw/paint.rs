@@ -28,6 +28,8 @@ pub struct View<'a> {
     pub sprite: Option<Layer<'a>>,
     pub origin: Point,
     pub origin_label: String,
+    /// ドラッグ中に指す位置の近くへ出す寸法などの表示（画面座標）。
+    pub badge: Option<(Point, String)>,
 }
 pub struct Stroke {
     pub points: Vec<Point>,
@@ -345,6 +347,32 @@ impl Painter {
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
                 DWRITE_MEASURING_MODE_NATURAL,
             );
+            if let Some((at, text)) = &view.badge {
+                let width = text
+                    .chars()
+                    .map(|c| if c.is_ascii() { 7. } else { 13. })
+                    .sum::<f32>()
+                    + 12.;
+                let x = (at.x as f32 + 16.).min(clip.right - width).max(clip.left);
+                let y = (at.y as f32 + 18.).min(clip.bottom - 22.).max(clip.top);
+                let r = D2D_RECT_F {
+                    left: x,
+                    top: y,
+                    right: x + width,
+                    bottom: y + 20.,
+                };
+                t.FillRectangle(&r, &white);
+                t.DrawRectangle(&r, &brush, 1., None);
+                let label: Vec<u16> = text.encode_utf16().collect();
+                t.DrawText(
+                    &label,
+                    &self.text,
+                    &D2D_RECT_F { left: x + 6., ..r },
+                    &brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
             t.PopAxisAlignedClip();
             let result = t.EndDraw(None, None);
             if result.is_err() {

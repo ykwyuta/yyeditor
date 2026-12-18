@@ -87,6 +87,8 @@ const CENTER_Y: u16 = 45;
 const DISTRIBUTE_Y: u16 = 46;
 const ALIGN_SELECTION: u16 = 47;
 const ALIGN_PAGE: u16 = 48;
+const FLIP_H: u16 = 49;
+const FLIP_V: u16 = 69;
 const HELP: u16 = 31;
 const COPY: u16 = 32;
 const PASTE: u16 = 33;
@@ -167,6 +169,11 @@ enum Drag {
         selection: editing::MoveSelection,
     },
     Resize {
+        before: Document,
+        id: Id,
+        handle: editing::Handle,
+    },
+    Tail {
         before: Document,
         id: Id,
     },
@@ -553,6 +560,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     Drag::Waypoint { before, .. }
                     | Drag::Move { before, .. }
                     | Drag::Resize { before, .. }
+                    | Drag::Tail { before, .. }
                     | Drag::Endpoint { before, .. },
                 ) = drag
                 {
@@ -820,7 +828,7 @@ impl App {
                 self.filter,
                 EM_SETCUEBANNER,
                 Some(WPARAM(1)),
-                Some(LPARAM(w!("選択カテゴリ内を検索").0 as isize)),
+                Some(LPARAM(w!("全図形・アイコンから検索").0 as isize)),
             );
             self.palette = self.control(
                 w!("LISTBOX"),
@@ -1190,6 +1198,7 @@ impl App {
             sprite,
             origin,
             origin_label,
+            badge: self.drag_badge(),
         };
         self.painter
             .paint(
@@ -1514,20 +1523,27 @@ impl App {
             }
             Tool::Select => {
                 let doc = &self.tabs[self.tab].doc;
-                // A visible resize handle takes precedence over ports and objects
-                // behind it, including the selected object's corner ports.
+                // Visible handles (the callout tail and the eight resize squares)
+                // take precedence over ports and objects behind them.
                 if let [id] = self.tabs[self.tab].selected.as_slice()
-                    && doc.node(*id).is_some_and(|n| {
-                        !n.locked
-                            && Point::new(n.rect.x + n.rect.w, n.rect.y + n.rect.h).distance(q)
-                                < 6. / self.tabs[self.tab].zoom
-                    })
+                    && let Some(n) = doc.node(*id).filter(|n| !n.locked)
                 {
-                    self.drag = Some(Drag::Resize {
-                        before: doc.clone(),
-                        id: *id,
-                    });
-                    return;
+                    let zoom = self.tabs[self.tab].zoom;
+                    if shapes::tail_point(n).is_some_and(|t| t.distance(q) < 8. / zoom) {
+                        self.drag = Some(Drag::Tail {
+                            before: doc.clone(),
+                            id: *id,
+                        });
+                        return;
+                    }
+                    if let Some(handle) = editing::Handle::hit(n.rect, q, 6. / zoom) {
+                        self.drag = Some(Drag::Resize {
+                            before: doc.clone(),
+                            id: *id,
+                            handle,
+                        });
+                        return;
+                    }
                 }
                 if let Some((id, index)) = doc
                     .connectors
@@ -1603,15 +1619,19 @@ impl App {
                     if !key(VK_CONTROL) {
                         tab.selected = tab.doc.expanded_selection(&tab.selected);
                     }
-                    let resize = tab.selected.len() == 1
-                        && tab.doc.node(id).is_some_and(|n| {
-                            Point::new(n.rect.x + n.rect.w, n.rect.y + n.rect.h).distance(q)
-                                < 12. / tab.zoom
-                        });
-                    self.drag = Some(if resize {
+                    let resize = if tab.selected.len() == 1 {
+                        tab.doc
+                            .node(id)
+                            .filter(|n| !n.locked)
+                            .and_then(|n| editing::Handle::hit(n.rect, q, 12. / tab.zoom))
+                    } else {
+                        None
+                    };
+                    self.drag = Some(if let Some(handle) = resize {
                         Drag::Resize {
                             before: self.tabs[self.tab].doc.clone(),
                             id,
+                            handle,
                         }
                     } else {
                         Drag::Move {
@@ -1638,6 +1658,53 @@ impl App {
                 self.invalidate();
             }
         }
+    }
+    /// サイズ変更・しっぽ移動・移動の最中に、変化が分かる寸法を指す位置の近くへ出す。
+    fn drag_badge(&self) -> Option<(Point, String)> {
+        let tab = &self.tabs[self.tab];
+        let (at, text) = match &self.drag {
+            Some(Drag::Resize { before, id, handle }) => {
+                let (old, new) = (before.node(*id)?.rect, tab.doc.node(*id)?.rect);
+                let text = format!(
+                    "{:.0} × {:.0}  (元 {:.0} × {:.0}, {:+.0}, {:+.0})",
+                    new.w,
+                    new.h,
+                    old.w,
+                    old.h,
+                    new.w - old.w,
+                    new.h - old.h
+                );
+                (handle.point(new), text)
+            }
+            Some(Drag::Tail { id, .. }) => {
+                let n = tab.doc.node(*id)?;
+                let p = shapes::tail_point(n)?;
+                (p, format!("しっぽの先 X {:.0}, Y {:.0}", p.x, p.y))
+            }
+            Some(Drag::Move { .. }) if self.drag_offset != Point::default() => {
+                let r = tab
+                    .selected
+                    .iter()
+                    .filter_map(|id| tab.doc.node(*id))
+                    .map(|n| n.rect)
+                    .reduce(Rect::union)?;
+                let text = format!(
+                    "X {:.0}, Y {:.0}  ({:+.0}, {:+.0})",
+                    r.x, r.y, self.drag_offset.x, self.drag_offset.y
+                );
+                (Point::new(r.x + r.w, r.y + r.h), text)
+            }
+            _ => return None,
+        };
+        let (l, t, _, _) = self.viewport();
+        let scale = tab.zoom * self.dpi;
+        Some((
+            Point::new(
+                l as f64 + (at.x - tab.origin.x) * scale,
+                t as f64 + (at.y - tab.origin.y) * scale,
+            ),
+            text,
+        ))
     }
     fn motion(&mut self, p: Point) {
         self.follow_zoom_pointer(p, std::time::Instant::now());
@@ -1691,7 +1758,7 @@ impl App {
                 selection.apply(&mut tab.doc, d);
                 self.drag_offset = d;
             }
-            Some(Drag::Resize { before, id }) => {
+            Some(Drag::Resize { before, id, handle }) => {
                 let q = if key(VK_MENU) {
                     q
                 } else {
@@ -1699,13 +1766,23 @@ impl App {
                 };
                 if let Some(n) = tab.doc.nodes.iter_mut().find(|n| n.id == *id) {
                     let original = before.node(*id).unwrap().rect;
-                    let ratio = original.w / original.h;
-                    n.rect = original;
-                    n.rect.w = (q.x - n.rect.x).max(16.);
-                    n.rect.h = (q.y - n.rect.y).max(16.);
-                    if n.shape == Shape::Icon || key(VK_SHIFT) {
-                        n.rect.h = n.rect.w / ratio;
-                    }
+                    let keep_ratio = n.shape == Shape::Icon || key(VK_SHIFT);
+                    n.rect = handle.resize(original, q, keep_ratio, 16.);
+                }
+            }
+            Some(Drag::Tail { before, id }) => {
+                let q = if key(VK_MENU) {
+                    q
+                } else {
+                    tab.doc.snap_point(q)
+                };
+                if let (Some(n), Some(original)) = (
+                    tab.doc.nodes.iter_mut().find(|n| n.id == *id),
+                    before.node(*id),
+                ) {
+                    n.rect = original.rect;
+                    n.tail = original.tail;
+                    shapes::move_tail(n, q);
                 }
             }
             Some(Drag::Pan { start, origin }) => {
@@ -1751,6 +1828,7 @@ impl App {
                 Drag::Waypoint { before, .. }
                 | Drag::Move { before, .. }
                 | Drag::Resize { before, .. }
+                | Drag::Tail { before, .. }
                 | Drag::Endpoint { before, .. } => tab.history.commit(before, &tab.doc),
                 Drag::Box { start, current } => {
                     let r = Rect {
@@ -1906,7 +1984,14 @@ fn shortcut(hwnd: HWND, k: u16) -> bool {
             0x44 => DUPLICATE,
             0x41 => SELECT_ALL,
             0x43 => COPY,
-            0x56 => PASTE,
+            0x56 => {
+                if shift {
+                    FLIP_V
+                } else {
+                    PASTE
+                }
+            }
+            0x48 if shift => FLIP_H,
             0x58 => CUT,
             0x47 => {
                 if shift {
@@ -2110,6 +2195,7 @@ fn command(hwnd: HWND, id: u16) {
                 Drag::Waypoint { before, .. }
                 | Drag::Move { before, .. }
                 | Drag::Resize { before, .. }
+                | Drag::Tail { before, .. }
                 | Drag::Endpoint { before, .. },
             ) = a.drag.take()
             {
@@ -2603,8 +2689,10 @@ mod tests {
             let filter = with(|a| a.filter).unwrap();
             SetWindowTextW(filter, w!("+")).unwrap();
             with(|a| {
-                assert_eq!(a.palette_state.items.len(), 1);
+                // 検索は分類をまたぐ。別名「+」を持つ図形が最初に出る。
+                assert!(a.palette_state.items.len() > 1);
                 assert!(matches!(a.palette_tools[0], Tool::Shape(Shape::Plus)));
+                assert!(a.palette_state.items[0].category.contains("「+」に一致"));
                 SendMessageW(a.palette, LB_SETCURSEL, Some(WPARAM(0)), None);
                 a.choose_palette();
             });
@@ -2820,10 +2908,15 @@ mod tests {
             wait_canvas();
             let filter = with(|a| a.filter).unwrap();
             SetWindowTextW(filter, w!("Azure")).unwrap();
-            assert!(
-                with(|a| a.palette_tools.is_empty()).unwrap(),
-                "search must stay inside the selected category"
-            );
+            with(|a| {
+                // 選んでいる分類（基本図形）にかかわらず全体から探す。
+                assert!(
+                    !a.palette_tools.is_empty(),
+                    "search must cover every category"
+                );
+                assert!(a.palette_state.items[0].category.starts_with("Azure / "));
+            });
+            SetWindowTextW(filter, w!("")).unwrap();
             let combo = with(|a| {
                 let i = a
                     .palette_state
@@ -2905,7 +2998,6 @@ mod tests {
             assert_eq!(with(|a| a.palette_tools.len()).unwrap(), 10);
             SetWindowTextW(filter, w!("eTl")).unwrap();
             with(|a| {
-                assert_eq!(a.palette_state.items.len(), 1);
                 assert_eq!(a.palette_state.items[0].label, "ETL・データ変換");
                 a.tool = a.palette_tools[0];
             });
@@ -3134,15 +3226,20 @@ mod tests {
                 a.tool = Tool::Select;
                 a.tabs[0].selected.clear();
                 let d = &a.tabs[0].doc;
-                let first = d.nodes[0].id;
-                let second = d.nodes[1].id;
+                let first = &d.nodes[0];
+                let second = &d.nodes[1];
+                // 格子間隔の接続点（中点以外）を選ぶ。
+                let grid = |n: &Node| {
+                    let ids = ports::ids(n);
+                    ids.iter().copied().find(|&i| i >= 20).unwrap_or(ids[0])
+                };
                 let start = Endpoint::Attached {
-                    node: first,
-                    side: 8,
+                    node: first.id,
+                    side: grid(first),
                 };
                 let end = Endpoint::Attached {
-                    node: second,
-                    side: 16,
+                    node: second.id,
+                    side: grid(second),
                 };
                 (
                     start,
@@ -3150,13 +3247,15 @@ mod tests {
                     d.endpoint(start),
                     d.endpoint(end),
                     d.connectors.len(),
+                    ports::ids(first).len(),
+                    ports::ids(second).len(),
                 )
             })
             .unwrap();
             mouse(hwnd, WM_MOUSEMOVE, screen(ports.2));
             with(|a| {
                 assert_eq!(a.hover_port, Some(ports.0));
-                assert_eq!(a.connection_markers().len(), 20);
+                assert_eq!(a.connection_markers().len(), ports.5);
                 assert!(a.connection_markers().iter().any(|p| p.active));
             });
             mouse(hwnd, WM_LBUTTONDOWN, screen(ports.2));
@@ -3164,7 +3263,7 @@ mod tests {
             mouse(hwnd, WM_MOUSEMOVE, screen(ports.3));
             with(|a| {
                 assert_eq!(a.hover_port, Some(ports.1));
-                assert_eq!(a.connection_markers().len(), 40);
+                assert_eq!(a.connection_markers().len(), ports.5 + ports.6);
             });
             mouse(hwnd, WM_LBUTTONUP, screen(ports.3));
             with(|a| {

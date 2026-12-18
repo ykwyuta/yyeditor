@@ -7,7 +7,7 @@ pub struct Router<'a> {
 }
 /// An owned geometry snapshot; labels, icon assets and pages are never cloned.
 pub struct Index {
-    nodes: HashMap<Id, (Shape, Rect)>,
+    nodes: HashMap<Id, Node>,
     obstacles: Vec<Rect>,
     tiles: HashMap<(i32, i32), Vec<usize>>,
     large: Vec<usize>,
@@ -54,11 +54,7 @@ impl Index {
             }
         }
         Self {
-            nodes: doc
-                .nodes
-                .iter()
-                .map(|n| (n.id, (n.shape, n.rect)))
-                .collect(),
+            nodes: doc.nodes.iter().map(|n| (n.id, port_frame(n))).collect(),
             obstacles,
             tiles,
             large,
@@ -70,7 +66,7 @@ impl Index {
             Endpoint::Attached { node, side } => self
                 .nodes
                 .get(&node)
-                .map(|(shape, rect)| ports::point_on(*shape, *rect, side))
+                .map(|n| ports::point(n, side))
                 .unwrap_or_default(),
         }
     }
@@ -117,10 +113,9 @@ impl Index {
                 if self
                     .nodes
                     .get(&node)
-                    .is_some_and(|(shape, _)| *shape != Shape::Junction) =>
+                    .is_some_and(|n| n.shape != Shape::Junction) =>
             {
-                let (shape, rect) = self.nodes[&node];
-                ports::exit_on(shape, rect, side)
+                ports::exit(&self.nodes[&node], side)
             }
             _ => p,
         };
@@ -201,9 +196,28 @@ impl Index {
 
 /// Prepare once per frame, then route only changed connectors. Camera and style changes
 /// leave the obstacle index and route geometry intact.
+/// 接続点の計算に必要なところだけの写し（文字は写さない）。
+fn port_frame(n: &Node) -> Node {
+    Node {
+        id: n.id,
+        shape: n.shape,
+        rect: n.rect,
+        label: String::new(),
+        fill: 0,
+        stroke: 0,
+        line_width: 1.,
+        font_size: 12.,
+        asset: None,
+        group: None,
+        locked: false,
+        flip_h: n.flip_h,
+        flip_v: n.flip_v,
+        tail: n.tail,
+    }
+}
 #[derive(Default)]
 pub struct Cache {
-    geometry: Vec<(Id, Shape, Rect)>,
+    geometry: Vec<Node>,
     index: Option<Index>,
     routes: HashMap<Id, (Connector, Route)>,
 }
@@ -211,15 +225,18 @@ impl Cache {
     pub fn prepare(&mut self, doc: &Document) {
         let unchanged = self.index.is_some()
             && self.geometry.len() == doc.nodes.len()
-            && self
-                .geometry
-                .iter()
-                .zip(&doc.nodes)
-                .all(|((id, shape, rect), n)| *id == n.id && *shape == n.shape && *rect == n.rect);
+            && self.geometry.iter().zip(&doc.nodes).all(|(old, n)| {
+                old.id == n.id
+                    && old.shape == n.shape
+                    && old.rect == n.rect
+                    && old.flip_h == n.flip_h
+                    && old.flip_v == n.flip_v
+                    && old.tail == n.tail
+            });
         if unchanged {
             return;
         }
-        self.geometry = doc.nodes.iter().map(|n| (n.id, n.shape, n.rect)).collect();
+        self.geometry = doc.nodes.iter().map(port_frame).collect();
         self.index = Some(Index::new(doc));
         self.routes.clear();
     }

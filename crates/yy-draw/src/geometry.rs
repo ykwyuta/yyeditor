@@ -86,9 +86,9 @@ pub fn hit(doc: &Document, p: Point, tolerance: f64) -> Option<Id> {
         .iter()
         .rev()
         .find(|n| {
-            n.rect.expand(tolerance / 2.).contains(p)
+            shapes::visual_rect(n).expand(tolerance / 2.).contains(p)
                 && (n.shape != Shape::Frame || !n.rect.expand(-tolerance).contains(p))
-                && shapes::geometry(n.shape).is_none_or(|g| {
+                && shapes::node_geometry(n).is_none_or(|g| {
                     (!n.label.is_empty() && g.text_rect(n.rect).contains(p))
                         || g.contains(Point::new(
                             (p.x - n.rect.x) / n.rect.w * 100.,

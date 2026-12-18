@@ -277,7 +277,7 @@ impl Renderer {
             || doc
                 .nodes
                 .iter()
-                .any(|n| n.shape != Shape::Icon || !n.label.is_empty())
+                .any(|n| n.shape != Shape::Icon || !n.label.is_empty() || n.flip_h || n.flip_v)
             || doc.connectors.iter().any(|c| {
                 c.orthogonal
                     || c.arrow_start
@@ -612,6 +612,13 @@ fn selection_elements(doc: &Document, ids: &[Id], clip: Rect) -> String {
             s.push_str(&format!("<rect x='{}' y='{}' width='{}' height='{}' fill='none' stroke='#3974d7' stroke-width='1.5' stroke-dasharray='6 3'/>",b.x,b.y,b.w,b.h));
         }
     }
+    // サイズ変更の■と尻尾のひし形は、操作できる1個だけを選んだときに出す。
+    let single = doc
+        .nodes
+        .iter()
+        .filter(|n| selected.contains(&n.id))
+        .count()
+        == 1;
     for n in doc
         .nodes
         .iter()
@@ -619,12 +626,29 @@ fn selection_elements(doc: &Document, ids: &[Id], clip: Rect) -> String {
     {
         let b = n.rect.expand(3.);
         s.push_str(&format!("<rect x='{}' y='{}' width='{}' height='{}' fill='none' stroke='#3974d7' stroke-dasharray='4 3'/>",b.x,b.y,b.w,b.h));
-        if !n.group.is_some_and(|g| complete.contains(&g)) {
-            s.push_str(&format!(
-                "<rect x='{}' y='{}' width='7' height='7' fill='white' stroke='#3974d7'/>",
-                n.rect.x + n.rect.w - 3.5,
-                n.rect.y + n.rect.h - 3.5
-            ));
+        if single && !n.group.is_some_and(|g| complete.contains(&g)) && !n.locked {
+            for handle in editing::Handle::ALL {
+                let p = handle.point(n.rect);
+                s.push_str(&format!(
+                    "<rect x='{}' y='{}' width='7' height='7' fill='white' stroke='#3974d7'/>",
+                    p.x - 3.5,
+                    p.y - 3.5
+                ));
+            }
+            // 吹き出しのしっぽの先（黄色のひし形）
+            if let Some(p) = shapes::tail_point(n) {
+                s.push_str(&format!(
+                    "<path d='M {} {} L {} {} L {} {} L {} {} Z' fill='#ffd84a' stroke='#8a6d00'/>",
+                    p.x,
+                    p.y - 5.,
+                    p.x + 5.,
+                    p.y,
+                    p.x,
+                    p.y + 5.,
+                    p.x - 5.,
+                    p.y
+                ));
+            }
         }
     }
     let nodes: std::collections::HashMap<_, _> = doc.nodes.iter().map(|n| (n.id, n)).collect();
@@ -785,6 +809,20 @@ pub fn scene(doc: &Document, options: &Export) -> String {
             color(n.stroke),
             n.line_width
         );
+        // 反転は図形だけに掛け、文字は反転しない
+        let flipped = (n.flip_h || n.flip_v) && shapes::geometry(n.shape).is_none();
+        if flipped {
+            let c = r.center();
+            s.push_str(&format!(
+                "<g transform='translate({} {}) scale({} {}) translate({} {})'>",
+                c.x,
+                c.y,
+                if n.flip_h { -1 } else { 1 },
+                if n.flip_v { -1 } else { 1 },
+                -c.x,
+                -c.y
+            ));
+        }
         match n.shape{
             Shape::Rectangle|Shape::Rounded|Shape::Frame=>s.push_str(&format!("<rect x='{x}' y='{y}' width='{w}' height='{h}' rx='{}' {attrs}/>",if n.shape==Shape::Rounded{12.}else{0.})),
             Shape::Ellipse=>s.push_str(&format!("<ellipse cx='{}' cy='{}' rx='{}' ry='{}' {attrs}/>",x+w/2.,y+h/2.,w/2.,h/2.)),
@@ -798,11 +836,14 @@ pub fn scene(doc: &Document, options: &Export) -> String {
             Shape::Icon=>{if let Some(a)=doc.assets.iter().find(|a|Some(a.id)==n.asset){s.push_str(&format!("<image x='{x}' y='{y}' width='{w}' height='{}' preserveAspectRatio='xMidYMid meet' href='data:image/svg+xml;base64,{}'/>",(h-24.).max(8.),STANDARD.encode(a.svg.as_bytes())));}},
             Shape::Text=>{}
             Shape::Junction=>s.push_str(&format!("<circle cx='{}' cy='{}' r='{}' fill='#243044'/>",x+w/2.,y+h/2.,w.min(h)/2.)),
-            shape=>{
-                let geometry=shapes::geometry(shape).expect("extended shape geometry");
+            _=>{
+                let geometry=shapes::node_geometry(n).expect("extended shape geometry");
                 s.push_str(&format!("<path d='{}' fill-rule='evenodd' {attrs}/>",geometry.outline.svg(r)));
                 s.push_str(&format!("<path d='{}' fill='none' stroke='{}' stroke-width='{}'/>",geometry.detail.svg(r),color(n.stroke),n.line_width));
             },
+        }
+        if flipped {
+            s.push_str("</g>");
         }
         let text_rect = if n.shape == Shape::Icon {
             Rect {
@@ -811,7 +852,7 @@ pub fn scene(doc: &Document, options: &Export) -> String {
                 w,
                 h: 24.,
             }
-        } else if let Some(geometry) = shapes::geometry(n.shape) {
+        } else if let Some(geometry) = shapes::node_geometry(n) {
             geometry.text_rect(r)
         } else {
             r
