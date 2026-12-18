@@ -41,7 +41,8 @@ fn shift_constrains_four_directions_and_bends_allow_three_without_backtracking()
 #[test]
 fn constrained_snapping_keeps_the_segment_axis_and_follows_exact_ports() {
     let mut d = Document::default();
-    let id = d.add_node(Shape::Rectangle, p(200., 0.), None);
+    // 接続点は 16 の格子に並ぶ。辺の中央が格子に乗る位置に置く
+    let id = d.add_node(Shape::Rectangle, p(200., 8.), None);
     let target = d.endpoint(Endpoint::Attached { node: id, side: 3 });
     let mut draft = Draft::new(p(0., target.y));
     draft.update(p(target.x - 3., target.y + 4.), true);

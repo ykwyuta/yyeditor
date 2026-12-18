@@ -61,9 +61,26 @@ pub fn encode(doc: &Document) -> Result<Vec<u8>> {
             data: postcard::to_allocvec(&groups).map_err(|e| e.to_string())?,
         });
     }
+    // 反転・吹き出しのしっぽ: (ID, 1=左右 2=上下, しっぽの先)
+    let styles: Vec<(Id, u8, Option<Point>)> = doc
+        .nodes
+        .iter()
+        .chain(doc.pages.iter().flat_map(|p| &p.nodes))
+        .filter(|n| n.flip_h || n.flip_v || n.tail.is_some())
+        .map(|n| (n.id, u8::from(n.flip_h) | u8::from(n.flip_v) << 1, n.tail))
+        .collect();
+    if !styles.is_empty() {
+        chunks.push(Chunk {
+            kind: *b"NSTY",
+            flags: 1,
+            id: 0,
+            data: postcard::to_allocvec(&styles).map_err(|e| e.to_string())?,
+        });
+    }
     for chunk in &doc.extra_chunks {
         if chunk.flags & 1 != 0
-            || (chunk.id == 0 && matches!(&chunk.kind, b"DOCS" | b"ASTS" | b"CRNR" | b"GRPS"))
+            || (chunk.id == 0
+                && matches!(&chunk.kind, b"DOCS" | b"ASTS" | b"CRNR" | b"GRPS" | b"NSTY"))
         {
             return Err("未知の必須チャンクは保存できません".into());
         }
@@ -114,7 +131,9 @@ pub fn encode(doc: &Document) -> Result<Vec<u8>> {
         .iter()
         .chain(doc.pages.iter().flat_map(|p| &p.nodes))
         .any(|n| n.shape.is_extended());
-    let minor: u16 = if new_shapes {
+    let minor: u16 = if !styles.is_empty() {
+        6
+    } else if new_shapes {
         5
     } else if !groups.is_empty() {
         4
@@ -135,7 +154,7 @@ pub fn decode(bytes: &[u8]) -> Result<Document> {
     if bytes.len() < 52 || &bytes[..8] != MAGIC {
         return Err("yydraw 形式ではありません".into());
     }
-    if bytes[8..10] != [1, 0] || u16::from_le_bytes(bytes[10..12].try_into().unwrap()) > 5 {
+    if bytes[8..10] != [1, 0] || u16::from_le_bytes(bytes[10..12].try_into().unwrap()) > 6 {
         return Err("未対応のファイル版です".into());
     }
     let len = u64::from_le_bytes(bytes[12..20].try_into().unwrap());
@@ -167,6 +186,7 @@ fn decode_chunks(body: &[u8]) -> Result<Document> {
     let mut assets = None;
     let mut corners = Vec::<(Id, f64)>::new();
     let mut groups = Vec::<(Id, Id)>::new();
+    let mut styles_data = Vec::<(Id, u8, Option<Point>)>::new();
     let mut extras = vec![];
     let mut ranges = vec![];
     let mut ids = std::collections::HashSet::new();
@@ -197,6 +217,9 @@ fn decode_chunks(body: &[u8]) -> Result<Document> {
             }
             (b"GRPS", 0) => {
                 groups = postcard::from_bytes(data).map_err(|e| e.to_string())?;
+            }
+            (b"NSTY", 0) => {
+                styles_data = postcard::from_bytes(data).map_err(|e| e.to_string())?;
             }
             _ => {
                 if flags & 1 != 0 {
@@ -255,6 +278,26 @@ fn decode_chunks(body: &[u8]) -> Result<Document> {
     }
     if !group_map.is_empty() {
         return Err("グループ情報に対応する接続線がありません".into());
+    }
+    let mut node_styles = std::collections::HashMap::new();
+    for (id, flags, tail) in styles_data {
+        if flags > 3 || node_styles.insert(id, (flags, tail)).is_some() {
+            return Err("図形の反転・吹き出しの保存情報が不正です".into());
+        }
+    }
+    for n in doc
+        .nodes
+        .iter_mut()
+        .chain(doc.pages.iter_mut().flat_map(|p| &mut p.nodes))
+    {
+        if let Some((flags, tail)) = node_styles.remove(&n.id) {
+            n.flip_h = flags & 1 != 0;
+            n.flip_v = flags & 2 != 0;
+            n.tail = tail;
+        }
+    }
+    if !node_styles.is_empty() {
+        return Err("反転・吹き出しの情報に対応する図形がありません".into());
     }
     Ok(doc)
 }

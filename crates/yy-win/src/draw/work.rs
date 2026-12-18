@@ -178,8 +178,12 @@ impl App {
         {
             let revision = *revision;
             self.frame = None;
+            // 形を変え続けるドラッグ中は、少し前の状態の画像でも同じ文書なら見せる
+            // （次の画像はすぐ描き始める）
+            let current = revision == self.revision
+                || (self.live_edit() && self.frame_uid == self.tabs[self.tab].uid);
             match result {
-                Ok(frame) if revision == self.revision => {
+                Ok(frame) if current && (revision == self.revision || !frame.preview) => {
                     self.pixels = frame.pixels;
                     self.image_camera = Some(frame.camera);
                     self.image_uid = self.tabs[self.tab].uid;

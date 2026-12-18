@@ -98,7 +98,8 @@ unsafe extern "system" fn subclass(
 }
 impl App {
     pub(super) fn rebuild_palette(&mut self) {
-        let filter = text(self.filter).to_lowercase();
+        let filter = text(self.filter);
+        let searching = !filter.trim().is_empty();
         let selected_category = text(self.palette_state.category);
         let mut categories = BTreeSet::new();
         for e in yy_draw::catalog::all() {
@@ -152,24 +153,43 @@ impl App {
             }
         }
         let category = text(self.palette_state.category);
-        let matches = |label: &str, path: &str| {
-            path == category && format!("{path} {label}").to_lowercase().contains(&filter)
+        // 検索語があるときは分類にかかわらず全体から探し、名前に近いものから並べる。
+        // 名前以外で一致したときは、分類の横に一致した言葉を出して見つけた理由を示す。
+        let matches = |name: &str, keywords: &str, path: &str| -> Option<(u32, String)> {
+            if !searching {
+                return (path == category).then(|| (0, path.to_owned()));
+            }
+            let hit = yy_draw::search::find(&filter, name, keywords, path)?;
+            Some((
+                hit.score,
+                match hit.matched {
+                    Some(word) => format!("{path} ・「{word}」に一致"),
+                    None => path.to_owned(),
+                },
+            ))
         };
-        let mut items = vec![];
+        let mut items: Vec<(u32, Item)> = vec![];
         for (shape, name) in SHAPES {
-            let path = if category == "基本図形" {
+            let path = if category == "基本図形" && !searching {
                 "基本図形"
             } else {
                 yy_draw::shapes::category(*shape)
             };
-            let searchable = format!("{name} {shape:?} {}", yy_draw::shapes::search_terms(*shape));
-            if matches(&searchable, path) {
-                items.push(Item {
-                    tool: Tool::Shape(*shape),
-                    label: (*name).into(),
-                    category: yy_draw::shapes::category(*shape).into(),
-                    key: format!("shape:{shape:?}"),
-                });
+            let keywords = format!("{shape:?} {}", yy_draw::shapes::search_terms(*shape));
+            if let Some((score, info)) = matches(name, &keywords, path) {
+                items.push((
+                    score,
+                    Item {
+                        tool: Tool::Shape(*shape),
+                        label: (*name).into(),
+                        category: if searching {
+                            info
+                        } else {
+                            yy_draw::shapes::category(*shape).into()
+                        },
+                        key: format!("shape:{shape:?}"),
+                    },
+                ));
             }
         }
         let originals: HashSet<_> = yy_draw::catalog::all()
@@ -182,33 +202,43 @@ impl App {
                 if !yy_draw::library::is_visible(doc, asset.id)
                     || originals.contains(asset.svg.as_str())
                     || !seen.insert(asset.svg.as_str())
-                    || !matches(&asset.name, "文書・追加素材")
                 {
                     continue;
                 }
-                items.push(Item {
-                    tool: if library {
-                        Tool::LibraryIcon(asset.id)
-                    } else {
-                        Tool::Icon(asset.id)
+                let Some((score, info)) = matches(&asset.name, "", "文書・追加素材") else {
+                    continue;
+                };
+                items.push((
+                    score,
+                    Item {
+                        tool: if library {
+                            Tool::LibraryIcon(asset.id)
+                        } else {
+                            Tool::Icon(asset.id)
+                        },
+                        label: asset.name.clone(),
+                        category: info,
+                        key: blake3::hash(asset.svg.as_bytes()).to_hex().to_string(),
                     },
-                    label: asset.name.clone(),
-                    category: "文書・追加素材".into(),
-                    key: blake3::hash(asset.svg.as_bytes()).to_hex().to_string(),
-                });
+                ));
             }
         }
         for (index, entry) in yy_draw::catalog::all().iter().enumerate() {
             let path = entry.category_path();
-            if matches(&format!("{} {}", entry.name, entry.keywords), &path) {
-                items.push(Item {
-                    tool: Tool::CatalogIcon(index),
-                    label: entry.name.clone(),
-                    category: path,
-                    key: format!("catalog:{index}"),
-                });
+            if let Some((score, info)) = matches(&entry.name, &entry.keywords, &path) {
+                items.push((
+                    score,
+                    Item {
+                        tool: Tool::CatalogIcon(index),
+                        label: entry.name.clone(),
+                        category: info,
+                        key: format!("catalog:{index}"),
+                    },
+                ));
             }
         }
+        items.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+        let items: Vec<Item> = items.into_iter().map(|(_, item)| item).collect();
         self.palette_tools = items.iter().map(|i| i.tool).collect();
         self.palette_state.items = items;
         unsafe {

@@ -4,6 +4,8 @@ pub(super) const ITEMS: &[(u16, &str)] = &[
     (UNGROUP, "グループ解除\tCtrl+Shift+G"),
     (FRONT, "最前面へ"),
     (BACK, "最背面へ"),
+    (FLIP_H, "左右反転\tCtrl+Shift+H"),
+    (FLIP_V, "上下反転\tCtrl+Shift+V"),
     (ALIGN_LEFT, "左揃え"),
     (CENTER_X, "左右中央揃え"),
     (ALIGN_RIGHT, "右揃え"),
@@ -30,7 +32,11 @@ fn action(id: u16) -> Option<layout::Align> {
     })
 }
 pub(super) fn handle(_hwnd: HWND, id: u16) -> bool {
-    if !matches!(id, GROUP | UNGROUP | ALIGN_SELECTION | ALIGN_PAGE) && action(id).is_none() {
+    if !matches!(
+        id,
+        GROUP | UNGROUP | FLIP_H | FLIP_V | ALIGN_SELECTION | ALIGN_PAGE
+    ) && action(id).is_none()
+    {
         return false;
     }
     with(|a| {
@@ -56,6 +62,13 @@ pub(super) fn handle(_hwnd: HWND, id: u16) -> bool {
             }),
             UNGROUP => {
                 tab.selected = tab.doc.ungroup_objects(&tab.selected);
+                Ok(())
+            }
+            FLIP_H | FLIP_V if tab.selected.is_empty() => {
+                Err("反転するオブジェクトを選択してください".to_owned())
+            }
+            FLIP_H | FLIP_V => {
+                tab.doc.flip(&tab.selected, id == FLIP_H);
                 Ok(())
             }
             _ => tab

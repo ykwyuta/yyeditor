@@ -22,8 +22,8 @@ pub struct Unit {
     pub bounds: Rect,
     pub group: Option<Id>,
     pub locked: bool,
-    nodes: Vec<usize>,
-    connectors: Vec<usize>,
+    pub(crate) nodes: Vec<usize>,
+    pub(crate) connectors: Vec<usize>,
 }
 impl Document {
     pub fn expanded_selection(&self, ids: &[Id]) -> Vec<Id> {

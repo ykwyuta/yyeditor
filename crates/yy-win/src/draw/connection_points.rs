@@ -52,7 +52,13 @@ impl App {
         if self.palette_state.drag.is_some()
             || matches!(
                 self.drag,
-                Some(Drag::Move { .. } | Drag::Resize { .. } | Drag::Pan { .. } | Drag::Box { .. })
+                Some(
+                    Drag::Move { .. }
+                        | Drag::Resize { .. }
+                        | Drag::Tail { .. }
+                        | Drag::Pan { .. }
+                        | Drag::Box { .. }
+                )
             )
             || !matches!(self.tool, Tool::Select | Tool::Connect(_))
         {
@@ -82,7 +88,11 @@ impl App {
         nodes
             .into_iter()
             .filter_map(|id| tab.doc.node(id))
-            .flat_map(|n| (0..yy_draw::ports::count(n)).map(move |side| (n, side)))
+            .flat_map(|n| {
+                yy_draw::ports::ids(n)
+                    .into_iter()
+                    .map(move |side| (n, side))
+            })
             .map(|(n, side)| {
                 let endpoint = Endpoint::Attached { node: n.id, side };
                 let p = yy_draw::ports::point(n, side);
