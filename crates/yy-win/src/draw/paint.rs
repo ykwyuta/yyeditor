@@ -21,7 +21,8 @@ pub struct Layer<'a> {
 }
 pub struct View<'a> {
     pub viewport: yy_draw::Rect,
-    pub grid: Option<f64>,
+    /// 方眼の間隔（画面の画素）と、文書 1 単位あたりの画素数（線の太さに使う）
+    pub grid: Option<(f64, f64)>,
     pub strokes: Vec<Stroke>,
     pub ports: Vec<PortMarker>,
     pub base: Layer<'a>,
@@ -127,44 +128,57 @@ impl Painter {
             t.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             let background = t.CreateSolidColorBrush(&rgb(0xffffff), None)?;
             t.FillRectangle(&clip, &background);
-            if let Some(mut step) = view.grid {
+            if let Some((mut step, scale)) = view.grid {
+                // 書き出し（render::scene）と同じ見た目: 細い線と、5 目ごとの濃い線
                 while (view.viewport.w + view.viewport.h) / step > 1000. {
                     step *= 5.;
                 }
-                let brush = t.CreateSolidColorBrush(&rgb(0xdfe7f1), None)?;
-                let mut x = view.viewport.x + (view.origin.x - view.viewport.x).rem_euclid(step);
-                while x < view.viewport.x + view.viewport.w {
-                    t.DrawLine(
-                        Vector2 {
-                            X: x as f32,
-                            Y: clip.top,
-                        },
-                        Vector2 {
-                            X: x as f32,
-                            Y: clip.bottom,
-                        },
-                        &brush,
-                        0.5,
-                        None,
-                    );
-                    x += step;
-                }
-                let mut y = view.viewport.y + (view.origin.y - view.viewport.y).rem_euclid(step);
-                while y < view.viewport.y + view.viewport.h {
-                    t.DrawLine(
-                        Vector2 {
-                            X: clip.left,
-                            Y: y as f32,
-                        },
-                        Vector2 {
-                            X: clip.right,
-                            Y: y as f32,
-                        },
-                        &brush,
-                        0.5,
-                        None,
-                    );
-                    y += step;
+                let minor = t.CreateSolidColorBrush(&rgb(0xe4e9ef), None)?;
+                let major = t.CreateSolidColorBrush(&rgb(0xcdd8e4), None)?;
+                let widths = ((0.5 * scale) as f32, (0.7 * scale) as f32);
+                for vertical in [true, false] {
+                    let (origin, start, length) = if vertical {
+                        (view.origin.x, view.viewport.x, view.viewport.w)
+                    } else {
+                        (view.origin.y, view.viewport.y, view.viewport.h)
+                    };
+                    let mut k = ((start - origin) / step).floor() as i64;
+                    loop {
+                        let v = origin + k as f64 * step;
+                        if v > start + length {
+                            break;
+                        }
+                        let (brush, width) = if k.rem_euclid(5) == 0 {
+                            (&major, widths.1)
+                        } else {
+                            (&minor, widths.0)
+                        };
+                        let (a, b) = if vertical {
+                            (
+                                Vector2 {
+                                    X: v as f32,
+                                    Y: clip.top,
+                                },
+                                Vector2 {
+                                    X: v as f32,
+                                    Y: clip.bottom,
+                                },
+                            )
+                        } else {
+                            (
+                                Vector2 {
+                                    X: clip.left,
+                                    Y: v as f32,
+                                },
+                                Vector2 {
+                                    X: clip.right,
+                                    Y: v as f32,
+                                },
+                            )
+                        };
+                        t.DrawLine(a, b, brush, width, None);
+                        k += 1;
+                    }
                 }
             }
             if let Some((_, bitmap)) = &self.base {

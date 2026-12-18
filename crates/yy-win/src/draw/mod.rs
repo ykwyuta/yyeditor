@@ -249,6 +249,8 @@ struct App {
     library: Document,
     work: Option<yy_draw::jobs::Task<work::Outcome>>,
     frame: Option<(u64, yy_draw::jobs::Task<work::Frame>)>,
+    /// 描画中の画像がどの文書タブのものか
+    frame_uid: u64,
     revision: u64,
     close_after: Option<u64>,
     closing_all: bool,
@@ -722,6 +724,7 @@ impl App {
                 library: features::load_library(),
                 work: None,
                 frame: None,
+                frame_uid: 0,
                 revision: 0,
                 close_after: None,
                 closing_all: false,
@@ -973,12 +976,28 @@ impl App {
         self.view_deadline = None;
         self.dirty = true;
         self.revision = self.revision.wrapping_add(1);
-        if let Some((_, task)) = &self.frame {
+        // 形を変え続けるドラッグ中は描画を取り消さない。取り消すとマウスが止まるまで
+        // 1 枚も描き終わらず、図形が追従しないため、描き終えた画像から順に見せる。
+        if let Some((_, task)) = &self.frame
+            && !self.live_edit()
+        {
             task.control.cancel();
         }
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
+    }
+    /// サイズ変更・尻尾・途中点・線の端のドラッグ中（毎回の移動で文書が変わる）
+    pub(super) fn live_edit(&self) -> bool {
+        matches!(
+            self.drag,
+            Some(
+                Drag::Resize { .. }
+                    | Drag::Tail { .. }
+                    | Drag::Waypoint { .. }
+                    | Drag::Endpoint { .. }
+            )
+        )
     }
     fn invalidate_overlay(&self) {
         let (l, t, w, h) = self.viewport();
@@ -1037,8 +1056,10 @@ impl App {
                     w: (w as f64 + 2. * interaction::OVERSCAN) / scale,
                     h: (h as f64 + 2. * interaction::OVERSCAN) / scale,
                 },
-                background: Some(0xffffff),
-                grid: tab.doc.show_grid,
+                // 白地と方眼は画面側（GPU）で描く。CPU では図形・線だけを透明の上に描き、
+                // 編集のたびに方眼を描き直す手間を省く。
+                background: None,
+                grid: false,
                 text: false,
                 selected: tab.selected.clone(),
             };
@@ -1049,6 +1070,7 @@ impl App {
             };
             let renderer = self.renderer.clone();
             let revision = self.revision;
+            self.frame_uid = tab.uid;
             self.frame = Some((
                 revision,
                 yy_draw::jobs::Task::spawn(move |control| {
@@ -1183,7 +1205,7 @@ impl App {
             strokes: arrow_preview.into_iter().collect(),
             ports: self.connection_markers(),
             grid: if tab.doc.show_grid {
-                Some(tab.doc.grid * scale)
+                Some((tab.doc.grid * scale, scale))
             } else {
                 None
             },
