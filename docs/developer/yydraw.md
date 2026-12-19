@@ -25,6 +25,22 @@ cargo run -p yy-draw --example sample -- target/yydraw-sample
 - グループの反転（`Document::flip`）は単位の外枠中心で各図形を鏡映して向きを反転し、
   自由端・途中点を鏡映し、図形に付いた端点は鏡映後の位置に最も近い接続点へ付け直します。
 
+## draw.io 形式の出力（内部仕様）
+
+- `drawio::export` は全ページを非圧縮の `<mxfile>` にします（`<diagram>` の中に `<mxGraphModel>` をそのまま置く）。
+  編集中でないページは `Page` から経路計算用の文書を組み立てて書き出します。
+- 矩形・角丸（`absoluteArcSize=1;arcSize=24` で半径 12）・楕円・ひし形・テキスト・領域枠・接続点は標準図形、
+  それ以外は `shape=stencil(...)` にします。ステンシルは図形の実寸を `w`・`h` とした XML で、反転・尻尾を
+  焼き込み、`Graph.compress` と同じく URI 符号化・raw deflate・Base64 にします（`drawio::compress`）。
+  draw.io のステンシルは非ゼロ規則で塗るため、入れ子の深さが奇数の輪郭を逆向きにして `render` の偶奇規則と同じ穴にします。
+- 文字は `render` の本文枠（拡張図形の `text_rect`、アイコンは下 24 DIP）に合わせ、`spacingLeft/Top/Right/Bottom` で中央に置きます。
+- アイコンは名前の欄を空けて素材を置いた SVG（反転を含む）を `image=data:image/svg+xml,<Base64>` で埋め込みます。
+- 接続線は `edgeStyle=none` とし、ルーターの経路の中間点を `points` に、端を `exitX/exitY`・`entryX/entryY`
+  （`Perimeter=0`）に書きます。文字は draw.io が置く経路の長さの中点から、yydraw の位置（中ほどの点の 18 DIP 上）への差を `offset` にします。
+- グループはメンバーの外接矩形を持つ `group` セルにし、子の座標をその左上からの相対にします。
+- 結合試験は `crates/yy-draw/tests/drawio.rs` です。見た目は draw.io のビューア
+  （jgraph/drawio の `viewer-static.min.js`）で描いた画像と `Renderer::png` の画像を並べて確認しました。
+
 ## 描画の再利用（内部仕様）
 
 - `render::fragments` は文書を描く順（接続線、図形）の SVG 断片に分けます。`Renderer` は断片の文字列ごとに

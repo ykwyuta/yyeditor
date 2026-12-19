@@ -58,6 +58,7 @@ const SAVE: u16 = 3;
 const SAVE_AS: u16 = 4;
 const SVG: u16 = 5;
 const PNG: u16 = 6;
+const DRAWIO: u16 = 71;
 const IMPORT: u16 = 7;
 const CLOSE: u16 = 8;
 const UNDO: u16 = 10;
@@ -1927,6 +1928,7 @@ fn menu() -> Result<HMENU> {
                     (SAVE_AS, "名前を付けて保存…"),
                     (SVG, "SVG にエクスポート…"),
                     (PNG, "PNG にエクスポート…"),
+                    (DRAWIO, "draw.io にエクスポート…"),
                     (EXPORT_OPTIONS, "出力の設定…"),
                     (IMPORT, "SVG・PNG 素材を追加…"),
                     (36, "素材フォルダを追加…"),
@@ -2105,21 +2107,27 @@ fn command(hwnd: HWND, id: u16) {
         save_current(hwnd, id == SAVE_AS);
         return;
     }
-    if matches!(id, SVG | PNG) {
+    if matches!(id, SVG | PNG | DRAWIO) {
         if with(|a| a.busy()).unwrap_or(true) {
             return;
         }
-        if let Some(path) = dialog(hwnd, true, if id == SVG { "svg" } else { "png" }, false) {
+        let ext = match id {
+            SVG => "svg",
+            PNG => "png",
+            _ => "drawio",
+        };
+        if let Some(path) = dialog(hwnd, true, ext, false) {
             with(|a| match a.export_document() {
                 Ok((doc, options)) => {
                     let renderer = a.renderer.clone();
                     let scale = a.export_scale;
                     a.work = Some(yy_draw::jobs::Task::spawn(move |c| {
                         c.checkpoint(5, "図を出力中")?;
-                        let bytes = if id == SVG {
-                            renderer.svg(&doc, &options)?.into_bytes()
-                        } else {
-                            renderer.png(&doc, &options, scale)?
+                        let bytes = match id {
+                            SVG => renderer.svg(&doc, &options)?.into_bytes(),
+                            PNG => renderer.png(&doc, &options, scale)?,
+                            // draw.io は図形の範囲・余白を持たないため、背景色だけを使う
+                            _ => yy_draw::drawio::export(&doc, options.background)?.into_bytes(),
                         };
                         c.checkpoint(70, "出力を保存中")?;
                         format::atomic_write_control(&path, &bytes, &c)?;

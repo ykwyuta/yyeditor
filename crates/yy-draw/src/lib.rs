@@ -2,6 +2,7 @@
 pub mod assets;
 pub mod catalog;
 pub mod drawing;
+pub mod drawio;
 pub mod editing;
 pub mod format;
 pub mod geometry;
