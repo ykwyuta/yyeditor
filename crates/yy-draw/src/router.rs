@@ -16,6 +16,8 @@ pub struct Index {
 pub struct Route {
     pub points: Vec<Point>,
     pub resolved: bool,
+    /// 曲線の線のベジェ（`points` はこれを折れ線にしたもの）。曲線でなければ空。
+    pub curve: Vec<[Point; 4]>,
 }
 impl<'a> Router<'a> {
     pub fn new(doc: &'a Document) -> Self {
@@ -126,9 +128,15 @@ impl Index {
             controls.push(b);
             controls.dedup_by(|a, b| a.distance(*b) < 1e-6);
             let into = self.outward(c.end).map(|d| Point::new(-d.x, -d.y));
+            let curve = crate::geometry::curve_segments(&controls, self.outward(c.start), into);
             return Route {
-                points: crate::geometry::curve(&controls, self.outward(c.start), into),
+                points: if curve.is_empty() {
+                    controls
+                } else {
+                    crate::geometry::sample_curve(&curve)
+                },
                 resolved: true,
+                curve,
             };
         }
         if !c.orthogonal {
@@ -139,6 +147,7 @@ impl Index {
             return Route {
                 points,
                 resolved: true,
+                curve: vec![],
             };
         }
         let stub = |e: Endpoint, p: Point| match e {
@@ -179,7 +188,11 @@ impl Index {
         }
         points.push(b);
         simplify(&mut points);
-        Route { points, resolved }
+        Route {
+            points,
+            resolved,
+            curve: vec![],
+        }
     }
     fn between(&self, a: Point, b: Point, ignore: &[Rect]) -> (Vec<Point>, bool) {
         let bounds = Rect {

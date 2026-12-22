@@ -62,6 +62,8 @@ const PNG: u16 = 6;
 const DRAWIO: u16 = 71;
 const RESET_ROUTE: u16 = 72;
 const CURVE: u16 = 78;
+/// 表示移動ツール（左ドラッグで方眼紙ごと表示をずらす）
+const PAN: u16 = 87;
 const MARKDOWN: u16 = 140;
 const IMPORT: u16 = 7;
 const CLOSE: u16 = 8;
@@ -166,7 +168,14 @@ enum Tool {
     LibraryIcon(Id),
     CatalogIcon(usize),
     Connect(bool),
+    /// 左ドラッグで表示を移動する
+    Pan,
 }
+/// 表示移動ツールの案内
+const PAN_HINT: &str = "ドラッグで表示（方眼紙）を移動 / Esc: 選択ツールへ戻る / ホイール・中ボタン・Space+ドラッグでも移動できます";
+/// 線のツールの案内
+const CONNECT_HINT: &str =
+    "ドラッグで接続 / Shift: 上下左右 / Shift+Tab: 折れ点 / Backspace: 折れ点を戻す";
 struct Tab {
     uid: u64,
     doc: Document,
@@ -418,6 +427,14 @@ fn run(initial: Option<PathBuf>) -> Result<()> {
             if msg.message == WM_KEYUP && msg.wParam.0 == VK_SHIFT.0 as usize {
                 with(|a| a.refresh_wire_constraint());
             }
+            // Space を押している間は、キャンバスの上で手のひらの形にする
+            if (msg.message == WM_KEYDOWN || msg.message == WM_KEYUP)
+                && msg.wParam.0 == VK_SPACE.0 as usize
+                && !is_edit
+                && !with(|a| a.pan_cursor()).unwrap_or(true)
+            {
+                let _ = SetCursor(LoadCursorW(None, IDC_ARROW).ok());
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -610,6 +627,13 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
+        WM_SETCURSOR
+            if wp.0 as *mut std::ffi::c_void == hwnd.0
+                && (lp.0 & 0xffff) as u32 == HTCLIENT
+                && with(|a| a.pan_cursor()).unwrap_or(false) =>
+        {
+            LRESULT(1)
+        }
         WM_LBUTTONDOWN => {
             with(|a| a.down(point(lp), false));
             LRESULT(0)
@@ -878,6 +902,7 @@ impl App {
                 (OPEN, "開く"),
                 (SAVE, "保存"),
                 (SELECT, "選択"),
+                (PAN, "表示移動"),
                 (STRAIGHT, "直線→"),
                 (ORTHO, "直交→"),
                 (CURVE, "曲線→"),
@@ -1135,6 +1160,30 @@ impl App {
             let _ = InvalidateRect(Some(self.hwnd), Some(&r), false);
         }
     }
+    /// 表示を移動できる状態でキャンバスの上にいれば、カーソルを手のひら（移動中は十字矢印）にする。
+    fn pan_cursor(&self) -> bool {
+        let dragging = matches!(self.drag, Some(Drag::Pan { .. }));
+        if !dragging && !matches!(self.tool, Tool::Pan) && !key(VK_SPACE) {
+            return false;
+        }
+        let mut p = windows::Win32::Foundation::POINT::default();
+        unsafe {
+            if GetCursorPos(&mut p).is_err()
+                || !windows::Win32::Graphics::Gdi::ScreenToClient(self.hwnd, &mut p).as_bool()
+            {
+                return false;
+            }
+        }
+        let (l, t, w, h) = self.viewport();
+        if !dragging && (p.x < l || p.y < t || p.x > l + w as i32 || p.y > t + h as i32) {
+            return false;
+        }
+        unsafe {
+            let cursor = LoadCursorW(None, if dragging { IDC_SIZEALL } else { IDC_HAND });
+            SetCursor(cursor.ok());
+        }
+        true
+    }
     fn status(&self, s: &str) {
         unsafe {
             let _ = SetWindowTextW(self.hwnd, &HSTRING::from(format!("yydraw — {s}")));
@@ -1170,7 +1219,11 @@ impl App {
         self.status(if self.tabs[self.tab].editing.is_some() {
             "グループを編集中 / Esc・空白をダブルクリックで終了"
         } else {
-            "方眼紙 / Ctrl+S 保存 / F1 操作ガイド"
+            match self.tool {
+                Tool::Pan => PAN_HINT,
+                Tool::Connect(_) => CONNECT_HINT,
+                _ => "方眼紙 / 表示の移動: 「表示移動」・中ボタンか Space+ドラッグ・ホイール / F1 操作ガイド",
+            }
         });
     }
     fn paint(&mut self) -> std::result::Result<(), String> {
@@ -1682,11 +1735,12 @@ impl App {
             let _ = SetFocus(Some(self.hwnd));
             SetCapture(self.hwnd);
         }
-        if pan || key(VK_SPACE) {
+        if pan || key(VK_SPACE) || matches!(self.tool, Tool::Pan) {
             self.drag = Some(Drag::Pan {
                 start: p,
                 origin: self.tabs[self.tab].origin,
             });
+            self.pan_cursor();
             return;
         }
         match self.tool {
@@ -1772,6 +1826,7 @@ impl App {
                     orthogonal,
                 });
             }
+            Tool::Pan => {}
             Tool::Select => {
                 let doc = &self.tabs[self.tab].doc;
                 // Visible handles (the callout tail and the eight resize squares)
@@ -2237,6 +2292,7 @@ fn menu() -> Result<HMENU> {
                 "表示・接続",
                 vec![
                     (SELECT, "選択ツール\tEsc"),
+                    (PAN, "表示移動ツール（ドラッグで方眼紙をずらす）"),
                     (STRAIGHT, "直線・矢印"),
                     (ORTHO, "直交線・矢印"),
                     (CURVE, "曲線・矢印"),
@@ -2326,6 +2382,24 @@ fn shortcut(hwnd: HWND, k: u16) -> bool {
             0x70 => HELP,
             0x25..=0x28 => {
                 with(|a| {
+                    // 何も選んでいないときは表示を移動する（画面の 1/8、Shift で 1/2）
+                    if a.tabs[a.tab].selected.is_empty() {
+                        let (_, _, w, h) = a.viewport();
+                        let scale = a.dpi * a.tabs[a.tab].zoom;
+                        let part = if shift { 0.5 } else { 0.125 };
+                        let (sx, sy) = (w as f64 * part / scale, h as f64 * part / scale);
+                        let (dx, dy) = match k {
+                            0x25 => (-sx, 0.),
+                            0x26 => (0., -sy),
+                            0x27 => (sx, 0.),
+                            _ => (0., sy),
+                        };
+                        let tab = a.current();
+                        tab.origin.x += dx;
+                        tab.origin.y += dy;
+                        a.view_changed();
+                        return;
+                    }
                     let step = if shift { 1. } else { a.tabs[a.tab].doc.grid };
                     let (dx, dy) = match k {
                         0x25 => (-step, 0.),
@@ -2542,6 +2616,10 @@ fn command(hwnd: HWND, id: u16) {
             unsafe {
                 let _ = ReleaseCapture();
             }
+        } else if id == PAN {
+            a.palette_state.drag = None;
+            a.tool = Tool::Pan;
+            a.status(PAN_HINT);
         } else if id == STRAIGHT || id == ORTHO || id == CURVE {
             a.tool = Tool::Connect(id == ORTHO);
             // 接続点からドラッグして引く線も同じ形にする
@@ -2550,9 +2628,7 @@ fn command(hwnd: HWND, id: u16) {
             if a.tabs[a.tab].selected.is_empty() {
                 a.properties();
             }
-            a.status(
-                "ドラッグで接続 / Shift: 上下左右 / Shift+Tab: 折れ点 / Backspace: 折れ点を戻す",
-            );
+            a.status(CONNECT_HINT);
         } else if id == FIT {
             let (_, _, w, h) = a.viewport();
             let dpi = a.dpi;
@@ -4049,6 +4125,38 @@ mod tests {
             });
             assert_eq!(with(|a| text(a.fields[14])).unwrap(), LINE_SHAPES[2]);
             with(|a| a.tabs[0].doc.validate().unwrap());
+            // 表示移動ツール: 左ドラッグで表示（方眼紙）がずれ、図形は動かない
+            let before = with(|a| (a.tabs[0].origin, a.tabs[0].doc.clone())).unwrap();
+            command(hwnd, PAN);
+            let from = screen(Point::new(300., 200.));
+            let to = Point::new(from.x - 60., from.y - 30.);
+            mouse(hwnd, WM_LBUTTONDOWN, from);
+            mouse(hwnd, WM_MOUSEMOVE, to);
+            mouse(hwnd, WM_LBUTTONUP, to);
+            let (origin, doc, zoom, dpi) = with(|a| {
+                (
+                    a.tabs[0].origin,
+                    a.tabs[0].doc.clone(),
+                    a.tabs[0].zoom,
+                    a.dpi,
+                )
+            })
+            .unwrap();
+            assert!(
+                (origin.x - (before.0.x + 60. / (zoom * dpi))).abs() < 1e-6,
+                "{origin:?}"
+            );
+            assert!((origin.y - (before.0.y + 30. / (zoom * dpi))).abs() < 1e-6);
+            assert_eq!(doc, before.1);
+            // Esc で選択ツールへ戻り、何も選んでいなければ矢印キーで表示が動く
+            command(hwnd, SELECT);
+            with(|a| {
+                a.tabs[0].selected.clear();
+            });
+            assert!(shortcut(hwnd, 0x27));
+            let moved = with(|a| a.tabs[0].origin).unwrap();
+            assert!(moved.x > origin.x && moved.y == origin.y);
+            assert_eq!(with(|a| a.tabs[0].doc.clone()).unwrap(), before.1);
             // 保存・読み直しでもレイヤー・リンク・曲線を保つ
             let doc = with(|a| a.tabs[0].doc.clone()).unwrap();
             assert_eq!(format::decode(&format::encode(&doc).unwrap()).unwrap(), doc);

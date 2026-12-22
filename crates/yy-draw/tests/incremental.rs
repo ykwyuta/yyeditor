@@ -133,3 +133,71 @@ fn layered_rendering_matches_the_whole_scene_svg() {
         "{differing} of {total} pixels differ from the whole-scene render"
     );
 }
+/// 図形・線の SVG と解析結果の使い回し（図形は左上を原点に書き、線の文字は別の断片）でも、
+/// 移動・曲線・交差のアーチ・線の文字の変更のたびに、毎回すべてを描いたときと同じ画像になる。
+#[test]
+fn reused_fragments_match_a_fresh_render_after_moves_curves_and_jumps() {
+    let (mut d, ids) = sample();
+    d.jumps = true;
+    for (i, c) in d.connectors.iter_mut().enumerate() {
+        c.curved = i % 3 == 0;
+        c.label = format!("線 {i}");
+        c.arrow_end = true;
+    }
+    // 交差する線（アーチが付いたり消えたりする）
+    d.connect(
+        Endpoint::Attached {
+            node: ids[0],
+            side: 2,
+        },
+        Endpoint::Attached {
+            node: ids[11],
+            side: 0,
+        },
+        false,
+    );
+    let renderer = Renderer::new(None);
+    let check = |d: &Document, step: &str| {
+        let options = screen(vec![]);
+        let reused = renderer.raster(d, &options, 1.25).unwrap();
+        let fresh = Renderer::new(None).raster(d, &options, 1.25).unwrap();
+        assert!(
+            reused.data() == fresh.data(),
+            "{step}: reused image differs"
+        );
+    };
+    check(&d, "first");
+    // 文字のある図形を動かす（解析し直さずに位置だけ変わる）
+    for dx in [13.5, 27., -40.25] {
+        d.translate(&[ids[1], ids[2]], dx, 7.);
+        check(&d, "move");
+    }
+    // 同じ図形を元の位置へ戻しても、前回の解析結果で正しく描く
+    d.translate(&[ids[1], ids[2]], -0.25, -21.);
+    check(&d, "move back");
+    // 曲線の向きが変わる（端の図形を動かす）、曲線と折れ線の切り替え、アーチの変化
+    d.translate(&[ids[4]], 0., 60.);
+    check(&d, "curve end moved");
+    d.connectors[1].curved = true;
+    check(&d, "made curved");
+    d.connectors[0].waypoints = vec![Point::new(200., 300.)];
+    check(&d, "curve bend");
+    d.jumps = false;
+    check(&d, "jumps off");
+    d.jumps = true;
+    d.connectors[2].label = "変えた文字".into();
+    d.connectors[2].text.color = 0xc02020;
+    check(&d, "line label");
+    // 線・図形の削除（使わなくなった SVG を捨てる）
+    d.connectors.remove(3);
+    d.nodes.retain(|n| n.id != ids[9]);
+    d.connectors.retain(|c| {
+        !matches!(c.start, Endpoint::Attached { node, .. } if node == ids[9])
+            && !matches!(c.end, Endpoint::Attached { node, .. } if node == ids[9])
+    });
+    check(&d, "delete");
+    // 書き出しの SVG は、ずらした断片を変換で正しい位置に置く
+    let svg = render::scene(&d, &Export::document(&d));
+    assert!(svg.contains("<g transform='translate("));
+    assert!(svg.contains(" C "), "curves are written as Bezier paths");
+}

@@ -95,9 +95,61 @@ pub struct Renderer {
     last: Arc<Mutex<Option<LastFrame>>>,
     /// 素材と色ごとの解析済み SVG。
     symbols: Arc<Mutex<Symbols>>,
+    /// 図形ごとの前回の SVG（変わっていない図形は作り直さない）
+    memo: Arc<Mutex<Memo>>,
+}
+/// 図形・線ごとの前回の SVG（変わっていないものは作り直さない）。
+#[derive(Default)]
+struct Memo {
+    nodes: std::collections::HashMap<Id, NodeMemo>,
+    lines: std::collections::HashMap<Id, LineMemo>,
+}
+/// 線の SVG と文字の SVG、作ったときの線・経路・アーチ・字体。
+struct LineMemo {
+    connector: Connector,
+    route: router::Route,
+    bridges: Vec<(usize, Vec<f64>)>,
+    family: String,
+    line: String,
+    text: Option<String>,
+}
+/// 図形の SVG と、作ったときの図形（左上を原点にしたもの）・字体・素材。
+struct NodeMemo {
+    node: Node,
+    family: String,
+    asset: Option<String>,
+    svg: String,
 }
 /// 素材 ID とアイコンの色ごとの解析済み SVG。
 type Symbols = std::collections::HashMap<(Id, Option<u32>), CachedSymbol>;
+/// 文書の描く順に並べた断片の SVG。図形は自分の左上、線の文字は中ほどの点を原点に書き、
+/// `offset` の位置へずらして描く。動かしただけの図形は同じ文字列になり、解析結果を使い回せる。
+pub(crate) struct Fragment {
+    svg: String,
+    offset: Point,
+}
+/// 解析した断片と、描く位置のずれ。
+#[derive(Clone)]
+struct Piece {
+    tree: Arc<usvg::Tree>,
+    offset: Point,
+}
+impl Piece {
+    fn transform(&self, base: tiny_skia::Transform) -> tiny_skia::Transform {
+        base.pre_translate(self.offset.x as f32, self.offset.y as f32)
+    }
+    /// 前回と同じ断片か（解析結果と位置が同じ）
+    fn key(&self) -> (usize, u64, u64) {
+        (
+            Arc::as_ptr(&self.tree) as usize,
+            self.offset.x.to_bits(),
+            self.offset.y.to_bits(),
+        )
+    }
+    fn screen_bounds(&self, base: tiny_skia::Transform) -> Option<tiny_skia::Rect> {
+        screen_bounds(&self.tree, self.transform(base))
+    }
+}
 struct CachedSymbol {
     source: String,
     tree: Arc<usvg::Tree>,
@@ -105,14 +157,14 @@ struct CachedSymbol {
 }
 struct Prepared {
     doc: Document,
-    layers: Vec<Arc<usvg::Tree>>,
+    layers: Vec<Piece>,
 }
 /// 背景なしで描いた前回の画像（選択表示の前）。表示範囲・倍率が同じなら、
 /// 変わった図形・線の範囲だけを描き直す。
 struct LastFrame {
     bounds: Rect,
     scale: f64,
-    layers: Vec<Arc<usvg::Tree>>,
+    layers: Vec<Piece>,
     pixmap: tiny_skia::Pixmap,
     /// 変わった範囲を描く作業用（同じ大きさにして、線の切り取り方を全体描画とそろえる）
     scratch: Option<tiny_skia::Pixmap>,
@@ -137,6 +189,7 @@ impl Renderer {
             parts: Arc::new(Mutex::new(Parts::default())),
             last: Arc::new(Mutex::new(None)),
             symbols: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            memo: Arc::new(Mutex::new(Memo::default())),
         }
     }
     fn options(&self) -> usvg::Options<'static> {
@@ -289,7 +342,7 @@ impl Renderer {
         &self,
         options: &Export,
         scale: f64,
-        layers: &[Arc<usvg::Tree>],
+        layers: &[Piece],
         transform: tiny_skia::Transform,
         pixmap: &mut tiny_skia::Pixmap,
     ) -> bool {
@@ -302,9 +355,9 @@ impl Renderer {
         }) else {
             return false;
         };
-        let key = |t: &Arc<usvg::Tree>| Arc::as_ptr(t) as usize;
-        let old: HashSet<usize> = frame.layers.iter().map(key).collect();
-        let new: HashSet<usize> = layers.iter().map(key).collect();
+        let key = Piece::key;
+        let old: HashSet<_> = frame.layers.iter().map(key).collect();
+        let new: HashSet<_> = layers.iter().map(key).collect();
         // 残った断片の重なり順が変わったときは全体を描く
         let kept_old = frame.layers.iter().map(key).filter(|k| new.contains(k));
         let kept_new = layers.iter().map(key).filter(|k| old.contains(k));
@@ -319,7 +372,7 @@ impl Renderer {
             .chain(layers.iter().filter(|t| !old.contains(&key(t))));
         let mut dirty: Option<tiny_skia::Rect> = None;
         for tree in changed {
-            let Some(b) = screen_bounds(tree, transform) else {
+            let Some(b) = tree.screen_bounds(transform) else {
                 continue;
             };
             dirty = Some(match dirty {
@@ -372,7 +425,7 @@ impl Renderer {
                 let touching: Vec<_> = layers
                     .iter()
                     .filter(|t| {
-                        screen_bounds(t, transform).is_some_and(|b| {
+                        t.screen_bounds(transform).is_some_and(|b| {
                             b.right() >= area.left()
                                 && b.left() <= area.right()
                                 && b.bottom() >= area.top()
@@ -404,40 +457,44 @@ impl Renderer {
     }
     /// 文書の断片ごとの解析結果（描く順）。前回までに解析した断片は使い回し、
     /// 新しい断片だけを解析する。
-    fn layers(&self, doc: &Document) -> Result<Vec<Arc<usvg::Tree>>> {
-        let parts = fragments(doc);
+    fn layers(&self, doc: &Document) -> Result<Vec<Piece>> {
+        let parts = fragments(doc, Some(&mut self.memo.lock().unwrap()));
         let mut missing: Vec<&String> = {
             let cache = self.parts.lock().unwrap();
             parts
                 .iter()
+                .map(|p| &p.svg)
                 .filter(|p| !cache.trees.contains_key(*p))
                 .collect()
         };
         missing.sort_unstable();
         missing.dedup();
-        let parse = |part: &str| -> Result<usvg::Tree> {
-            // 幅・高さ 1 と viewBox 0 0 1 1 で、文書の座標をそのまま使う（変換なし）
-            let src = format!(
-                "<svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink' width='1' height='1' viewBox='0 0 1 1'>{part}</svg>"
-            );
-            usvg::Tree::from_str(&src, &self.options()).map_err(|e| e.to_string())
-        };
-        let parsed: Vec<(String, usvg::Tree)> = missing
+        let options = self.options();
+        let parsed = missing
             .iter()
-            .map(|p| parse(p).map(|t| ((*p).clone(), t)))
-            .collect::<Result<_>>()?;
+            .map(|part| {
+                // 幅・高さ 1 と viewBox 0 0 1 1 で、断片の座標をそのまま使う（変換なし）
+                let src = format!(
+                    "<svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink' width='1' height='1' viewBox='0 0 1 1'>{part}</svg>"
+                );
+                usvg::Tree::from_str(&src, &options).map_err(|e| e.to_string())
+            })
+            .collect::<Result<Vec<_>>>()?;
         let mut cache = self.parts.lock().unwrap();
         cache.clock += 1;
         let clock = cache.clock;
-        for (part, tree) in parsed {
-            cache.trees.insert(part, (Arc::new(tree), clock));
+        for (part, tree) in missing.into_iter().zip(parsed) {
+            cache.trees.insert(part.clone(), (Arc::new(tree), clock));
         }
         let layers = parts
             .iter()
             .map(|p| {
-                let entry = cache.trees.get_mut(p).expect("parsed fragment");
+                let entry = cache.trees.get_mut(&p.svg).expect("parsed fragment");
                 entry.1 = clock;
-                entry.0.clone()
+                Piece {
+                    tree: entry.0.clone(),
+                    offset: p.offset,
+                }
             })
             .collect();
         // 直近の数回の描画で使っていない断片を捨てる（ドラッグ中の途中の形など）
@@ -675,22 +732,18 @@ fn screen_bounds(tree: &usvg::Tree, transform: tiny_skia::Transform) -> Option<t
         .map(|b| b.to_rect())
 }
 /// 断片を順に描く。画面外の断片は中を見ずに飛ばす。
-fn draw_layers(
-    layers: &[Arc<usvg::Tree>],
-    transform: tiny_skia::Transform,
-    pixmap: &mut tiny_skia::Pixmap,
-) {
+fn draw_layers(layers: &[Piece], transform: tiny_skia::Transform, pixmap: &mut tiny_skia::Pixmap) {
     let (w, h) = (pixmap.width() as f32, pixmap.height() as f32);
-    for tree in layers {
-        let Some(b) = screen_bounds(tree, transform) else {
+    for piece in layers {
+        let Some(b) = piece.screen_bounds(transform) else {
             continue;
         };
         if b.right() < -2. || b.bottom() < -2. || b.x() > w + 2. || b.y() > h + 2. {
             continue;
         }
         render_visible(
-            tree.root(),
-            transform,
+            piece.tree.root(),
+            piece.transform(transform),
             tiny_skia::Transform::identity(),
             &mut pixmap.as_mut(),
         );
@@ -988,8 +1041,15 @@ pub fn scene(doc: &Document, options: &Export) -> String {
             ));
         }
     }
-    for part in fragments(doc) {
-        s.push_str(&part);
+    for part in fragments(doc, None) {
+        if part.offset == Point::default() {
+            s.push_str(&part.svg);
+        } else {
+            s.push_str(&format!(
+                "<g transform='translate({} {})'>{}</g>",
+                part.offset.x, part.offset.y, part.svg
+            ));
+        }
     }
     if !options.selected.is_empty() {
         s.push_str(&selection_elements(doc, &options.selected, options.bounds));
@@ -999,19 +1059,89 @@ pub fn scene(doc: &Document, options: &Export) -> String {
 }
 /// 文書を描く順（線、図形）に分けた SVG 断片。断片ごとに解析結果を使い回せるよう、
 /// 一つの断片はほかの断片を参照せず、文書の座標のまま描く。
-fn fragments(doc: &Document) -> Vec<String> {
+fn fragments(doc: &Document, mut memo: Option<&mut Memo>) -> Vec<Fragment> {
     let mut parts = Vec::with_capacity(doc.connectors.len() + doc.nodes.len());
+    let assets: std::collections::HashMap<Id, &Asset> =
+        doc.assets.iter().map(|a| (a.id, a)).collect();
+    if let Some(memo) = memo.as_deref_mut() {
+        let ids: HashSet<Id> = doc.nodes.iter().map(|n| n.id).collect();
+        memo.nodes.retain(|id, _| ids.contains(id));
+        let ids: HashSet<Id> = doc.connectors.iter().map(|c| c.id).collect();
+        memo.lines.retain(|id, _| ids.contains(id));
+    }
     // レイヤーの奥から順に描き、同じレイヤーでは接続線を図形の上に描く（背面の図形に
     // 矢印が隠れないように）。非表示のレイヤーは描かない。
-    let mut lines: Vec<(usize, String)> = Vec::with_capacity(doc.connectors.len());
+    let mut lines: Vec<(usize, Fragment, Option<Fragment>)> =
+        Vec::with_capacity(doc.connectors.len());
     let routes = router::Router::new(doc).all();
     let points = routes.iter().map(|r| r.points.clone()).collect::<Vec<_>>();
-    let paths = geometry::connector_paths_for(doc, &points);
+    let bridges = geometry::bridges(doc, &points);
+    // 線ごとのアーチ（区間の番号順）。前回と同じ線・経路・アーチなら SVG を作り直さない
+    let mut own: std::collections::HashMap<usize, Vec<(usize, Vec<f64>)>> =
+        std::collections::HashMap::new();
+    for ((line, segment), at) in &bridges {
+        own.entry(*line).or_default().push((*segment, at.clone()));
+    }
+    for v in own.values_mut() {
+        v.sort_by_key(|(segment, _)| *segment);
+    }
     for i in doc.connector_order() {
         let c = &doc.connectors[i];
+        let mine = own.remove(&i).unwrap_or_default();
+        let reuse = memo
+            .as_deref()
+            .and_then(|m| m.lines.get(&c.id))
+            .filter(|m| {
+                m.connector == *c
+                    && m.route == routes[i]
+                    && m.bridges == mine
+                    && m.family == doc.font_family
+            });
+        let (line, text) = match reuse {
+            Some(m) => (m.line.clone(), m.text.clone()),
+            None => {
+                let (line, text) = line_svg(doc, c, i, &routes[i], &bridges);
+                if let Some(memo) = memo.as_deref_mut() {
+                    memo.lines.insert(
+                        c.id,
+                        LineMemo {
+                            connector: c.clone(),
+                            route: routes[i].clone(),
+                            bridges: mine,
+                            family: doc.font_family.clone(),
+                            line: line.clone(),
+                            text: text.clone(),
+                        },
+                    );
+                }
+                (line, text)
+            }
+        };
+        let points = &points[i];
+        // 文字は別の断片にし、中ほどの点を原点に書く（線の形が変わっても解析し直さない）
+        let text = text.map(|svg| Fragment {
+            svg,
+            offset: points[points.len() / 2],
+        });
+        lines.push((
+            doc.layer_rank(c.layer),
+            Fragment {
+                svg: line,
+                offset: Point::default(),
+            },
+            text,
+        ));
+    }
+    fn line_svg(
+        doc: &Document,
+        c: &Connector,
+        i: usize,
+        route: &router::Route,
+        bridges: &geometry::Bridges,
+    ) -> (String, Option<String>) {
+        let path = geometry::path_with(doc, i, &route.points, &route.curve, bridges);
         let mut s = String::new();
         s.push_str(&format!("<g id='line{}'>", c.id));
-        let path = &paths[i];
         let dash = if c.dashed {
             " stroke-dasharray='6 4'"
         } else {
@@ -1019,14 +1149,10 @@ fn fragments(doc: &Document) -> Vec<String> {
         };
         s.push_str(&format!(
             "<path d='{path}' fill='none' stroke='{}' stroke-width='{}'{dash}/>",
-            color(if routes[i].resolved {
-                c.color
-            } else {
-                0xc53232
-            }),
+            color(if route.resolved { c.color } else { 0xc53232 }),
             c.width
         ));
-        let points = &points[i];
+        let points = &route.points;
         if points.len() > 1 {
             if c.arrow_end {
                 arrow(
@@ -1040,76 +1166,126 @@ fn fragments(doc: &Document) -> Vec<String> {
             if c.arrow_start {
                 arrow(&mut s, points[1], points[0], c.color, c.width);
             }
-            let p = points[points.len() / 2];
-            label::connector_svg(&mut s, &doc.font_family, c, p);
         }
         s.push_str("</g>");
-        lines.push((doc.layer_rank(c.layer), s));
+        let text = (points.len() > 1 && !c.label.is_empty()).then(|| {
+            let mut svg = String::new();
+            label::connector_svg(&mut svg, &doc.font_family, c, Point::default());
+            svg
+        });
+        (s, text)
     }
     let mut lines = lines.into_iter().peekable();
     for n in doc.node_order().into_iter().map(|i| &doc.nodes[i]) {
         let rank = doc.layer_rank(n.layer);
         // 奥のレイヤーの線は、手前のレイヤーの図形より先に描く
-        while let Some((_, line)) = lines.next_if(|(r, _)| *r < rank) {
+        while let Some((_, line, text)) = lines.next_if(|(r, _, _)| *r < rank) {
             parts.push(line);
+            parts.extend(text);
         }
-        let mut s = String::new();
-        let r = n.rect;
-        let x = r.x;
-        let y = r.y;
-        let w = r.w;
-        let h = r.h;
-        let attrs = format!(
-            "fill='{}' stroke='{}' stroke-width='{}'",
-            if matches!(n.shape, Shape::Text | Shape::Frame) {
-                "none".into()
-            } else {
-                color(n.fill)
+        // 図形は自分の左上を原点に書く
+        let offset = Point::new(n.rect.x, n.rect.y);
+        let local = Node {
+            rect: Rect {
+                x: 0.,
+                y: 0.,
+                ..n.rect
             },
-            color(n.stroke),
-            n.line_width
-        );
-        // 反転は図形だけに掛け、文字は反転しない
-        let flipped = (n.flip_h || n.flip_v) && shapes::geometry(n.shape).is_none();
-        if flipped {
-            let c = r.center();
-            s.push_str(&format!(
-                "<g transform='translate({} {}) scale({} {}) translate({} {})'>",
-                c.x,
-                c.y,
-                if n.flip_h { -1 } else { 1 },
-                if n.flip_v { -1 } else { 1 },
-                -c.x,
-                -c.y
-            ));
-        }
-        match n.shape{
-            Shape::Rectangle|Shape::Rounded|Shape::Frame=>s.push_str(&format!("<rect x='{x}' y='{y}' width='{w}' height='{h}' rx='{}' {attrs}/>",if n.shape==Shape::Rounded{12.}else{0.})),
-            Shape::Ellipse=>s.push_str(&format!("<ellipse cx='{}' cy='{}' rx='{}' ry='{}' {attrs}/>",x+w/2.,y+h/2.,w/2.,h/2.)),
-            Shape::Diamond=>s.push_str(&format!("<path d='M {} {y} L {} {} L {} {} L {x} {} Z' {attrs}/>",x+w/2.,x+w,y+h/2.,x+w/2.,y+h,y+h/2.)),
-            Shape::Triangle=>s.push_str(&format!("<path d='M {} {y} L {} {} H {x} Z' {attrs}/>",x+w/2.,x+w,y+h)),
-            Shape::Cylinder=>{
-                let ry=(h/6.).min(w/4.);
-                s.push_str(&format!("<path d='M {x} {} V {} A {} {ry} 0 0 0 {} {} V {} Z' {attrs}/><ellipse cx='{}' cy='{}' rx='{}' ry='{ry}' {attrs}/>",y+ry,y+h-ry,w/2.,x+w,y+h-ry,y+ry,x+w/2.,y+ry,w/2.));
+            ..n.clone()
+        };
+        let asset = local
+            .asset
+            .filter(|_| local.shape == Shape::Icon)
+            .and_then(|id| assets.get(&id).copied());
+        let svg = match memo.as_deref_mut() {
+            Some(memo) => match memo.nodes.get(&n.id) {
+                Some(m)
+                    if m.node == local
+                        && m.family == doc.font_family
+                        && m.asset.as_deref() == asset.map(|a| a.svg.as_str()) =>
+                {
+                    m.svg.clone()
+                }
+                _ => {
+                    let svg = node_svg(&doc.font_family, asset, &local);
+                    memo.nodes.insert(
+                        n.id,
+                        NodeMemo {
+                            family: doc.font_family.clone(),
+                            asset: asset.map(|a| a.svg.clone()),
+                            svg: svg.clone(),
+                            node: local,
+                        },
+                    );
+                    svg
+                }
             },
-            Shape::Cloud=>s.push_str(&format!("<path transform='translate({x} {y}) scale({} {})' d='M 18 65 C -5 65 -5 30 18 30 C 12 0 55 -8 62 15 C 88 0 105 25 90 38 C 115 55 96 80 78 70 H 20 Z' {attrs}/>",w/100.,h/80.)),
-            Shape::Icon=>{if let Some(a)=doc.assets.iter().find(|a|Some(a.id)==n.asset){let i=label::icon_image_rect(n);s.push_str(&format!("<image x='{}' y='{}' width='{}' height='{}' preserveAspectRatio='xMidYMid meet' href='data:image/svg+xml;base64,{}'/>",i.x,i.y,i.w,i.h,STANDARD.encode(crate::tint::icon_svg(n,a).as_bytes())));}},
-            Shape::Text=>{}
-            Shape::Junction=>s.push_str(&format!("<circle cx='{}' cy='{}' r='{}' fill='#243044'/>",x+w/2.,y+h/2.,w.min(h)/2.)),
-            _=>{
-                let geometry=shapes::node_geometry(n).expect("extended shape geometry");
-                s.push_str(&format!("<path d='{}' fill-rule='evenodd' {attrs}/>",geometry.outline.svg(r)));
-                s.push_str(&format!("<path d='{}' fill='none' stroke='{}' stroke-width='{}'/>",geometry.detail.svg(r),color(n.stroke),n.line_width));
-            },
-        }
-        if flipped {
-            s.push_str("</g>");
-        }
-        label::node_svg(&mut s, &doc.font_family, n);
-        parts.push(s);
+            None => node_svg(&doc.font_family, asset, &local),
+        };
+        parts.push(Fragment { svg, offset });
     }
-    parts.extend(lines.map(|(_, line)| line));
+    for (_, line, text) in lines {
+        parts.push(line);
+        parts.extend(text);
+    }
     parts
+}
+/// 図形 1 つの SVG（文書の座標のまま。呼び出し側で左上を原点にした図形を渡す）。
+fn node_svg(family: &str, asset: Option<&Asset>, n: &Node) -> String {
+    let mut s = String::new();
+    let r = n.rect;
+    let x = r.x;
+    let y = r.y;
+    let w = r.w;
+    let h = r.h;
+    let attrs = format!(
+        "fill='{}' stroke='{}' stroke-width='{}'",
+        if matches!(n.shape, Shape::Text | Shape::Frame) {
+            "none".into()
+        } else {
+            color(n.fill)
+        },
+        color(n.stroke),
+        n.line_width
+    );
+    // 反転は図形だけに掛け、文字は反転しない
+    let flipped = (n.flip_h || n.flip_v) && shapes::geometry(n.shape).is_none();
+    if flipped {
+        let c = r.center();
+        s.push_str(&format!(
+            "<g transform='translate({} {}) scale({} {}) translate({} {})'>",
+            c.x,
+            c.y,
+            if n.flip_h { -1 } else { 1 },
+            if n.flip_v { -1 } else { 1 },
+            -c.x,
+            -c.y
+        ));
+    }
+    match n.shape{
+        Shape::Rectangle|Shape::Rounded|Shape::Frame=>s.push_str(&format!("<rect x='{x}' y='{y}' width='{w}' height='{h}' rx='{}' {attrs}/>",if n.shape==Shape::Rounded{12.}else{0.})),
+        Shape::Ellipse=>s.push_str(&format!("<ellipse cx='{}' cy='{}' rx='{}' ry='{}' {attrs}/>",x+w/2.,y+h/2.,w/2.,h/2.)),
+        Shape::Diamond=>s.push_str(&format!("<path d='M {} {y} L {} {} L {} {} L {x} {} Z' {attrs}/>",x+w/2.,x+w,y+h/2.,x+w/2.,y+h,y+h/2.)),
+        Shape::Triangle=>s.push_str(&format!("<path d='M {} {y} L {} {} H {x} Z' {attrs}/>",x+w/2.,x+w,y+h)),
+        Shape::Cylinder=>{
+            let ry=(h/6.).min(w/4.);
+            s.push_str(&format!("<path d='M {x} {} V {} A {} {ry} 0 0 0 {} {} V {} Z' {attrs}/><ellipse cx='{}' cy='{}' rx='{}' ry='{ry}' {attrs}/>",y+ry,y+h-ry,w/2.,x+w,y+h-ry,y+ry,x+w/2.,y+ry,w/2.));
+        },
+        Shape::Cloud=>s.push_str(&format!("<path transform='translate({x} {y}) scale({} {})' d='M 18 65 C -5 65 -5 30 18 30 C 12 0 55 -8 62 15 C 88 0 105 25 90 38 C 115 55 96 80 78 70 H 20 Z' {attrs}/>",w/100.,h/80.)),
+        Shape::Icon=>{if let Some(a)=asset{let i=label::icon_image_rect(n);s.push_str(&format!("<image x='{}' y='{}' width='{}' height='{}' preserveAspectRatio='xMidYMid meet' href='data:image/svg+xml;base64,{}'/>",i.x,i.y,i.w,i.h,STANDARD.encode(crate::tint::icon_svg(n,a).as_bytes())));}},
+        Shape::Text=>{}
+        Shape::Junction=>s.push_str(&format!("<circle cx='{}' cy='{}' r='{}' fill='#243044'/>",x+w/2.,y+h/2.,w.min(h)/2.)),
+        _=>{
+            let geometry=shapes::node_geometry(n).expect("extended shape geometry");
+            s.push_str(&format!("<path d='{}' fill-rule='evenodd' {attrs}/>",geometry.outline.svg(r)));
+            s.push_str(&format!("<path d='{}' fill='none' stroke='{}' stroke-width='{}'/>",geometry.detail.svg(r),color(n.stroke),n.line_width));
+        },
+    }
+    if flipped {
+        s.push_str("</g>");
+    }
+    label::node_svg(&mut s, family, n);
+    s
 }
 fn arrow(s: &mut String, a: Point, b: Point, c: u32, width: f64) {
     let l = a.distance(b);

@@ -60,7 +60,8 @@ cargo run -p yy-draw --example sample -- target/yydraw-sample
   `isolate` は編集中のグループだけの文書、`sync_group` は同じリンクのグループ（全ページ）を、編集前の先頭の図形からのずれで
   位置を合わせて置き換えます。図形・線は同じ順番のものの ID を使い回し、外からつないだ線を保ちます。
 - `Connector.curved` は CURV チャンクに保存します。`router` は曲線の経路を、両端と途中点を通る 3 次ベジェ（端は接続点の辺に垂直、
-  途中は Catmull-Rom の接線）を折れ線で近似した点列にし、描画・当たり判定・矢印・draw.io はその点列を使います。
+  途中は Catmull-Rom の接線）を `Route::curve` に持ち、それを折れ線で近似した点列を `Route::points` にします。
+  当たり判定・交差・矢印・draw.io は点列を、画面・SVG・PNG の線はベジェ（交差のアーチがある線だけ点列）を使います。
 - LAYR・CURV・GLNK のどれかがある文書は形式の小版数を 9 にします。
 - Windows の UI 試験（`yydraw_layers_group_edit_and_curves` など）は、Linux では `x86_64-pc-windows-gnu` 向けにビルドし
   Wine で実行して確認できます（Wine は環境変数を整理した `env -i` で起動）。
@@ -93,3 +94,11 @@ cargo run -p yy-draw --example sample -- target/yydraw-sample
   重なり順が変わったときと、変わった範囲が画像の半分を超えるときは全体を描きます。
 - 画面の白地と方眼は Direct2D で描きます。CPU の画像は透明の上に図形・線・選択表示だけを描きます。
 - 編集 1 回の描画時間は `cargo run --release -p yy-draw --example perf_edit` で測ります。
+- アイコン・Markdown の文字・曲線・レイヤー・グループを含む図（図形 600・線 575）の段階ごとの時間は
+  `cargo run --release -p yy-draw --example perf_frame` で測ります。`PERF_COLD_ONLY=1`・`PERF_EDIT_ONLY=1`（と `N=回数`）で
+  最初の描画・編集の描画だけにでき、`valgrind --tool=callgrind` の命令数で変更前後を比べられます。
+  `NO_ICON=1`・`NO_LABEL=1`・`NO_CURVE=1` でそれぞれを除けます。
+- 描画の断片（`render::fragments`）は、図形を自分の左上、線の文字を中ほどの点を原点に書き、描くときに位置をずらします。
+  動かしただけの図形・文字は同じ文字列になり、解析結果（文字の輪郭化が重い）を使い回します。
+  `Renderer` は図形・線ごとに前回の SVG を覚え、図形（左上を原点にしたもの）・字体・素材、線・経路・交差のアーチが
+  同じなら作り直しません。曲線はアーチがなければベジェ（`C`）のまま書きます。

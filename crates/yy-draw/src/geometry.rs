@@ -84,9 +84,20 @@ pub fn distance_to_segment(p: Point, a: Point, b: Point) -> f64 {
 /// 制御点を順に通る滑らかな曲線を折れ線で近似する。端の向き（`start`: 出る向き、
 /// `end`: 入る向き）があれば、図形の辺に垂直に出入りする。
 pub fn curve(controls: &[Point], start: Option<Point>, end: Option<Point>) -> Vec<Point> {
+    if controls.len() < 2 {
+        return controls.to_vec();
+    }
+    sample_curve(&curve_segments(controls, start, end))
+}
+/// 曲線を、点を順に通る 3 次ベジェ（始点・制御点 2 つ・終点）の列にする。
+pub fn curve_segments(
+    controls: &[Point],
+    start: Option<Point>,
+    end: Option<Point>,
+) -> Vec<[Point; 4]> {
     let n = controls.len();
     if n < 2 {
-        return controls.to_vec();
+        return vec![];
     }
     let sub = |a: Point, b: Point| Point::new(a.x - b.x, a.y - b.y);
     let scale = |a: Point, k: f64| Point::new(a.x * k, a.y * k);
@@ -106,11 +117,22 @@ pub fn curve(controls: &[Point], start: Option<Point>, end: Option<Point>) -> Ve
             }
         })
         .collect();
-    let mut out = vec![controls[0]];
-    for i in 0..n - 1 {
-        let (p0, p3) = (controls[i], controls[i + 1]);
-        let p1 = Point::new(p0.x + tangents[i].x / 3., p0.y + tangents[i].y / 3.);
-        let p2 = Point::new(p3.x - tangents[i + 1].x / 3., p3.y - tangents[i + 1].y / 3.);
+    (0..n - 1)
+        .map(|i| {
+            let (p0, p3) = (controls[i], controls[i + 1]);
+            let p1 = Point::new(p0.x + tangents[i].x / 3., p0.y + tangents[i].y / 3.);
+            let p2 = Point::new(p3.x - tangents[i + 1].x / 3., p3.y - tangents[i + 1].y / 3.);
+            [p0, p1, p2, p3]
+        })
+        .collect()
+}
+/// ベジェの列を折れ線にする（当たり判定・交差・矢印の向き・draw.io に使う）。
+pub fn sample_curve(segments: &[[Point; 4]]) -> Vec<Point> {
+    let Some(first) = segments.first() else {
+        return vec![];
+    };
+    let mut out = vec![first[0]];
+    for &[p0, p1, p2, p3] in segments {
         let steps = ((p0.distance(p3) / 6.).ceil() as usize).clamp(4, 32);
         for k in 1..=steps {
             let t = k as f64 / steps as f64;
@@ -255,7 +277,35 @@ fn crossings(segments: &[Segment]) -> Crossings {
     crossings
 }
 pub fn connector_paths_for(doc: &Document, routes: &[Vec<Point>]) -> Vec<String> {
-    use std::collections::HashMap;
+    paths(doc, routes, &[])
+}
+/// 経路から線の SVG パスを作る。曲線は、交差のアーチがなければベジェのまま書く
+/// （折れ線より短く、拡大しても滑らか）。
+pub fn route_paths(doc: &Document, routes: &[crate::router::Route]) -> Vec<String> {
+    let points: Vec<_> = routes.iter().map(|r| r.points.clone()).collect();
+    let curves: Vec<_> = routes.iter().map(|r| r.curve.as_slice()).collect();
+    paths(doc, &points, &curves)
+}
+fn paths(doc: &Document, routes: &[Vec<Point>], curves: &[&[[Point; 4]]]) -> Vec<String> {
+    let bridges = bridges(doc, routes);
+    routes
+        .iter()
+        .enumerate()
+        .map(|(index, path)| {
+            path_with(
+                doc,
+                index,
+                path,
+                curves.get(index).copied().unwrap_or(&[]),
+                &bridges,
+            )
+        })
+        .collect()
+}
+/// 交差でアーチを描く位置（線の番号・区間の番号 → 区間の始点からの距離）。
+pub type Bridges = std::collections::HashMap<(usize, usize), Vec<f64>>;
+/// どの線のどの区間に、交差のアーチを描くか。
+pub fn bridges(doc: &Document, routes: &[Vec<Point>]) -> Bridges {
     let crossings = if doc.jumps && doc.connectors.iter().any(|c| c.jump != Jump::Never) {
         let segments: Vec<_> = routes
             .iter()
@@ -273,7 +323,7 @@ pub fn connector_paths_for(doc: &Document, routes: &[Vec<Point>]) -> Vec<String>
     } else {
         Crossings::new()
     };
-    let mut bridges = HashMap::<(usize, usize), Vec<f64>>::new();
+    let mut bridges = Bridges::new();
     for participants in crossings.values() {
         let winner = participants
             .iter()
@@ -291,11 +341,30 @@ pub fn connector_paths_for(doc: &Document, routes: &[Vec<Point>]) -> Vec<String>
             }
         }
     }
-    routes
-        .iter()
-        .enumerate()
-        .map(|(index, path)| build_path(doc, index, path, &bridges))
-        .collect()
+    bridges
+}
+/// 線 1 本の SVG パス。曲線は、アーチがなければベジェのまま書く（折れ線より短く、
+/// 拡大しても滑らか）。
+pub fn path_with(
+    doc: &Document,
+    index: usize,
+    points: &[Point],
+    curve: &[[Point; 4]],
+    bridges: &Bridges,
+) -> String {
+    if !curve.is_empty() && (0..points.len()).all(|s| !bridges.contains_key(&(index, s))) {
+        bezier_path(curve)
+    } else {
+        build_path(doc, index, points, bridges)
+    }
+}
+fn bezier_path(curve: &[[Point; 4]]) -> String {
+    use std::fmt::Write;
+    let mut out = format!("M {} {}", curve[0][0].x, curve[0][0].y);
+    for [_, a, b, c] in curve {
+        let _ = write!(out, " C {} {}, {} {}, {} {}", a.x, a.y, b.x, b.y, c.x, c.y);
+    }
+    out
 }
 pub fn connector_path(doc: &Document, index: usize) -> String {
     connector_paths(doc).get(index).cloned().unwrap_or_default()
