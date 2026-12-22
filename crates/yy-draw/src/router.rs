@@ -122,10 +122,25 @@ impl Index {
         let mut anchors = vec![stub(c.start, a)];
         anchors.extend(&c.waypoints);
         anchors.push(stub(c.end, b));
+        // 線の端（図形から出た点）を囲む図形は、背面に置いた枠代わりの図形などで
+        // 避けようがないので障害物にしない
+        let ends = [anchors[0], anchors[anchors.len() - 1]];
+        let ignore: Vec<Rect> = ends
+            .iter()
+            .flat_map(|p| {
+                self.nearby(Rect {
+                    x: p.x,
+                    y: p.y,
+                    w: 0.,
+                    h: 0.,
+                })
+            })
+            .filter(|r| ends.iter().any(|p| r.contains(*p)))
+            .collect();
         let mut points = vec![a];
         let mut resolved = true;
         for pair in anchors.windows(2) {
-            let (path, ok) = self.between(pair[0], pair[1]);
+            let (path, ok) = self.between(pair[0], pair[1], &ignore);
             points.extend(path);
             resolved &= ok;
         }
@@ -133,7 +148,7 @@ impl Index {
         simplify(&mut points);
         Route { points, resolved }
     }
-    fn between(&self, a: Point, b: Point) -> (Vec<Point>, bool) {
+    fn between(&self, a: Point, b: Point, ignore: &[Rect]) -> (Vec<Point>, bool) {
         let bounds = Rect {
             x: a.x.min(b.x),
             y: a.y.min(b.y),
@@ -142,7 +157,8 @@ impl Index {
         };
         for margin in [32., 256., 2048.] {
             let area = bounds.expand(margin);
-            let obstacles = self.nearby(area);
+            let mut obstacles = self.nearby(area);
+            obstacles.retain(|r| !ignore.contains(r));
             let clear = |p: &[Point]| {
                 p.iter().all(|p| area.contains(*p))
                     && p.windows(2)
@@ -213,6 +229,7 @@ fn port_frame(n: &Node) -> Node {
         flip_h: n.flip_h,
         flip_v: n.flip_v,
         tail: n.tail,
+        text: TextStyle::default(),
     }
 }
 #[derive(Default)]

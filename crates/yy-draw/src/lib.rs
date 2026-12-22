@@ -7,6 +7,7 @@ pub mod editing;
 pub mod format;
 pub mod geometry;
 pub mod jobs;
+pub mod label;
 pub mod layout;
 pub mod library;
 mod pages;
@@ -195,6 +196,108 @@ pub const SHAPES: &[(Shape, &str)] = &[
     (Shape::FlowOffpage, "他ページへの結合子"),
     (Shape::FlowDelay, "遅延"),
 ];
+/// 図形に対する文字の位置。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LabelPosition {
+    /// 図形ごとの既定（アイコンは下、それ以外は内側の中央）。
+    #[default]
+    Auto,
+    /// 図形の内側（アイコンは画像に重ねる）。
+    Center,
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+pub const LABEL_POSITIONS: &[(LabelPosition, &str)] = &[
+    (LabelPosition::Auto, "既定"),
+    (LabelPosition::Center, "内側"),
+    (LabelPosition::Top, "上"),
+    (LabelPosition::Bottom, "下"),
+    (LabelPosition::Left, "左"),
+    (LabelPosition::Right, "右"),
+];
+/// 文字の基準。文字が増えたとき、この位置を動かさずに反対側へ伸ばす。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Anchor {
+    TopLeft,
+    Top,
+    TopRight,
+    Left,
+    #[default]
+    Center,
+    Right,
+    BottomLeft,
+    Bottom,
+    BottomRight,
+}
+pub const ANCHORS: &[(Anchor, &str)] = &[
+    (Anchor::TopLeft, "左上"),
+    (Anchor::Top, "上"),
+    (Anchor::TopRight, "右上"),
+    (Anchor::Left, "左"),
+    (Anchor::Center, "中心"),
+    (Anchor::Right, "右"),
+    (Anchor::BottomLeft, "左下"),
+    (Anchor::Bottom, "下"),
+    (Anchor::BottomRight, "右下"),
+];
+impl Anchor {
+    /// 横の揃え（-1 左・0 中央・1 右）。
+    pub fn horizontal(self) -> i8 {
+        match self {
+            Self::TopLeft | Self::Left | Self::BottomLeft => -1,
+            Self::Top | Self::Center | Self::Bottom => 0,
+            _ => 1,
+        }
+    }
+    /// 縦の揃え（-1 上・0 中央・1 下）。
+    pub fn vertical(self) -> i8 {
+        match self {
+            Self::TopLeft | Self::Top | Self::TopRight => -1,
+            Self::Left | Self::Center | Self::Right => 0,
+            _ => 1,
+        }
+    }
+    pub fn from_index(i: u8) -> Option<Self> {
+        ANCHORS.get(usize::from(i)).map(|a| a.0)
+    }
+    pub fn index(self) -> u8 {
+        ANCHORS.iter().position(|a| a.0 == self).unwrap_or(4) as u8
+    }
+}
+impl LabelPosition {
+    pub fn from_index(i: u8) -> Option<Self> {
+        LABEL_POSITIONS.get(usize::from(i)).map(|a| a.0)
+    }
+    pub fn index(self) -> u8 {
+        LABEL_POSITIONS
+            .iter()
+            .position(|a| a.0 == self)
+            .unwrap_or(0) as u8
+    }
+}
+/// 既定の文字色。
+pub const TEXT_COLOR: u32 = 0x243044;
+/// 文字の書式。旧形式を保つため TSTY チャンクに保存する。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextStyle {
+    pub position: LabelPosition,
+    pub anchor: Anchor,
+    pub color: u32,
+    /// 文字を Markdown として整形して表示する（既定で有効）。
+    pub markdown: bool,
+}
+impl Default for TextStyle {
+    fn default() -> Self {
+        Self {
+            position: LabelPosition::Auto,
+            anchor: Anchor::Center,
+            color: TEXT_COLOR,
+            markdown: true,
+        }
+    }
+}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Node {
     pub id: Id,
@@ -218,6 +321,9 @@ pub struct Node {
     /// `None` は図形ごとの既定の形。
     #[serde(skip)]
     pub tail: Option<Point>,
+    /// 文字の位置・基準・色・Markdown。
+    #[serde(skip)]
+    pub text: TextStyle,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Endpoint {
@@ -250,6 +356,9 @@ pub struct Connector {
     /// Stored separately so the legacy document layout remains readable.
     #[serde(skip)]
     pub group: Option<Id>,
+    /// 文字の色・Markdown（位置・基準は使わない）。
+    #[serde(skip)]
+    pub text: TextStyle,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Asset {
@@ -364,6 +473,7 @@ impl Document {
             flip_h: false,
             flip_v: false,
             tail: None,
+            text: TextStyle::default(),
         });
         id
     }
@@ -384,6 +494,7 @@ impl Document {
             label: String::new(),
             corner_radius: 0.,
             group: None,
+            text: TextStyle::default(),
         });
         id
     }
@@ -502,7 +613,11 @@ impl Document {
         for r in self
             .nodes
             .iter()
-            .map(|n| shapes::visual_rect(n).expand(n.font_size * 2. + n.line_width))
+            .map(|n| {
+                shapes::visual_rect(n)
+                    .union(label::node_label_rect(n))
+                    .expand(n.font_size * 2. + n.line_width)
+            })
             .chain(
                 router::Router::new(self)
                     .all()
@@ -579,6 +694,7 @@ impl Document {
                 || !(4.0..=512.).contains(&n.font_size)
                 || !(0.1..=100.).contains(&n.line_width)
                 || n.label.len() > 65536
+                || n.text.color > 0xffffff
                 || n.tail.is_some_and(|t| {
                     !finite(t.x) || !finite(t.y) || t.x.abs() > 10000. || t.y.abs() > 10000.
                 })
@@ -613,6 +729,7 @@ impl Document {
                 || !(0.1..=100.).contains(&c.width)
                 || !c.corner_radius.is_finite()
                 || !(0.0..=10000.).contains(&c.corner_radius)
+                || c.text.color > 0xffffff
                 || c.label.len() > 65536
             {
                 return Err("接続線が不正です".into());

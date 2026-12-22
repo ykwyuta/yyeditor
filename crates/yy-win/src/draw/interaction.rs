@@ -143,6 +143,7 @@ impl App {
                     0.
                 },
                 group: None,
+                text: TextStyle::default(),
             }
         } else {
             let (uid, id) = self.pending_connector?;

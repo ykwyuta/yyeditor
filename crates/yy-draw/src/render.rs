@@ -458,10 +458,13 @@ impl Renderer {
         scale: f64,
     ) -> Result<tiny_skia::Pixmap> {
         if options.grid
-            || doc
-                .nodes
-                .iter()
-                .any(|n| n.shape != Shape::Icon || !n.label.is_empty() || n.flip_h || n.flip_v)
+            || doc.nodes.iter().any(|n| {
+                n.shape != Shape::Icon
+                    || !n.label.is_empty()
+                    || n.flip_h
+                    || n.flip_v
+                    || n.text.position != LabelPosition::Auto
+            })
             || doc.connectors.iter().any(|c| {
                 c.orthogonal
                     || c.arrow_start
@@ -502,47 +505,6 @@ impl Renderer {
             );
         let mut paint = tiny_skia::Paint::default();
         let clip = options.bounds.expand(8. / scale);
-        for c in &doc.connectors {
-            let (Endpoint::Free(start), Endpoint::Free(end)) = (c.start, c.end) else {
-                unreachable!()
-            };
-            let points = std::iter::once(start)
-                .chain(c.waypoints.iter().copied())
-                .chain(std::iter::once(end));
-            let mut builder = tiny_skia::PathBuilder::new();
-            builder.move_to(start.x as f32, start.y as f32);
-            let mut visible = false;
-            let mut last = start;
-            for p in points.skip(1) {
-                visible |= router::overlap(
-                    Rect {
-                        x: last.x.min(p.x),
-                        y: last.y.min(p.y),
-                        w: (last.x - p.x).abs().max(1.),
-                        h: (last.y - p.y).abs().max(1.),
-                    },
-                    clip,
-                );
-                builder.line_to(p.x as f32, p.y as f32);
-                last = p;
-            }
-            if !visible {
-                continue;
-            }
-            if let Some(path) = builder.finish() {
-                paint.set_color_rgba8(
-                    (c.color >> 16) as u8,
-                    (c.color >> 8) as u8,
-                    c.color as u8,
-                    255,
-                );
-                let stroke = tiny_skia::Stroke {
-                    width: c.width as f32,
-                    ..Default::default()
-                };
-                pixmap.stroke_path(&path, &paint, &stroke, transform, None);
-            }
-        }
         let assets = doc
             .assets
             .iter()
@@ -638,6 +600,49 @@ impl Renderer {
                 );
             } else {
                 resvg::render(&tree, t, &mut pixmap.as_mut());
+            }
+        }
+        // 接続線は図形の上（render::fragments と同じ順）
+        drop(cache);
+        for c in &doc.connectors {
+            let (Endpoint::Free(start), Endpoint::Free(end)) = (c.start, c.end) else {
+                unreachable!()
+            };
+            let points = std::iter::once(start)
+                .chain(c.waypoints.iter().copied())
+                .chain(std::iter::once(end));
+            let mut builder = tiny_skia::PathBuilder::new();
+            builder.move_to(start.x as f32, start.y as f32);
+            let mut visible = false;
+            let mut last = start;
+            for p in points.skip(1) {
+                visible |= router::overlap(
+                    Rect {
+                        x: last.x.min(p.x),
+                        y: last.y.min(p.y),
+                        w: (last.x - p.x).abs().max(1.),
+                        h: (last.y - p.y).abs().max(1.),
+                    },
+                    clip,
+                );
+                builder.line_to(p.x as f32, p.y as f32);
+                last = p;
+            }
+            if !visible {
+                continue;
+            }
+            if let Some(path) = builder.finish() {
+                paint.set_color_rgba8(
+                    (c.color >> 16) as u8,
+                    (c.color >> 8) as u8,
+                    c.color as u8,
+                    255,
+                );
+                let stroke = tiny_skia::Stroke {
+                    width: c.width as f32,
+                    ..Default::default()
+                };
+                pixmap.stroke_path(&path, &paint, &stroke, transform, None);
             }
         }
         if !options.selected.is_empty() {
@@ -888,6 +893,24 @@ fn selection_elements(doc: &Document, ids: &[Id], clip: Rect) -> String {
             ));
         }
     }
+    // 区間をつかむハンドル（線を 1 本だけ選んだとき）。ドラッグで折れる位置を調整する
+    let lines: Vec<_> = doc
+        .connectors
+        .iter()
+        .filter(|c| selected.contains(&c.id))
+        .collect();
+    if let [c] = lines.as_slice() {
+        for (_, p) in editing::segment_handles(doc, c) {
+            if !clip.expand(5.).contains(p) {
+                continue;
+            }
+            s.push_str(&format!(
+                "<rect x='{}' y='{}' width='8' height='8' rx='1.5' fill='#3974d7' stroke='white'/>",
+                p.x - 4.,
+                p.y - 4.
+            ));
+        }
+    }
     s
 }
 fn check_size(w: u32, h: u32) -> Result<()> {
@@ -971,6 +994,8 @@ pub fn scene(doc: &Document, options: &Export) -> String {
 /// 一つの断片はほかの断片を参照せず、文書の座標のまま描く。
 fn fragments(doc: &Document) -> Vec<String> {
     let mut parts = Vec::with_capacity(doc.connectors.len() + doc.nodes.len());
+    // 接続線は図形の上に描く（背面の図形に矢印が隠れないように）
+    let mut lines = Vec::with_capacity(doc.connectors.len());
     let routes = router::Router::new(doc).all();
     let points = routes.iter().map(|r| r.points.clone()).collect::<Vec<_>>();
     let paths = geometry::connector_paths_for(doc, &points);
@@ -1007,22 +1032,10 @@ fn fragments(doc: &Document) -> Vec<String> {
                 arrow(&mut s, points[1], points[0], c.color, c.width);
             }
             let p = points[points.len() / 2];
-            label(
-                &mut s,
-                &doc.font_family,
-                14.,
-                Rect {
-                    x: p.x - 80.,
-                    y: p.y - 30.,
-                    w: 160.,
-                    h: 24.,
-                },
-                &c.label,
-                0x243044,
-            );
+            label::connector_svg(&mut s, &doc.font_family, c, p);
         }
         s.push_str("</g>");
-        parts.push(s);
+        lines.push(s);
     }
     for n in &doc.nodes {
         let mut s = String::new();
@@ -1065,7 +1078,7 @@ fn fragments(doc: &Document) -> Vec<String> {
                 s.push_str(&format!("<path d='M {x} {} V {} A {} {ry} 0 0 0 {} {} V {} Z' {attrs}/><ellipse cx='{}' cy='{}' rx='{}' ry='{ry}' {attrs}/>",y+ry,y+h-ry,w/2.,x+w,y+h-ry,y+ry,x+w/2.,y+ry,w/2.));
             },
             Shape::Cloud=>s.push_str(&format!("<path transform='translate({x} {y}) scale({} {})' d='M 18 65 C -5 65 -5 30 18 30 C 12 0 55 -8 62 15 C 88 0 105 25 90 38 C 115 55 96 80 78 70 H 20 Z' {attrs}/>",w/100.,h/80.)),
-            Shape::Icon=>{if let Some(a)=doc.assets.iter().find(|a|Some(a.id)==n.asset){s.push_str(&format!("<image x='{x}' y='{y}' width='{w}' height='{}' preserveAspectRatio='xMidYMid meet' href='data:image/svg+xml;base64,{}'/>",(h-24.).max(8.),STANDARD.encode(a.svg.as_bytes())));}},
+            Shape::Icon=>{if let Some(a)=doc.assets.iter().find(|a|Some(a.id)==n.asset){let i=label::icon_image_rect(n);s.push_str(&format!("<image x='{}' y='{}' width='{}' height='{}' preserveAspectRatio='xMidYMid meet' href='data:image/svg+xml;base64,{}'/>",i.x,i.y,i.w,i.h,STANDARD.encode(a.svg.as_bytes())));}},
             Shape::Text=>{}
             Shape::Junction=>s.push_str(&format!("<circle cx='{}' cy='{}' r='{}' fill='#243044'/>",x+w/2.,y+h/2.,w.min(h)/2.)),
             _=>{
@@ -1077,28 +1090,10 @@ fn fragments(doc: &Document) -> Vec<String> {
         if flipped {
             s.push_str("</g>");
         }
-        let text_rect = if n.shape == Shape::Icon {
-            Rect {
-                x,
-                y: y + h - 24.,
-                w,
-                h: 24.,
-            }
-        } else if let Some(geometry) = shapes::node_geometry(n) {
-            geometry.text_rect(r)
-        } else {
-            r
-        };
-        label(
-            &mut s,
-            &doc.font_family,
-            n.font_size,
-            text_rect,
-            &n.label,
-            0x243044,
-        );
+        label::node_svg(&mut s, &doc.font_family, n);
         parts.push(s);
     }
+    parts.extend(lines);
     parts
 }
 fn arrow(s: &mut String, a: Point, b: Point, c: u32, width: f64) {
@@ -1119,16 +1114,6 @@ fn arrow(s: &mut String, a: Point, b: Point, c: u32, width: f64) {
         b.y - uy * size - ux * size / 2.,
         color(c)
     ));
-}
-fn label(s: &mut String, family: &str, size: f64, r: Rect, text: &str, c: u32) {
-    if text.is_empty() {
-        return;
-    }
-    let lines: Vec<_> = text.lines().collect();
-    let top = r.y + r.h / 2. - (lines.len().saturating_sub(1) as f64) * size * 0.65 + size * 0.35;
-    for (i, line) in lines.iter().enumerate() {
-        s.push_str(&format!("<text x='{}' y='{}' font-family='{}' font-size='{size}' text-anchor='middle' fill='{}'>{}</text>",r.x+r.w/2.,top+i as f64*size*1.3,escape(family),color(c),escape(line)));
-    }
 }
 #[cfg(test)]
 mod flat_tests {

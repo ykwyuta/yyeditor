@@ -87,6 +87,13 @@ pub(super) fn handle(_hwnd: HWND, id: u16) -> bool {
     });
     true
 }
+/// 右クリックで選べる色の変更（区切りの後に出す）。
+const COLOR_ITEMS: &[(u16, &str)] = &[
+    (0, ""),
+    (super::colors::FILL, "塗りの色…"),
+    (super::colors::LINE, "線の色…"),
+    (super::colors::TEXT, "文字の色…"),
+];
 pub(super) fn context_menu(hwnd: HWND, screen: Point) {
     let target = with(|a| unsafe {
         if a.drag.is_some() {
@@ -116,8 +123,9 @@ pub(super) fn context_menu(hwnd: HWND, screen: Point) {
             a.invalidate();
         }
         let menu = CreatePopupMenu().ok()?;
-        for &(id, label) in ITEMS {
-            if AppendMenuW(menu, MF_STRING, id as usize, &HSTRING::from(label)).is_err() {
+        for &(id, label) in ITEMS.iter().chain(COLOR_ITEMS) {
+            let flags = if id == 0 { MF_SEPARATOR } else { MF_STRING };
+            if AppendMenuW(menu, flags, id as usize, &HSTRING::from(label)).is_err() {
                 let _ = DestroyMenu(menu);
                 return None;
             }

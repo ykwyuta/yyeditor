@@ -199,6 +199,92 @@ pub fn remove_waypoint(doc: &mut Document, id: Id, p: Point, tolerance: f64) -> 
         false
     }
 }
+/// 区間をつかむハンドル（区間番号と中点）。短すぎる区間には出さない。
+pub fn segment_handles(doc: &Document, c: &Connector) -> Vec<(usize, Point)> {
+    let route = router::Router::new(doc).route(c).points;
+    route
+        .windows(2)
+        .enumerate()
+        .filter(|(_, s)| s[0].distance(s[1]) >= 16.)
+        .map(|(i, s)| {
+            (
+                i,
+                Point::new((s[0].x + s[1].x) / 2., (s[0].y + s[1].y) / 2.),
+            )
+        })
+        .collect()
+}
+fn tidy(points: &mut Vec<Point>) {
+    points.dedup_by(|a, b| a.distance(*b) < 1e-6);
+    let mut i = 1;
+    while i + 1 < points.len() {
+        let (a, b, c) = (points[i - 1], points[i], points[i + 1]);
+        let cross = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x);
+        let forward = (b.x - a.x) * (c.x - b.x) + (b.y - a.y) * (c.y - b.y) >= 0.;
+        if cross.abs() < 1e-6 && forward {
+            points.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+}
+/// 区間 `segment` をつかんで `to` へ動かしたときの途中点（`before` の経路から求める）。
+///
+/// 直交線は区間を垂直な向きへ平行移動し、前後の区間の長さを変える。端の区間は図形から
+/// 出る短い区間を残して段差を作る。直線は区間の上に折れ点を足して `to` へ動かす。
+pub fn drag_segment(before: &Document, id: Id, segment: usize, to: Point) -> Option<Vec<Point>> {
+    let c = before.connectors.iter().find(|c| c.id == id)?;
+    let route = router::Router::new(before).route(c).points;
+    if segment + 1 >= route.len() {
+        return None;
+    }
+    let (p, q) = (route[segment], route[segment + 1]);
+    let horizontal = (p.y - q.y).abs() < 1e-6;
+    let vertical = (p.x - q.x).abs() < 1e-6;
+    let mut points = route.clone();
+    if !c.orthogonal || horizontal == vertical {
+        points.insert(segment + 1, to);
+    } else {
+        let shift = |a: Point| {
+            if horizontal {
+                Point::new(a.x, to.y)
+            } else {
+                Point::new(to.x, a.y)
+            }
+        };
+        let last = route.len() - 1;
+        // 端の区間では、図形から出る向きを保つ短い区間を残す
+        let stub = |from: Point, toward: Point| {
+            let l = from.distance(toward);
+            let t = if l > 0. { (16_f64).min(l / 2.) / l } else { 0. };
+            Point::new(
+                from.x + (toward.x - from.x) * t,
+                from.y + (toward.y - from.y) * t,
+            )
+        };
+        let mut moved = vec![];
+        if segment == 0 {
+            let e = stub(p, q);
+            moved.extend([p, e, shift(e)]);
+        } else {
+            moved.extend(&route[..segment]);
+            moved.push(shift(p));
+        }
+        if segment + 1 == last {
+            let e = stub(q, p);
+            moved.extend([shift(e), e, q]);
+        } else {
+            moved.push(shift(q));
+            moved.extend(&route[segment + 2..]);
+        }
+        points = moved;
+    }
+    tidy(&mut points);
+    if points.len() < 2 || points.len() > 1002 {
+        return None;
+    }
+    Some(points[1..points.len() - 1].to_vec())
+}
 pub fn junction(doc: &mut Document, p: Point, tolerance: f64) -> Id {
     let routes = router::Router::new(doc).all();
     let mut center = doc.snap_point(p);

@@ -11,12 +11,8 @@ use std::collections::HashMap;
 use std::fmt::Write;
 use std::io::Write as _;
 
-/// 接続線・図形の文字の色（`render` と同じ）。
-const TEXT_COLOR: u32 = 0x243044;
 /// 接続線の文字の大きさ（`render` と同じ）。
 const CONNECTOR_FONT_SIZE: f64 = 14.;
-/// アイコンの下にある名前の欄の高さ（`render` と同じ）。
-const ICON_LABEL_HEIGHT: f64 = 24.;
 
 /// 文書の全ページを draw.io 形式（`.drawio`）の XML にする。`background` は各ページの背景色。
 pub fn export(doc: &Document, background: Option<u32>) -> Result<String> {
@@ -112,14 +108,14 @@ fn write_cells(out: &mut String, doc: &Document) {
         }
         (format!("g{g}"), Point::new(r.x, r.y))
     };
-    // yydraw は接続線を図形の下に描く
-    for (c, route) in doc.connectors.iter().zip(&routes) {
-        let (parent, origin) = parent(out, c.group);
-        write_connector(out, doc, c, &route.points, &parent, origin);
-    }
+    // yydraw は接続線を図形の上に描く
     for n in &doc.nodes {
         let (parent, origin) = parent(out, n.group);
         write_node(out, doc, n, &parent, origin);
+    }
+    for (c, route) in doc.connectors.iter().zip(&routes) {
+        let (parent, origin) = parent(out, c.group);
+        write_connector(out, doc, c, &route.points, &parent, origin);
     }
 }
 
@@ -169,29 +165,23 @@ fn write_node(out: &mut String, doc: &Document, n: &Node, parent: &str, origin: 
         stroke.map_or("none".into(), color),
         num(n.line_width),
     );
-    // 文字は yydraw と同じ範囲の中央に置く
-    let text = if n.shape == Shape::Icon {
-        Rect {
-            x: r.x,
-            y: r.y + r.h - ICON_LABEL_HEIGHT,
-            w: r.w,
-            h: ICON_LABEL_HEIGHT,
-        }
-    } else if let Some(g) = shapes::node_geometry(n) {
-        g.text_rect(r)
-    } else {
-        r
-    };
+    // 文字は yydraw と同じ範囲・基準に置く（外側の文字は負の余白で図形の外へ出す）
+    let placement = label::placement(n);
+    let (text, anchor, pad) = (placement.area, placement.anchor, placement.pad);
+    let side = |aligned: bool| if aligned { pad } else { 0. };
+    let (value, html) = label_value(&n.label, n.text.markdown);
     let _ = write!(
         style,
-        "html=0;whiteSpace=nowrap;align=center;verticalAlign=middle;fontFamily={};fontSize={};fontColor={};spacing=0;spacingLeft={};spacingTop={};spacingRight={};spacingBottom={};",
+        "html={html};whiteSpace=nowrap;align={};verticalAlign={};fontFamily={};fontSize={};fontColor={};spacing=0;spacingLeft={};spacingTop={};spacingRight={};spacingBottom={};",
+        ["left", "center", "right"][(anchor.horizontal() + 1) as usize],
+        ["top", "middle", "bottom"][(anchor.vertical() + 1) as usize],
         style_value(&doc.font_family),
         num(n.font_size),
-        color(TEXT_COLOR),
-        num(text.x - r.x),
-        num(text.y - r.y),
-        num(r.x + r.w - text.x - text.w),
-        num(r.y + r.h - text.y - text.h),
+        color(n.text.color),
+        num(text.x - r.x + side(anchor.horizontal() < 0)),
+        num(text.y - r.y + side(anchor.vertical() < 0)),
+        num(r.x + r.w - text.x - text.w + side(anchor.horizontal() > 0)),
+        num(r.y + r.h - text.y - text.h + side(anchor.vertical() > 0)),
     );
     if n.locked {
         style.push_str("locked=1;");
@@ -200,7 +190,7 @@ fn write_node(out: &mut String, doc: &Document, n: &Node, parent: &str, origin: 
         out,
         "        <mxCell id=\"n{}\" value=\"{}\" style=\"{}\" vertex=\"1\" parent=\"{parent}\">\n          <mxGeometry x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" as=\"geometry\"/>\n        </mxCell>",
         n.id,
-        attr(&n.label),
+        attr(&value),
         attr(&style),
         num(r.x - origin.x),
         num(r.y - origin.y),
@@ -217,7 +207,7 @@ fn write_connector(
     parent: &str,
     origin: Point,
 ) {
-    let mut style = String::from("edgeStyle=none;html=0;");
+    let mut style = String::from("edgeStyle=none;");
     let _ = write!(
         style,
         "endArrow={};startArrow={};endFill=1;startFill=1;endSize=8;startSize=8;",
@@ -245,12 +235,13 @@ fn write_connector(
             num(doc.jump_radius * 2.)
         );
     }
+    let (value, html) = label_value(&c.label, c.text.markdown);
     let _ = write!(
         style,
-        "fontFamily={};fontSize={};fontColor={};labelBackgroundColor=none;",
+        "html={html};fontFamily={};fontSize={};fontColor={};labelBackgroundColor=none;",
         style_value(&doc.font_family),
         num(CONNECTOR_FONT_SIZE),
-        color(TEXT_COLOR),
+        color(c.text.color),
     );
     let mut ends = String::new();
     for (end, prefix, key, point) in [
@@ -312,7 +303,7 @@ fn write_connector(
         out,
         "        <mxCell id=\"e{}\" value=\"{}\" style=\"{}\" edge=\"1\" parent=\"{parent}\"{ends}>\n          <mxGeometry relative=\"1\" as=\"geometry\">{geometry}\n          </mxGeometry>\n        </mxCell>",
         c.id,
-        attr(&c.label),
+        attr(&value),
         attr(&style),
     );
 }
@@ -335,19 +326,42 @@ fn midpoint(points: &[Point]) -> Point {
     points.last().copied().unwrap_or_default()
 }
 
+/// 表示する文字と、HTML として解釈させるか。書式のない文字はそのまま渡す。
+fn label_value(text: &str, markdown: bool) -> (String, u8) {
+    let plain = label::parse(text, markdown).iter().all(|l| {
+        l.kind == label::Kind::Text
+            && l.indent == 0.
+            && l.spans.iter().all(|s| {
+                *s == label::Span {
+                    text: s.text.clone(),
+                    ..Default::default()
+                }
+            })
+    });
+    if plain {
+        (text.to_owned(), 0)
+    } else {
+        (label::html(text, markdown), 1)
+    }
+}
+
 /// アイコンを、名前の欄を空けた位置に置いた SVG（反転も含める）。
 fn icon_svg(n: &Node, a: &Asset) -> String {
     let (w, h) = (n.rect.w, n.rect.h);
+    let image = label::icon_image_rect(n);
     let encoded = STANDARD.encode(a.svg.as_bytes());
     format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\" preserveAspectRatio=\"none\"><g transform=\"translate({} {}) scale({} {}) translate({} {})\"><image x=\"0\" y=\"0\" width=\"{w}\" height=\"{}\" preserveAspectRatio=\"xMidYMid meet\" href=\"data:image/svg+xml;base64,{encoded}\" xlink:href=\"data:image/svg+xml;base64,{encoded}\"/></g></svg>",
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\" preserveAspectRatio=\"none\"><g transform=\"translate({} {}) scale({} {}) translate({} {})\"><image x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" preserveAspectRatio=\"xMidYMid meet\" href=\"data:image/svg+xml;base64,{encoded}\" xlink:href=\"data:image/svg+xml;base64,{encoded}\"/></g></svg>",
         w / 2.,
         h / 2.,
         if n.flip_h { -1 } else { 1 },
         if n.flip_v { -1 } else { 1 },
         -w / 2.,
         -h / 2.,
-        (h - ICON_LABEL_HEIGHT).max(8.),
+        image.x - n.rect.x,
+        image.y - n.rect.y,
+        image.w,
+        image.h,
     )
 }
 

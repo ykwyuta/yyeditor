@@ -25,6 +25,23 @@ cargo run -p yy-draw --example sample -- target/yydraw-sample
 - グループの反転（`Document::flip`）は単位の外枠中心で各図形を鏡映して向きを反転し、
   自由端・途中点を鏡映し、図形に付いた端点は鏡映後の位置に最も近い接続点へ付け直します。
 
+## 文字の書式・接続線の編集（内部仕様）
+
+- `Node.text`・`Connector.text`（`TextStyle`: 位置・基準・色・Markdown）は `.yyd` の TSTY チャンク
+  （必須、`(Id, 位置, 基準, 色, Markdown)` の一覧）に保存し、既定と違うものだけを書きます。TSTY があるときだけ
+  形式の小版数を 7 にします。Markdown は既定で有効で、無効にしたものだけを記録するため、既定の書式だけの文書は従来の版で保存します。
+- `label` は文字を行・断片に分け（`parse`・`inline`）、同梱フォント（半角 0.5 em・全角 1 em）で大きさを見積もります。
+  `placement` が図形に対する文字の範囲・基準と、アイコンの画像の範囲を決めます。外側の文字は `visual_rect` から
+  `GAP` 離し、アイコンは名前の欄（最小 24 DIP）を除いた残りに画像を縮めます。足りなければ欄を図形の外へ伸ばします。
+  描画・当たり判定（外側の文字）・`Document::bounds`・draw.io の書き出しは同じ配置を使います。
+- 太字は同梱フォントに太字がないため輪郭（stroke）で太らせ、斜体は断片ごとに `skewX` で傾けます。
+  書式のない 1 行は従来と同じ `<text>` を出します。
+- `render::fragments` は図形の後に接続線を並べ、線を図形の上に描きます（`raster_flat_icons` も同じ順）。
+- `editing::segment_handles` は経路の各区間（16 DIP 以上）の中点、`editing::drag_segment` は区間を動かした途中点を返します。
+  直交線は区間を垂直方向へ平行移動し、端の区間は図形から出る 16 DIP を残して段差を作ります。直線は区間に折れ点を足します。
+- プロパティのボタンの番号は、色が 73～75（塗り・線・文字）、Markdown の切り替えが 140 です。以前の色ボタン（40・41）は
+  「表示・接続」の矢印切り替えと重なり、メニューから色の画面が開いていました。
+
 ## draw.io 形式の出力（内部仕様）
 
 - `drawio::export` は全ページを非圧縮の `<mxfile>` にします（`<diagram>` の中に `<mxGraphModel>` をそのまま置く）。
@@ -38,6 +55,8 @@ cargo run -p yy-draw --example sample -- target/yydraw-sample
 - 接続線は `edgeStyle=none` とし、ルーターの経路の中間点を `points` に、端を `exitX/exitY`・`entryX/entryY`
   （`Perimeter=0`）に書きます。文字は draw.io が置く経路の長さの中点から、yydraw の位置（中ほどの点の 18 DIP 上）への差を `offset` にします。
 - グループはメンバーの外接矩形を持つ `group` セルにし、子の座標をその左上からの相対にします。
+- 図形を先に、接続線を後に書き、線を図形の上に置きます。文字色・位置・基準は `fontColor`・`align`・`verticalAlign`・
+  余白（外側は負の値）にし、Markdown の書式があるときは `html=1` と `label::html` の HTML にします。
 - 結合試験は `crates/yy-draw/tests/drawio.rs` です。見た目は draw.io のビューア
   （jgraph/drawio の `viewer-static.min.js`）で描いた画像と `Renderer::png` の画像を並べて確認しました。
 

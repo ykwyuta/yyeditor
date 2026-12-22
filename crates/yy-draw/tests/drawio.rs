@@ -167,14 +167,14 @@ fn exports_pages_shapes_connections_and_labels() {
         .unwrap();
     assert_eq!(source.attribute("x"), Some("10"));
     assert_eq!(source.attribute("y"), Some("300"));
-    // 接続線は図形より先（下）に置く
+    // 接続線は図形より後（上）に置く（背面の図形に矢印が隠れない）
     let order: Vec<_> = model
         .descendants()
         .filter_map(|n| n.attribute("id"))
         .collect();
     let edge_index = order.iter().position(|i| *i == format!("e{c}")).unwrap();
     let node_index = order.iter().position(|i| *i == format!("n{a}")).unwrap();
-    assert!(edge_index < node_index);
+    assert!(edge_index > node_index);
 }
 
 #[test]

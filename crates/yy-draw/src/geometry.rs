@@ -86,6 +86,11 @@ pub fn hit(doc: &Document, p: Point, tolerance: f64) -> Option<Id> {
         .iter()
         .rev()
         .find(|n| {
+            // 図形の外に置いた文字も図形の一部として選べる
+            let outside = !n.label.is_empty() && label::outside(n);
+            if outside && label::node_label_rect(n).expand(tolerance / 2.).contains(p) {
+                return true;
+            }
             shapes::visual_rect(n).expand(tolerance / 2.).contains(p)
                 && (n.shape != Shape::Frame || !n.rect.expand(-tolerance).contains(p))
                 && shapes::node_geometry(n).is_none_or(|g| {
