@@ -292,7 +292,27 @@ impl App {
     }
     pub(super) fn double_click(&mut self, p: Point) {
         let q = self.document_point(p);
-        let id = geometry::hit(&self.tabs[self.tab].doc, q, 8. / self.tabs[self.tab].zoom);
+        let id = {
+            let tab = &self.tabs[self.tab];
+            geometry::hit_where(&tab.doc, q, 8. / tab.zoom, tab.allowed())
+        };
+        let tab = &self.tabs[self.tab];
+        // グループの編集中に空白をダブルクリックすると終える。グループの図形を
+        // ダブルクリックするとグループの編集を始める（Ctrl で従来どおり文字の編集）。
+        if tab.editing.is_some() && id.is_none() {
+            self.exit_group();
+            return;
+        }
+        if tab.editing.is_none()
+            && !key(VK_CONTROL)
+            && let Some(id) = id
+            && tab.doc.node(id).is_some_and(|n| n.group.is_some())
+        {
+            let tab = self.current();
+            tab.selected = vec![id];
+            self.enter_group();
+            return;
+        }
         let tab = self.current();
         if let Some(id) = id
             && tab.doc.connectors.iter().any(|c| c.id == id)

@@ -6,8 +6,10 @@ pub mod drawio;
 pub mod editing;
 pub mod format;
 pub mod geometry;
+pub mod groups;
 pub mod jobs;
 pub mod label;
+pub mod layers;
 pub mod layout;
 pub mod library;
 mod pages;
@@ -328,6 +330,26 @@ pub struct Node {
     /// アイコン画像の色（0xRRGGBB）。`None` は素材の元の色。ICOL チャンクに保存する。
     #[serde(skip)]
     pub icon_color: Option<u32>,
+    /// 置いているレイヤー（`Layer::id`）。LAYR チャンクに保存する。
+    #[serde(skip)]
+    pub layer: Id,
+}
+/// お絵描きソフトのレイヤー。`Document::layers` の後ろほど手前に描く。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Layer {
+    pub id: Id,
+    pub name: String,
+    pub visible: bool,
+}
+impl Layer {
+    /// 最初からあるレイヤー（ID 0）。旧形式の文書の図形・線はすべてここに置く。
+    pub fn base() -> Self {
+        Self {
+            id: 0,
+            name: "レイヤー 1".into(),
+            visible: true,
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Endpoint {
@@ -363,6 +385,12 @@ pub struct Connector {
     /// 文字の色・Markdown（位置・基準は使わない）。
     #[serde(skip)]
     pub text: TextStyle,
+    /// 曲線で結ぶ（途中点は曲線が通る点）。CURV チャンクに保存する。
+    #[serde(skip)]
+    pub curved: bool,
+    /// 置いているレイヤー（`Layer::id`）。
+    #[serde(skip)]
+    pub layer: Id,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Asset {
@@ -389,6 +417,16 @@ pub struct Document {
     pub packs: Vec<library::Pack>,
     #[serde(skip)]
     pub extra_chunks: Vec<format::Chunk>,
+    /// レイヤー（全ページ共通、奥から手前の順）。LAYR チャンクに保存する。
+    #[serde(skip)]
+    pub layers: Vec<Layer>,
+    /// 新しい図形・線を置くレイヤー。
+    #[serde(skip)]
+    pub active_layer: Id,
+    /// グループとそのコピーを結ぶリンク（グループ ID → リンク ID）。ないグループは
+    /// 自分の ID をリンクにする。GLNK チャンクに保存する。
+    #[serde(skip)]
+    pub links: std::collections::BTreeMap<Id, Id>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Page {
@@ -427,6 +465,9 @@ impl Default for Document {
             active_page: 0,
             packs: vec![],
             extra_chunks: vec![],
+            layers: vec![Layer::base()],
+            active_layer: 0,
+            links: Default::default(),
         }
     }
 }
@@ -479,6 +520,7 @@ impl Document {
             tail: None,
             text: TextStyle::default(),
             icon_color: None,
+            layer: self.active_layer,
         });
         id
     }
@@ -500,6 +542,8 @@ impl Document {
             corner_radius: 0.,
             group: None,
             text: TextStyle::default(),
+            curved: false,
+            layer: self.active_layer,
         });
         id
     }
@@ -610,6 +654,11 @@ impl Document {
                 copied.push(c.id);
                 self.connectors.push(c);
             }
+        }
+        // コピーしたグループは元のグループとリンクする（グループの編集を反映する）
+        for (old, new) in groups {
+            let link = self.link_of(old);
+            self.links.insert(new, link);
         }
         copied
     }

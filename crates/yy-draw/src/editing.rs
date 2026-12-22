@@ -201,6 +201,25 @@ pub fn remove_waypoint(doc: &mut Document, id: Id, p: Point, tolerance: f64) -> 
 }
 /// 区間をつかむハンドル（区間番号と中点）。短すぎる区間には出さない。
 pub fn segment_handles(doc: &Document, c: &Connector) -> Vec<(usize, Point)> {
+    if c.curved {
+        // 曲線は制御点の折れ線の区間ごとに、曲線上の中ほどの点に出す
+        let controls = curve_controls(doc, c);
+        let route = router::Router::new(doc).route(c).points;
+        return controls
+            .windows(2)
+            .enumerate()
+            .filter(|(_, s)| s[0].distance(s[1]) >= 16.)
+            .map(|(i, s)| {
+                let mid = Point::new((s[0].x + s[1].x) / 2., (s[0].y + s[1].y) / 2.);
+                let on = route
+                    .iter()
+                    .copied()
+                    .min_by(|a, b| a.distance(mid).total_cmp(&b.distance(mid)))
+                    .unwrap_or(mid);
+                (i, on)
+            })
+            .collect();
+    }
     let route = router::Router::new(doc).route(c).points;
     route
         .windows(2)
@@ -213,6 +232,13 @@ pub fn segment_handles(doc: &Document, c: &Connector) -> Vec<(usize, Point)> {
             )
         })
         .collect()
+}
+/// 曲線が通る点（両端と途中点）。
+fn curve_controls(doc: &Document, c: &Connector) -> Vec<Point> {
+    let mut points = vec![doc.endpoint(c.start)];
+    points.extend(&c.waypoints);
+    points.push(doc.endpoint(c.end));
+    points
 }
 fn tidy(points: &mut Vec<Point>) {
     points.dedup_by(|a, b| a.distance(*b) < 1e-6);
@@ -234,7 +260,11 @@ fn tidy(points: &mut Vec<Point>) {
 /// 出る短い区間を残して段差を作る。直線は区間の上に折れ点を足して `to` へ動かす。
 pub fn drag_segment(before: &Document, id: Id, segment: usize, to: Point) -> Option<Vec<Point>> {
     let c = before.connectors.iter().find(|c| c.id == id)?;
-    let route = router::Router::new(before).route(c).points;
+    let route = if c.curved {
+        curve_controls(before, c)
+    } else {
+        router::Router::new(before).route(c).points
+    };
     if segment + 1 >= route.len() {
         return None;
     }
@@ -242,7 +272,7 @@ pub fn drag_segment(before: &Document, id: Id, segment: usize, to: Point) -> Opt
     let horizontal = (p.y - q.y).abs() < 1e-6;
     let vertical = (p.x - q.x).abs() < 1e-6;
     let mut points = route.clone();
-    if !c.orthogonal || horizontal == vertical {
+    if c.curved || !c.orthogonal || horizontal == vertical {
         points.insert(segment + 1, to);
     } else {
         let shift = |a: Point| {

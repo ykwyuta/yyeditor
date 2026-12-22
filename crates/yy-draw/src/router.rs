@@ -95,9 +95,42 @@ impl Index {
             .filter(|o| overlap(*o, r))
             .collect()
     }
+    /// 接続点から図形の外へ向かう向き（単位ベクトル）。
+    fn outward(&self, e: Endpoint) -> Option<Point> {
+        let Endpoint::Attached { node, side } = e else {
+            return None;
+        };
+        let n = self.nodes.get(&node)?;
+        if n.shape == Shape::Junction {
+            return None;
+        }
+        // 接続点にいちばん近い辺の外向き
+        let p = ports::point(n, side);
+        let r = n.rect;
+        [
+            ((p.y - r.y).abs(), Point::new(0., -1.)),
+            ((r.x + r.w - p.x).abs(), Point::new(1., 0.)),
+            ((r.y + r.h - p.y).abs(), Point::new(0., 1.)),
+            ((p.x - r.x).abs(), Point::new(-1., 0.)),
+        ]
+        .into_iter()
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, d)| d)
+    }
     pub fn route(&self, c: &Connector) -> Route {
         let a = self.endpoint(c.start);
         let b = self.endpoint(c.end);
+        if c.curved {
+            let mut controls = vec![a];
+            controls.extend(&c.waypoints);
+            controls.push(b);
+            controls.dedup_by(|a, b| a.distance(*b) < 1e-6);
+            let into = self.outward(c.end).map(|d| Point::new(-d.x, -d.y));
+            return Route {
+                points: crate::geometry::curve(&controls, self.outward(c.start), into),
+                resolved: true,
+            };
+        }
         if !c.orthogonal {
             let mut points = vec![a];
             points.extend(&c.waypoints);
@@ -231,6 +264,7 @@ fn port_frame(n: &Node) -> Node {
         tail: n.tail,
         text: TextStyle::default(),
         icon_color: None,
+        layer: 0,
     }
 }
 #[derive(Default)]
@@ -263,6 +297,7 @@ impl Cache {
             old.start == c.start
                 && old.end == c.end
                 && old.orthogonal == c.orthogonal
+                && old.curved == c.curved
                 && old.waypoints == c.waypoints
         });
         if !unchanged {

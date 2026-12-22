@@ -81,10 +81,66 @@ pub fn distance_to_segment(p: Point, a: Point, b: Point) -> f64 {
     let t = (((p.x - a.x) * ab.x + (p.y - a.y) * ab.y) / l).clamp(0., 1.);
     p.distance(Point::new(a.x + ab.x * t, a.y + ab.y * t))
 }
+/// 制御点を順に通る滑らかな曲線を折れ線で近似する。端の向き（`start`: 出る向き、
+/// `end`: 入る向き）があれば、図形の辺に垂直に出入りする。
+pub fn curve(controls: &[Point], start: Option<Point>, end: Option<Point>) -> Vec<Point> {
+    let n = controls.len();
+    if n < 2 {
+        return controls.to_vec();
+    }
+    let sub = |a: Point, b: Point| Point::new(a.x - b.x, a.y - b.y);
+    let scale = |a: Point, k: f64| Point::new(a.x * k, a.y * k);
+    let tangents: Vec<Point> = (0..n)
+        .map(|i| {
+            if i == 0 {
+                let d = controls[0].distance(controls[1]);
+                start.map_or_else(|| sub(controls[1], controls[0]), |s| scale(s, d * 1.5))
+            } else if i == n - 1 {
+                let d = controls[n - 2].distance(controls[n - 1]);
+                end.map_or_else(
+                    || sub(controls[n - 1], controls[n - 2]),
+                    |e| scale(e, d * 1.5),
+                )
+            } else {
+                scale(sub(controls[i + 1], controls[i - 1]), 0.5)
+            }
+        })
+        .collect();
+    let mut out = vec![controls[0]];
+    for i in 0..n - 1 {
+        let (p0, p3) = (controls[i], controls[i + 1]);
+        let p1 = Point::new(p0.x + tangents[i].x / 3., p0.y + tangents[i].y / 3.);
+        let p2 = Point::new(p3.x - tangents[i + 1].x / 3., p3.y - tangents[i + 1].y / 3.);
+        let steps = ((p0.distance(p3) / 6.).ceil() as usize).clamp(4, 32);
+        for k in 1..=steps {
+            let t = k as f64 / steps as f64;
+            let u = 1. - t;
+            let (a, b, c, d) = (u * u * u, 3. * u * u * t, 3. * u * t * t, t * t * t);
+            out.push(Point::new(
+                a * p0.x + b * p1.x + c * p2.x + d * p3.x,
+                a * p0.y + b * p1.y + c * p2.y + d * p3.y,
+            ));
+        }
+    }
+    out
+}
 pub fn hit(doc: &Document, p: Point, tolerance: f64) -> Option<Id> {
-    doc.nodes
-        .iter()
+    hit_where(doc, p, tolerance, |_| true)
+}
+/// `allowed` が真の図形・線だけから、見えているいちばん手前のものを選ぶ（非表示のレイヤーは除く）。
+pub fn hit_where(
+    doc: &Document,
+    p: Point,
+    tolerance: f64,
+    allowed: impl Fn(Id) -> bool,
+) -> Option<Id> {
+    // 描く順と同じく、手前のレイヤーから選ぶ。同じレイヤーでは線が図形の上にある
+    let node = doc
+        .node_order()
+        .into_iter()
         .rev()
+        .map(|i| &doc.nodes[i])
+        .filter(|n| allowed(n.id))
         .find(|n| {
             // 図形の外に置いた文字も図形の一部として選べる
             let outside = !n.label.is_empty() && label::outside(n);
@@ -101,23 +157,24 @@ pub fn hit(doc: &Document, p: Point, tolerance: f64) -> Option<Id> {
                         ))
                         || g.near_outline(n.rect, p, tolerance / 2.)
                 })
-        })
-        .map(|n| n.id)
-        .or_else(|| {
-            let router = crate::router::Router::new(doc);
-            doc.connectors
-                .iter()
-                .rev()
-                .find(|c| {
-                    rounded_points(&router.route(c).points, c.corner_radius)
-                        .windows(2)
-                        .any(|s| {
-                            distance_to_segment(p, s[0], s[1])
-                                <= tolerance + if doc.jumps { doc.jump_radius } else { 0. }
-                        })
+        });
+    let node_rank = node.map(|n| doc.layer_rank(n.layer));
+    let router = crate::router::Router::new(doc);
+    let line = doc
+        .connector_order()
+        .into_iter()
+        .rev()
+        .map(|i| &doc.connectors[i])
+        .filter(|c| allowed(c.id) && node_rank.is_none_or(|r| doc.layer_rank(c.layer) >= r))
+        .find(|c| {
+            rounded_points(&router.route(c).points, c.corner_radius)
+                .windows(2)
+                .any(|s| {
+                    distance_to_segment(p, s[0], s[1])
+                        <= tolerance + if doc.jumps { doc.jump_radius } else { 0. }
                 })
-                .map(|c| c.id)
-        })
+        });
+    line.map(|c| c.id).or(node.map(|n| n.id))
 }
 
 /// Index segment bounds, then choose exactly one bridge at each crossing.

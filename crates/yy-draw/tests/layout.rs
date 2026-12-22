@@ -153,9 +153,17 @@ fn groups_survive_copy_duplicate_pages_and_format_roundtrip() {
     assert_ne!(group, Some(old));
     assert_eq!(d.connectors.last().unwrap().group, group);
     d.add_page("Other".into()).unwrap();
+    // 複製・貼り付けたグループは元とリンクし、リンクは GLNK チャンク（小版数 9）に残す
+    assert_eq!(d.link_of(new), old);
+    assert_eq!(d.link_of(group.unwrap()), old);
     let bytes = format::encode(&d).unwrap();
-    assert_eq!(&bytes[10..12], &4u16.to_le_bytes());
+    assert_eq!(&bytes[10..12], &9u16.to_le_bytes());
     assert_eq!(format::decode(&bytes).unwrap(), d);
+    // リンクがなければ従来の版のまま
+    let mut plain = d.clone();
+    plain.links.clear();
+    let bytes = format::encode(&plain).unwrap();
+    assert_eq!(&bytes[10..12], &4u16.to_le_bytes());
 }
 #[test]
 fn regroup_expands_old_groups_and_locked_units_do_not_move() {

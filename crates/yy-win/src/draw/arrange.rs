@@ -16,6 +16,9 @@ pub(super) const ITEMS: &[(u16, &str)] = &[
     (DISTRIBUTE_Y, "上下に均等配置"),
     (ALIGN_SELECTION, "選択したオブジェクトを基準に整列"),
     (ALIGN_PAGE, "ページを基準に整列"),
+    (super::layers::EDIT_GROUP, "グループを編集\tCtrl+E"),
+    (super::layers::EXIT_GROUP, "グループの編集を終了\tEsc"),
+    (super::layers::UNLINK, "グループのリンクを解除"),
 ];
 fn action(id: u16) -> Option<layout::Align> {
     use layout::Align::*;
@@ -117,10 +120,10 @@ pub(super) fn context_menu(hwnd: HWND, screen: Point) {
         }
         let q = a.document_point(Point::new(p.x as f64, p.y as f64));
         let tab = a.current();
-        if let Some(hit) = geometry::hit(&tab.doc, q, 6. / tab.zoom)
+        if let Some(hit) = geometry::hit_where(&tab.doc, q, 6. / tab.zoom, tab.allowed())
             && !tab.selected.contains(&hit)
         {
-            tab.selected = tab.doc.expanded_selection(&[hit]);
+            tab.selected = tab.expand(&[hit]);
             a.properties();
             a.invalidate();
         }

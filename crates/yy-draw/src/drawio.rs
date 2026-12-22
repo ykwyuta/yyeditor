@@ -29,7 +29,7 @@ pub fn export(doc: &Document, background: Option<u32>) -> Result<String> {
         let view = view.as_ref().unwrap_or(doc);
         let _ = write!(
             out,
-            "  <diagram id=\"page-{}\" name=\"{}\">\n    <mxGraphModel dx=\"0\" dy=\"0\" grid=\"{}\" gridSize=\"{}\" guides=\"1\" tooltips=\"1\" connect=\"1\" arrows=\"1\" fold=\"1\" page=\"1\" pageScale=\"1\" pageWidth=\"{}\" pageHeight=\"{}\"{} math=\"0\" shadow=\"0\">\n      <root>\n        <mxCell id=\"0\"/>\n        <mxCell id=\"1\" parent=\"0\"/>\n",
+            "  <diagram id=\"page-{}\" name=\"{}\">\n    <mxGraphModel dx=\"0\" dy=\"0\" grid=\"{}\" gridSize=\"{}\" guides=\"1\" tooltips=\"1\" connect=\"1\" arrows=\"1\" fold=\"1\" page=\"1\" pageScale=\"1\" pageWidth=\"{}\" pageHeight=\"{}\"{} math=\"0\" shadow=\"0\">\n      <root>\n        <mxCell id=\"0\"/>\n",
             index + 1,
             attr(&page.name),
             u8::from(doc.show_grid),
@@ -61,7 +61,17 @@ fn page_view(doc: &Document, page: &Page) -> Document {
         jumps: doc.jumps,
         jump_radius: doc.jump_radius,
         next_id: doc.next_id,
+        layers: doc.layers.clone(),
+        active_layer: doc.active_layer,
         ..Default::default()
+    }
+}
+/// レイヤーのセルの ID（最初のレイヤーは draw.io の既定の "1"）。
+fn layer_cell(doc: &Document, layer: Id) -> String {
+    if doc.layer_rank(layer) == 0 {
+        "1".into()
+    } else {
+        format!("layer{layer}")
     }
 }
 
@@ -90,16 +100,32 @@ fn write_cells(out: &mut String, doc: &Document) {
     for n in &doc.nodes {
         extend(n.group, n.rect);
     }
+    // レイヤーは draw.io のレイヤー（奥から順、非表示は visible="0"）にする
+    let layers = if doc.layers.is_empty() {
+        vec![Layer::base()]
+    } else {
+        doc.layers.clone()
+    };
+    for l in &layers {
+        let _ = writeln!(
+            out,
+            "        <mxCell id=\"{}\" value=\"{}\" parent=\"0\"{}/>",
+            layer_cell(doc, l.id),
+            attr(&l.name),
+            if l.visible { "" } else { " visible=\"0\"" }
+        );
+    }
     let mut emitted = std::collections::HashSet::new();
-    let mut parent = |out: &mut String, group: Option<Id>| -> (String, Point) {
+    let mut parent = |out: &mut String, group: Option<Id>, layer: Id| -> (String, Point) {
         let Some(g) = group else {
-            return ("1".into(), Point::default());
+            return (layer_cell(doc, layer), Point::default());
         };
         let r = groups[&g];
         if emitted.insert(g) {
             let _ = writeln!(
                 out,
-                "        <mxCell id=\"g{g}\" value=\"\" style=\"group;\" vertex=\"1\" connectable=\"0\" parent=\"1\">\n          <mxGeometry x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" as=\"geometry\"/>\n        </mxCell>",
+                "        <mxCell id=\"g{g}\" value=\"\" style=\"group;\" vertex=\"1\" connectable=\"0\" parent=\"{}\">\n          <mxGeometry x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" as=\"geometry\"/>\n        </mxCell>",
+                layer_cell(doc, layer),
                 num(r.x),
                 num(r.y),
                 num(r.w.max(1.)),
@@ -108,14 +134,18 @@ fn write_cells(out: &mut String, doc: &Document) {
         }
         (format!("g{g}"), Point::new(r.x, r.y))
     };
-    // yydraw は接続線を図形の上に描く
-    for n in &doc.nodes {
-        let (parent, origin) = parent(out, n.group);
-        write_node(out, doc, n, &parent, origin);
-    }
-    for (c, route) in doc.connectors.iter().zip(&routes) {
-        let (parent, origin) = parent(out, c.group);
-        write_connector(out, doc, c, &route.points, &parent, origin);
+    // yydraw は同じレイヤーの中では接続線を図形の上に描く
+    for l in &layers {
+        for n in doc.nodes.iter().filter(|n| n.layer == l.id) {
+            let (parent, origin) = parent(out, n.group, n.layer);
+            write_node(out, doc, n, &parent, origin);
+        }
+        for (c, route) in doc.connectors.iter().zip(&routes) {
+            if c.layer == l.id {
+                let (parent, origin) = parent(out, c.group, c.layer);
+                write_connector(out, doc, c, &route.points, &parent, origin);
+            }
+        }
     }
 }
 

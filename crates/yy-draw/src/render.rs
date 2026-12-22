@@ -461,6 +461,8 @@ impl Renderer {
         scale: f64,
     ) -> Result<tiny_skia::Pixmap> {
         if options.grid
+            || doc.layers.len() > 1
+            || doc.layers.iter().any(|l| !l.visible)
             || doc.nodes.iter().any(|n| {
                 n.shape != Shape::Icon
                     || !n.label.is_empty()
@@ -470,6 +472,7 @@ impl Renderer {
             })
             || doc.connectors.iter().any(|c| {
                 c.orthogonal
+                    || c.curved
                     || c.arrow_start
                     || c.arrow_end
                     || c.dashed
@@ -998,12 +1001,14 @@ pub fn scene(doc: &Document, options: &Export) -> String {
 /// 一つの断片はほかの断片を参照せず、文書の座標のまま描く。
 fn fragments(doc: &Document) -> Vec<String> {
     let mut parts = Vec::with_capacity(doc.connectors.len() + doc.nodes.len());
-    // 接続線は図形の上に描く（背面の図形に矢印が隠れないように）
-    let mut lines = Vec::with_capacity(doc.connectors.len());
+    // レイヤーの奥から順に描き、同じレイヤーでは接続線を図形の上に描く（背面の図形に
+    // 矢印が隠れないように）。非表示のレイヤーは描かない。
+    let mut lines: Vec<(usize, String)> = Vec::with_capacity(doc.connectors.len());
     let routes = router::Router::new(doc).all();
     let points = routes.iter().map(|r| r.points.clone()).collect::<Vec<_>>();
     let paths = geometry::connector_paths_for(doc, &points);
-    for (i, c) in doc.connectors.iter().enumerate() {
+    for i in doc.connector_order() {
+        let c = &doc.connectors[i];
         let mut s = String::new();
         s.push_str(&format!("<g id='line{}'>", c.id));
         let path = &paths[i];
@@ -1039,9 +1044,15 @@ fn fragments(doc: &Document) -> Vec<String> {
             label::connector_svg(&mut s, &doc.font_family, c, p);
         }
         s.push_str("</g>");
-        lines.push(s);
+        lines.push((doc.layer_rank(c.layer), s));
     }
-    for n in &doc.nodes {
+    let mut lines = lines.into_iter().peekable();
+    for n in doc.node_order().into_iter().map(|i| &doc.nodes[i]) {
+        let rank = doc.layer_rank(n.layer);
+        // 奥のレイヤーの線は、手前のレイヤーの図形より先に描く
+        while let Some((_, line)) = lines.next_if(|(r, _)| *r < rank) {
+            parts.push(line);
+        }
         let mut s = String::new();
         let r = n.rect;
         let x = r.x;
@@ -1097,7 +1108,7 @@ fn fragments(doc: &Document) -> Vec<String> {
         label::node_svg(&mut s, &doc.font_family, n);
         parts.push(s);
     }
-    parts.extend(lines);
+    parts.extend(lines.map(|(_, line)| line));
     parts
 }
 fn arrow(s: &mut String, a: Point, b: Point, c: u32, width: f64) {

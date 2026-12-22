@@ -49,6 +49,22 @@ cargo run -p yy-draw --example sample -- target/yydraw-sample
 - プロパティのボタンの番号は、色が 73～75（塗り・線・文字）、Markdown の切り替えが 140 です。以前の色ボタン（40・41）は
   「表示・接続」の矢印切り替えと重なり、メニューから色の画面が開いていました。
 
+## レイヤー・グループの編集・曲線（内部仕様）
+
+- `Document::layers`（全ページ共通、奥から手前の順）と `active_layer`、`Node.layer`・`Connector.layer` は LAYR チャンク
+  （`(一覧, 今のレイヤー, レイヤー 0 以外の (ID, レイヤー))`）に保存します。最初のレイヤーは ID 0 で、LAYR がない文書は
+  レイヤー 0 だけです。`layers::node_order`・`connector_order` が描く順（レイヤーの順、同じレイヤーは配列の順、非表示を除く）で、
+  `render::fragments` はレイヤーごとに図形・線の順で描き、`geometry::hit_where` も同じ順で選びます（同じレイヤーでは線が上）。
+- グループのリンクは `Document::links`（グループ → リンク）を GLNK チャンクに保存します（自分以外へのリンクだけ）。
+  `duplicate` は元のリンクを引き継ぎ、`paste` は同じ構成（形・素材の並び）のグループが貼り付け先にあるときだけ引き継ぎます。
+  `isolate` は編集中のグループだけの文書、`sync_group` は同じリンクのグループ（全ページ）を、編集前の先頭の図形からのずれで
+  位置を合わせて置き換えます。図形・線は同じ順番のものの ID を使い回し、外からつないだ線を保ちます。
+- `Connector.curved` は CURV チャンクに保存します。`router` は曲線の経路を、両端と途中点を通る 3 次ベジェ（端は接続点の辺に垂直、
+  途中は Catmull-Rom の接線）を折れ線で近似した点列にし、描画・当たり判定・矢印・draw.io はその点列を使います。
+- LAYR・CURV・GLNK のどれかがある文書は形式の小版数を 9 にします。
+- Windows の UI 試験（`yydraw_layers_group_edit_and_curves` など）は、Linux では `x86_64-pc-windows-gnu` 向けにビルドし
+  Wine で実行して確認できます（Wine は環境変数を整理した `env -i` で起動）。
+
 ## draw.io 形式の出力（内部仕様）
 
 - `drawio::export` は全ページを非圧縮の `<mxfile>` にします（`<diagram>` の中に `<mxGraphModel>` をそのまま置く）。
