@@ -93,8 +93,11 @@ pub struct Renderer {
     cache: Arc<Mutex<Option<Prepared>>>,
     parts: Arc<Mutex<Parts>>,
     last: Arc<Mutex<Option<LastFrame>>>,
-    symbols: Arc<Mutex<std::collections::HashMap<Id, CachedSymbol>>>,
+    /// 素材と色ごとの解析済み SVG。
+    symbols: Arc<Mutex<Symbols>>,
 }
+/// 素材 ID とアイコンの色ごとの解析済み SVG。
+type Symbols = std::collections::HashMap<(Id, Option<u32>), CachedSymbol>;
 struct CachedSymbol {
     source: String,
     tree: Arc<usvg::Tree>,
@@ -511,19 +514,20 @@ impl Renderer {
             .map(|a| (a.id, a))
             .collect::<std::collections::HashMap<_, _>>();
         let mut cache = self.symbols.lock().unwrap();
-        cache.retain(|id, _| assets.contains_key(id));
+        cache.retain(|(id, _), _| assets.contains_key(id));
         for n in doc.nodes.iter().filter(|n| router::overlap(n.rect, clip)) {
             let Some(asset) = n.asset.and_then(|id| assets.get(&id)) else {
                 continue;
             };
+            let key = (asset.id, n.icon_color);
             if cache
-                .get(&asset.id)
+                .get(&key)
                 .is_none_or(|entry| entry.source != asset.svg)
             {
-                let tree =
-                    usvg::Tree::from_str(&asset.svg, &self.options()).map_err(|e| e.to_string())?;
+                let tree = usvg::Tree::from_str(&crate::tint::icon_svg(n, asset), &self.options())
+                    .map_err(|e| e.to_string())?;
                 cache.insert(
-                    asset.id,
+                    key,
                     CachedSymbol {
                         source: asset.svg.clone(),
                         tree: Arc::new(tree),
@@ -531,7 +535,7 @@ impl Renderer {
                     },
                 );
             }
-            let tree = cache[&asset.id].tree.clone();
+            let tree = cache[&key].tree.clone();
             let tw = tree.size().width() as f64;
             let th = tree.size().height() as f64;
             let height = (n.rect.h - 24.).max(8.);
@@ -550,7 +554,7 @@ impl Renderer {
             let rh = (th * raster_scale).ceil();
             // Bound the bitmap cache to 64 MiB. Oversized table cards use vectors.
             let bytes = (rw + 2.) * (rh + 2.) * 4.;
-            let cached = cache[&asset.id]
+            let cached = cache[&key]
                 .raster
                 .as_ref()
                 .is_some_and(|(key, _)| *key == raster_key);
@@ -578,10 +582,10 @@ impl Renderer {
                             .post_translate(1. + phase_x, 1. + phase_y),
                         &mut symbol.as_mut(),
                     );
-                    cache.get_mut(&asset.id).unwrap().raster = Some((raster_key, symbol));
+                    cache.get_mut(&key).unwrap().raster = Some((raster_key, symbol));
                 }
             }
-            if let Some((_, image)) = cache[&asset.id]
+            if let Some((_, image)) = cache[&key]
                 .raster
                 .as_ref()
                 .filter(|(key, _)| *key == raster_key)
@@ -1078,7 +1082,7 @@ fn fragments(doc: &Document) -> Vec<String> {
                 s.push_str(&format!("<path d='M {x} {} V {} A {} {ry} 0 0 0 {} {} V {} Z' {attrs}/><ellipse cx='{}' cy='{}' rx='{}' ry='{ry}' {attrs}/>",y+ry,y+h-ry,w/2.,x+w,y+h-ry,y+ry,x+w/2.,y+ry,w/2.));
             },
             Shape::Cloud=>s.push_str(&format!("<path transform='translate({x} {y}) scale({} {})' d='M 18 65 C -5 65 -5 30 18 30 C 12 0 55 -8 62 15 C 88 0 105 25 90 38 C 115 55 96 80 78 70 H 20 Z' {attrs}/>",w/100.,h/80.)),
-            Shape::Icon=>{if let Some(a)=doc.assets.iter().find(|a|Some(a.id)==n.asset){let i=label::icon_image_rect(n);s.push_str(&format!("<image x='{}' y='{}' width='{}' height='{}' preserveAspectRatio='xMidYMid meet' href='data:image/svg+xml;base64,{}'/>",i.x,i.y,i.w,i.h,STANDARD.encode(a.svg.as_bytes())));}},
+            Shape::Icon=>{if let Some(a)=doc.assets.iter().find(|a|Some(a.id)==n.asset){let i=label::icon_image_rect(n);s.push_str(&format!("<image x='{}' y='{}' width='{}' height='{}' preserveAspectRatio='xMidYMid meet' href='data:image/svg+xml;base64,{}'/>",i.x,i.y,i.w,i.h,STANDARD.encode(crate::tint::icon_svg(n,a).as_bytes())));}},
             Shape::Text=>{}
             Shape::Junction=>s.push_str(&format!("<circle cx='{}' cy='{}' r='{}' fill='#243044'/>",x+w/2.,y+h/2.,w.min(h)/2.)),
             _=>{

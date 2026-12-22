@@ -5,11 +5,15 @@ use windows::Win32::{Foundation::COLORREF, Graphics::Gdi::*, UI::Controls::Dialo
 pub const FILL: u16 = 73;
 pub const LINE: u16 = 74;
 pub const TEXT: u16 = 75;
+pub const ICON: u16 = 76;
+/// アイコンの色を素材の元の色に戻すボタン。
+pub const ICON_RESET: u16 = 77;
 /// 色の入力欄（プロパティの番号）。
 pub fn field(target: u16) -> usize {
     match target {
         FILL => 5,
         LINE => 6,
+        ICON => 15,
         _ => 13,
     }
 }
@@ -63,11 +67,17 @@ impl App {
             .unwrap_or(match target {
                 FILL => self.fill_color,
                 LINE => self.line_color,
+                // 空欄（元の色）は白い見本にする
+                ICON => 0xffffff,
                 _ => self.text_color,
             })
     }
     pub(super) fn apply_chosen_color(&mut self, target: u16, color: u32) -> bool {
         if color > 0xffffff {
+            return false;
+        }
+        if target == ICON && !self.icon_selected() {
+            self.status("色を変えるアイコンを選んでください");
             return false;
         }
         let index = field(target);
@@ -81,11 +91,35 @@ impl App {
         match target {
             FILL => self.fill_color = color,
             LINE => self.line_color = color,
+            // アイコンの色は選んだアイコンだけに使い、新しく置くアイコンは元の色のまま
+            ICON => {}
             _ => self.text_color = color,
         }
         self.properties();
         self.invalidate();
         true
+    }
+    fn icon_selected(&self) -> bool {
+        let tab = &self.tabs[self.tab];
+        tab.doc
+            .nodes
+            .iter()
+            .any(|n| n.shape == Shape::Icon && tab.selected.contains(&n.id))
+    }
+    /// 選択中のアイコンを素材の元の色に戻す。
+    pub(super) fn reset_icon_color(&mut self) {
+        if !self.icon_selected() {
+            self.status("元の色に戻すアイコンを選んでください");
+            return;
+        }
+        unsafe {
+            let _ = SetWindowTextW(self.fields[field(ICON)], w!(""));
+        }
+        self.property_dirty = true;
+        if self.apply_properties() {
+            self.properties();
+            self.invalidate();
+        }
     }
     pub(super) fn draw_color_button(&self, item: &DRAWITEMSTRUCT) {
         unsafe {

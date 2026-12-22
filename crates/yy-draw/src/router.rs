@@ -230,6 +230,7 @@ fn port_frame(n: &Node) -> Node {
         flip_v: n.flip_v,
         tail: n.tail,
         text: TextStyle::default(),
+        icon_color: None,
     }
 }
 #[derive(Default)]

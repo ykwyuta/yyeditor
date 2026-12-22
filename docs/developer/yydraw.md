@@ -36,6 +36,13 @@ cargo run -p yy-draw --example sample -- target/yydraw-sample
   描画・当たり判定（外側の文字）・`Document::bounds`・draw.io の書き出しは同じ配置を使います。
 - 太字は同梱フォントに太字がないため輪郭（stroke）で太らせ、斜体は断片ごとに `skewX` で傾けます。
   書式のない 1 行は従来と同じ `<text>` を出します。
+- `Node.icon_color` は ICOL チャンク（必須、`(Id, 色)` の一覧）に保存し、ある文書だけ小版数を 8 にします。
+  `tint::recolor` は素材の SVG（usvg で正規化済み）の `#rrggbb` を置き換えます。彩度 0.15 超・明度 0.08～0.95 の色を対象とし、
+  最多の色を選んだ色に、ほかは色相を揃えて彩度の比と明度の差を保ちます。対象がなければ明度 0.9 未満の色（線画）、
+  色の値が一つもなければ `feColorMatrix` で明るさに応じて塗り直します。素材そのものは変えず、描画・`raster_flat_icons`
+  （素材 ID と色ごとにキャッシュ）・draw.io の書き出しで `tint::icon_svg` を使います。
+- PNG から取り込んだ素材は SVG の中に PNG を入れた形で、usvg は入れ子の SVG の中の画像を読まないため、
+  文書の描画には現れません（draw.io では表示されます）。
 - `render::fragments` は図形の後に接続線を並べ、線を図形の上に描きます（`raster_flat_icons` も同じ順）。
 - `editing::segment_handles` は経路の各区間（16 DIP 以上）の中点、`editing::drag_segment` は区間を動かした途中点を返します。
   直交線は区間を垂直方向へ平行移動し、端の区間は図形から出る 16 DIP を残して段差を作ります。直線は区間に折れ点を足します。

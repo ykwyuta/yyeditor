@@ -16,6 +16,7 @@ pub mod render;
 pub mod router;
 pub mod search;
 pub mod shapes;
+pub mod tint;
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -324,6 +325,9 @@ pub struct Node {
     /// 文字の位置・基準・色・Markdown。
     #[serde(skip)]
     pub text: TextStyle,
+    /// アイコン画像の色（0xRRGGBB）。`None` は素材の元の色。ICOL チャンクに保存する。
+    #[serde(skip)]
+    pub icon_color: Option<u32>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Endpoint {
@@ -474,6 +478,7 @@ impl Document {
             flip_v: false,
             tail: None,
             text: TextStyle::default(),
+            icon_color: None,
         });
         id
     }
@@ -695,6 +700,7 @@ impl Document {
                 || !(0.1..=100.).contains(&n.line_width)
                 || n.label.len() > 65536
                 || n.text.color > 0xffffff
+                || n.icon_color.is_some_and(|c| c > 0xffffff)
                 || n.tail.is_some_and(|t| {
                     !finite(t.x) || !finite(t.y) || t.x.abs() > 10000. || t.y.abs() > 10000.
                 })

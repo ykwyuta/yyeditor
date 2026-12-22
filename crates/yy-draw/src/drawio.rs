@@ -349,7 +349,7 @@ fn label_value(text: &str, markdown: bool) -> (String, u8) {
 fn icon_svg(n: &Node, a: &Asset) -> String {
     let (w, h) = (n.rect.w, n.rect.h);
     let image = label::icon_image_rect(n);
-    let encoded = STANDARD.encode(a.svg.as_bytes());
+    let encoded = STANDARD.encode(crate::tint::icon_svg(n, a).as_bytes());
     format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\" preserveAspectRatio=\"none\"><g transform=\"translate({} {}) scale({} {}) translate({} {})\"><image x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" preserveAspectRatio=\"xMidYMid meet\" href=\"data:image/svg+xml;base64,{encoded}\" xlink:href=\"data:image/svg+xml;base64,{encoded}\"/></g></svg>",
         w / 2.,

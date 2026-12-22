@@ -121,6 +121,7 @@ const FIELDS: &[&str] = &[
     "文字の基準",
     "文字色 #RRGGBB",
     "線の形",
+    "アイコンの色 #RRGGBB（空欄: 元の色）",
 ];
 /// 選択肢から選ぶ欄（角の形・文字の位置・文字の基準・線の形）。
 const CHOICE_FIELDS: [usize; 4] = [9, 11, 12, 14];
@@ -150,7 +151,8 @@ fn field_cell(i: usize) -> (u8, i32) {
         14 => (1, 7),
         8 => (2, 8),
         9 => (0, 9),
-        _ => (1, 9),
+        10 => (1, 9),
+        _ => (2, 10),
     }
 }
 
@@ -432,7 +434,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 with(|a| a.draw_palette_item(item));
                 return LRESULT(1);
             }
-            if [colors::FILL, colors::LINE, colors::TEXT].contains(&(item.CtlID as u16)) {
+            if [colors::FILL, colors::LINE, colors::TEXT, colors::ICON]
+                .contains(&(item.CtlID as u16))
+            {
                 with(|a| a.draw_color_button(item));
                 return LRESULT(1);
             }
@@ -939,7 +943,7 @@ impl App {
                     if column == 2 { 212 } else { 102 },
                 );
                 let choice = CHOICE_FIELDS.contains(&i);
-                let color = matches!(i, 5 | 6 | 13);
+                let color = matches!(i, 5 | 6 | 13 | 15);
                 self.control(w!("STATIC"), label, 0, WINDOW_STYLE(0), (x, y, width, 19))?;
                 let h = self.control(
                     if choice { w!("COMBOBOX") } else { w!("EDIT") },
@@ -955,7 +959,11 @@ impl App {
                     (
                         x,
                         y + 19,
-                        if color { 154 } else { width },
+                        match i {
+                            15 => 96,
+                            _ if color => 154,
+                            _ => width,
+                        },
                         if choice { 220 } else { 23 },
                     ),
                 )?;
@@ -973,9 +981,19 @@ impl App {
                         match i {
                             5 => colors::FILL,
                             6 => colors::LINE,
-                            _ => colors::TEXT,
+                            13 => colors::TEXT,
+                            _ => colors::ICON,
                         },
                         WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32),
+                        (if i == 15 { -124 } else { -66 }, y + 19, 54, 23),
+                    )?;
+                }
+                if i == 15 {
+                    self.control(
+                        w!("BUTTON"),
+                        "元の色",
+                        colors::ICON_RESET,
+                        WS_TABSTOP,
                         (-66, y + 19, 54, 23),
                     )?;
                 }
@@ -993,9 +1011,9 @@ impl App {
                 "適用",
                 APPLY,
                 WS_TABSTOP,
-                (-224, 662, 100, 28),
+                (-224, 707, 100, 28),
             )?;
-            self.control(w!("STATIC"),"Shift: 上下左右に固定\nShift+Tab: 折れ点を追加\nBackspace: 折れ点を戻す\n線の■をドラッグ: 折れる位置を調整\nCtrl+ホイール: ズーム",0,WINDOW_STYLE(0),(-224,698,218,106))?;
+            self.control(w!("STATIC"),"Shift: 上下左右に固定\nShift+Tab: 折れ点を追加\nBackspace: 折れ点を戻す\n線の■をドラッグ: 折れる位置を調整\nCtrl+ホイール: ズーム",0,WINDOW_STYLE(0),(-224,743,218,106))?;
             self.rebuild_palette();
             Ok(())
         }
@@ -1347,6 +1365,7 @@ impl App {
                 ANCHORS[n.text.anchor.index() as usize].1.into(),
                 format!("{:06X}", n.text.color),
                 values[14].clone(),
+                n.icon_color.map(|c| format!("{c:06X}")).unwrap_or_default(),
             ];
             markdown = n.text.markdown;
             text = n.label.clone();
@@ -1397,7 +1416,7 @@ impl App {
         self.property_dirty = false;
         self.updating = false;
         unsafe {
-            for id in [colors::FILL, colors::LINE, colors::TEXT] {
+            for id in [colors::FILL, colors::LINE, colors::TEXT, colors::ICON] {
                 if let Ok(button) = GetDlgItem(Some(self.hwnd), i32::from(id)) {
                     let _ = InvalidateRect(Some(button), None, false);
                 }
@@ -1442,7 +1461,9 @@ impl App {
             .collect();
         for (i, value) in values.iter().enumerate() {
             if changed[i] && i != 8 && !CHOICE_FIELDS.contains(&i) {
-                let valid = if matches!(i, 5 | 6 | 13) {
+                let valid = if i == 15 && value.trim().is_empty() {
+                    true
+                } else if matches!(i, 5 | 6 | 13 | 15) {
                     u32::from_str_radix(value.trim_start_matches('#'), 16)
                         .is_ok_and(|v| v <= 0xffffff)
                 } else {
@@ -1511,6 +1532,11 @@ impl App {
                     && changed[13]
                 {
                     n.text.color = v;
+                }
+                // アイコンの色は空欄なら素材の元の色に戻す
+                if changed[15] && n.shape == Shape::Icon {
+                    n.icon_color =
+                        u32::from_str_radix(values[15].trim().trim_start_matches('#'), 16).ok();
                 }
             }
         }
@@ -2258,8 +2284,12 @@ fn command(hwnd: HWND, id: u16) {
         features::handle(hwnd, id);
         return;
     }
-    if id == colors::FILL || id == colors::LINE || id == colors::TEXT {
+    if [colors::FILL, colors::LINE, colors::TEXT, colors::ICON].contains(&id) {
         colors::choose(hwnd, id);
+        return;
+    }
+    if id == colors::ICON_RESET {
+        with(|a| a.reset_icon_color());
         return;
     }
     if !with(|a| a.apply_properties()).unwrap_or(true) {

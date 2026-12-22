@@ -93,6 +93,8 @@ const COLOR_ITEMS: &[(u16, &str)] = &[
     (super::colors::FILL, "塗りの色…"),
     (super::colors::LINE, "線の色…"),
     (super::colors::TEXT, "文字の色…"),
+    (super::colors::ICON, "アイコンの色…"),
+    (super::colors::ICON_RESET, "アイコンを元の色に戻す"),
 ];
 pub(super) fn context_menu(hwnd: HWND, screen: Point) {
     let target = with(|a| unsafe {

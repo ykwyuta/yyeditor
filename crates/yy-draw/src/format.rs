@@ -108,12 +108,27 @@ pub fn encode(doc: &Document) -> Result<Vec<u8>> {
             data: postcard::to_allocvec(&text_styles).map_err(|e| e.to_string())?,
         });
     }
+    // アイコン画像の色: (ID, 色)
+    let icon_colors: Vec<(Id, u32)> = doc
+        .nodes
+        .iter()
+        .chain(doc.pages.iter().flat_map(|p| &p.nodes))
+        .filter_map(|n| n.icon_color.map(|c| (n.id, c)))
+        .collect();
+    if !icon_colors.is_empty() {
+        chunks.push(Chunk {
+            kind: *b"ICOL",
+            flags: 1,
+            id: 0,
+            data: postcard::to_allocvec(&icon_colors).map_err(|e| e.to_string())?,
+        });
+    }
     for chunk in &doc.extra_chunks {
         if chunk.flags & 1 != 0
             || (chunk.id == 0
                 && matches!(
                     &chunk.kind,
-                    b"DOCS" | b"ASTS" | b"CRNR" | b"GRPS" | b"NSTY" | b"TSTY"
+                    b"DOCS" | b"ASTS" | b"CRNR" | b"GRPS" | b"NSTY" | b"TSTY" | b"ICOL"
                 ))
         {
             return Err("未知の必須チャンクは保存できません".into());
@@ -165,7 +180,9 @@ pub fn encode(doc: &Document) -> Result<Vec<u8>> {
         .iter()
         .chain(doc.pages.iter().flat_map(|p| &p.nodes))
         .any(|n| n.shape.is_extended());
-    let minor: u16 = if !text_styles.is_empty() {
+    let minor: u16 = if !icon_colors.is_empty() {
+        8
+    } else if !text_styles.is_empty() {
         7
     } else if !styles.is_empty() {
         6
@@ -190,7 +207,7 @@ pub fn decode(bytes: &[u8]) -> Result<Document> {
     if bytes.len() < 52 || &bytes[..8] != MAGIC {
         return Err("yydraw 形式ではありません".into());
     }
-    if bytes[8..10] != [1, 0] || u16::from_le_bytes(bytes[10..12].try_into().unwrap()) > 7 {
+    if bytes[8..10] != [1, 0] || u16::from_le_bytes(bytes[10..12].try_into().unwrap()) > 8 {
         return Err("未対応のファイル版です".into());
     }
     let len = u64::from_le_bytes(bytes[12..20].try_into().unwrap());
@@ -224,6 +241,7 @@ fn decode_chunks(body: &[u8]) -> Result<Document> {
     let mut groups = Vec::<(Id, Id)>::new();
     let mut styles_data = Vec::<(Id, u8, Option<Point>)>::new();
     let mut text_data = Vec::<TextEntry>::new();
+    let mut icon_data = Vec::<(Id, u32)>::new();
     let mut extras = vec![];
     let mut ranges = vec![];
     let mut ids = std::collections::HashSet::new();
@@ -260,6 +278,9 @@ fn decode_chunks(body: &[u8]) -> Result<Document> {
             }
             (b"TSTY", 0) => {
                 text_data = postcard::from_bytes(data).map_err(|e| e.to_string())?;
+            }
+            (b"ICOL", 0) => {
+                icon_data = postcard::from_bytes(data).map_err(|e| e.to_string())?;
             }
             _ => {
                 if flags & 1 != 0 {
@@ -377,6 +398,22 @@ fn decode_chunks(body: &[u8]) -> Result<Document> {
     }
     if !texts.is_empty() {
         return Err("文字の書式に対応する図形・線がありません".into());
+    }
+    let mut icons = std::collections::HashMap::new();
+    for (id, color) in icon_data {
+        if color > 0xffffff || icons.insert(id, color).is_some() {
+            return Err("アイコンの色の保存情報が不正です".into());
+        }
+    }
+    for n in doc
+        .nodes
+        .iter_mut()
+        .chain(doc.pages.iter_mut().flat_map(|p| &mut p.nodes))
+    {
+        n.icon_color = icons.remove(&n.id);
+    }
+    if !icons.is_empty() {
+        return Err("アイコンの色に対応する図形がありません".into());
     }
     Ok(doc)
 }
