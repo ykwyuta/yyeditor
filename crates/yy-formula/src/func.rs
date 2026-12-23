@@ -4,7 +4,9 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 
 use crate::criteria::Criterion;
-use crate::eval::{Arg, Context, MAX_ARRAY, arg, compare, eval, map, num, num_cmp, text, zip};
+use crate::eval::{
+    Arg, Context, MAX_ARRAY, Raw, arg, compare, eval, map, num, num_cmp, resolve, text, zip,
+};
 use crate::parse::{Area, Expr, Func, Rounding};
 use crate::{Array, Cell, Error, Val, eq_text, wildcard_match};
 
@@ -26,7 +28,7 @@ pub(crate) fn call(f: &Func, args: &[Expr], cx: &Context<'_>) -> Val {
         Func::Median => median(args, cx),
         Func::Percentile { inc, .. } => percentile(args, cx, *inc),
         Func::Round(mode) => round(args, cx, *mode),
-        Func::If => if_(args, cx),
+        Func::If => if_(args, cx).val(cx),
         Func::Ifs => ifs_(args, cx),
         Func::AndOr(all) => and_or(args, cx, *all),
         Func::Row => row(args, cx),
@@ -41,7 +43,8 @@ pub(crate) fn call(f: &Func, args: &[Expr], cx: &Context<'_>) -> Val {
         Func::LowValue => Val::text(crate::LOW_VALUE),
         Func::HighValue => Val::text(crate::HIGH_VALUE),
         Func::Lib(f) => f.call(args, cx),
-        Func::Unknown(_) => Val::Err(Error::Name),
+        // 参照を返せる形は `eval::resolve` が計算する
+        Func::Range | Func::Spilled | Func::Invoke | Func::Unknown(_) => Val::Err(Error::Name),
     }
 }
 
@@ -116,7 +119,7 @@ fn sum(args: &[Expr], cx: &Context<'_>) -> Val {
     }
     let mut total = 0.0;
     for e in args {
-        let a = arg(e, cx);
+        let a = resolve(e, cx).firsts(cx).arg(cx);
         match &a {
             Arg::V(v) if !matches!(v, Val::Array(_)) => {
                 if matches!(v, Val::Empty) {
@@ -604,12 +607,7 @@ fn row(args: &[Expr], cx: &Context<'_>) -> Val {
             let (sheet, mut area) = match crate::eval::reference(e, cx) {
                 Some(Ok(r)) => r,
                 Some(Err(x)) => return Val::Err(x),
-                None => {
-                    return match eval(e, cx) {
-                        Val::Err(x) => Val::Err(x),
-                        _ => Val::Err(Error::Value),
-                    };
-                }
+                None => return Val::Err(Error::Value),
             };
             if area.r1 == u64::MAX {
                 // 列全体（`A:A`）は使っている行まで
@@ -634,15 +632,15 @@ fn row(args: &[Expr], cx: &Context<'_>) -> Val {
 
 /// `IF(条件, 真の場合, [偽の場合])`: 選んだ方の式だけを計算する。偽の場合を書かなければ `FALSE`、
 /// 空の引数（`IF(A1,,1)`）は 0。条件が配列なら要素ごとに選ぶ（Excel と同じ。1 行・1 列は広げる）。
-fn if_(args: &[Expr], cx: &Context<'_>) -> Val {
+pub(crate) fn if_(args: &[Expr], cx: &Context<'_>) -> Raw {
     if !(2..=3).contains(&args.len()) {
-        return Val::Err(Error::Value);
+        return Raw::err(Error::Value);
     }
-    let branch = |i: usize| -> Val {
+    let branch = |i: usize| -> Raw {
         match args.get(i) {
-            None => Val::Bool(false),
-            Some(Expr::Missing) => Val::Num(0.0),
-            Some(e) => eval(e, cx),
+            None => Raw::V(Val::Bool(false)),
+            Some(Expr::Missing) => Raw::V(Val::Num(0.0)),
+            Some(e) => resolve(e, cx),
         }
     };
     let cond = eval(&args[0], cx);
@@ -650,10 +648,10 @@ fn if_(args: &[Expr], cx: &Context<'_>) -> Val {
         return match truth(&cond) {
             Ok(true) => branch(1),
             Ok(false) => branch(2),
-            Err(e) => Val::Err(e),
+            Err(e) => Raw::err(e),
         };
     };
-    let (t, f) = (branch(1), branch(2));
+    let (t, f) = (branch(1).val(cx), branch(2).val(cx));
     let dims = |v: &Val| match v {
         Val::Array(x) => (x.rows, x.cols),
         _ => (1, 1),
@@ -663,7 +661,7 @@ fn if_(args: &[Expr], cx: &Context<'_>) -> Val {
     let rows = c.rows.max(tr).max(fr);
     let cols = c.cols.max(tc).max(fc);
     if (rows * cols) as u64 > MAX_ARRAY {
-        return Val::Err(Error::Num);
+        return Raw::err(Error::Num);
     }
     // 1 行・1 列は広げ、はみ出た部分は #N/A
     let at = |v: &Val, r: usize, col: usize| -> Val {
@@ -693,7 +691,7 @@ fn if_(args: &[Expr], cx: &Context<'_>) -> Val {
             });
         }
     }
-    Val::Array(Arc::new(Array::new(rows, cols, data)))
+    Raw::V(Val::Array(Arc::new(Array::new(rows, cols, data))))
 }
 
 // ---- ABS・PRODUCT ----------------------------------------------------------------------
@@ -811,9 +809,9 @@ pub(crate) fn ranges(exprs: &[&Expr], cx: &Context<'_>) -> Result<Vec<Range>, Er
     let mut whole_rows = 0u64;
     let mut whole_cols = 0u32;
     for e in exprs {
-        match crate::eval::reference(e, cx) {
-            Some(r) => {
-                let (sheet, area) = r?;
+        match resolve(e, cx) {
+            Raw::V(Val::Err(e)) => return Err(e),
+            Raw::R(sheet, area) => {
                 let (rows, cols) = cx.grid.used(sheet);
                 if area.r1 == u64::MAX {
                     whole_rows = whole_rows.max(rows);
@@ -823,7 +821,7 @@ pub(crate) fn ranges(exprs: &[&Expr], cx: &Context<'_>) -> Result<Vec<Range>, Er
                 }
                 resolved.push(Ok((sheet, area)));
             }
-            None => resolved.push(Err(eval(e, cx))),
+            r => resolved.push(Err(r.val(cx))),
         }
     }
     Ok(resolved

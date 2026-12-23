@@ -1033,6 +1033,7 @@ fn val_input(v: &yy_formula::Val) -> Input<'_> {
     use yy_formula::Val;
     match v {
         Val::Empty | Val::Array(_) => Input::Empty,
+        Val::Lambda(_) => Input::Error,
         Val::Num(x) => Input::Number(*x),
         Val::Text(s) => match yy_formula::figurative(s) {
             Some(b) => Input::Fill(b),

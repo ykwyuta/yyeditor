@@ -285,9 +285,21 @@ type GroupSlot = (u32, Option<Arc<GroupTable>>);
 pub struct Cache {
     /// 範囲の組 → 求められた回数・集計の表
     groups: RefCell<HashMap<GroupKey, GroupSlot>>,
+    /// `LAMBDA` を呼んだ回数
+    calls: std::cell::Cell<u64>,
 }
 
+/// 1 回の再計算で `LAMBDA` を呼べる回数（終わらない計算を止める）。
+const MAX_CALLS: u64 = 20_000_000;
+
 impl Cache {
+    /// `LAMBDA` の呼び出しを数える（多すぎれば `false`）。
+    pub(crate) fn tick(&self) -> bool {
+        let n = self.calls.get() + 1;
+        self.calls.set(n);
+        n <= MAX_CALLS
+    }
+
     /// 集計の表（2 回目に求められたときに作る。1 回目は `None`）。
     pub(crate) fn group(
         &self,

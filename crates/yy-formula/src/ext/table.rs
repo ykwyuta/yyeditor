@@ -1,9 +1,9 @@
 //! 関数の表（名前の順）。
 
 use super::ArgPlace::{Array as A, Outer as O, Range as R, Scalar as S};
-use super::Kind::{Each, EachErr, Raw};
+use super::Kind::{Each, EachErr, Raw, Ref};
 use super::Since::{Old, Xlfn, Xlws};
-use super::{Def, Kind, Since, date, finance, info, lookup, math, stat, text};
+use super::{Def, Kind, Since, date, finance, info, lambda, lookup, math, refs, stat, text};
 use crate::FuncInfo;
 
 /// 関数の 1 行（名前・時期・計算・引数・繰り返し・説明）。
@@ -43,6 +43,19 @@ pub(super) static TABLE: &[Def] = &[
         &["行番号", "列番号", "[参照の型]", "[A1形式]", "[シート名]"],
         None,
         "行・列の番号からセル番地の文字列を作ります（参照の型 1 = $A$1、2 = A$1、3 = $A1、4 = A1）。",
+    ),
+    f(
+        "AGGREGATE",
+        Xlfn,
+        Raw(math::aggregate, &[S, S, A, S]),
+        &[
+            "集計方法",
+            "オプション",
+            "範囲または配列",
+            "[順位・率または範囲2]",
+        ],
+        Some((3, 1)),
+        "エラーや隠れた行を除いて集計します（集計方法 1〜11 は SUBTOTAL と同じ、12 = 中央値、13 = 最頻値、14 = 大きい方から、15 = 小さい方から、16・18 = 百分位数、17・19 = 四分位数。オプション 5 = 隠れた行、6 = エラー、7 = 両方を除く、4 = 除かない。0〜3 は範囲の中の SUBTOTAL・AGGREGATE も除く）。",
     ),
     f(
         "ASC",
@@ -117,6 +130,22 @@ pub(super) static TABLE: &[Def] = &[
         "0 以上の整数を、基数（2〜36）の表記の文字列にします。",
     ),
     f(
+        "BYCOL",
+        Xlfn,
+        Raw(lambda::bycol, &[R]),
+        &["配列", "LAMBDA"],
+        None,
+        "列ごとに LAMBDA を計算し、結果を横に並べます。",
+    ),
+    f(
+        "BYROW",
+        Xlfn,
+        Raw(lambda::byrow, &[R]),
+        &["配列", "LAMBDA"],
+        None,
+        "行ごとに LAMBDA を計算し、結果を縦に並べます。",
+    ),
+    f(
         "CEILING",
         Old,
         Each(math::ceiling),
@@ -138,12 +167,12 @@ pub(super) static TABLE: &[Def] = &[
         Each(text::char_),
         &["数値"],
         None,
-        "文字コードの文字を返します（1〜127 の ASCII と、161〜223 の半角カタカナ）。",
+        "文字コードの文字を返します（1〜255 は 1 バイトの文字、漢字などは JIS コード。日本語版の Excel と同じ）。",
     ),
     f(
         "CHOOSE",
         Old,
-        Raw(lookup::choose, &[S, O]),
+        Ref(lookup::choose, &[S, O]),
         &["番号", "値1", "[値2]"],
         Some((2, 1)),
         "番号の位置の値を返します（選んだ値だけを計算します）。",
@@ -178,7 +207,7 @@ pub(super) static TABLE: &[Def] = &[
         Each(text::code),
         &["文字列"],
         None,
-        "先頭の文字の文字コードを返します（ASCII と半角カタカナ。ほかの文字は UNICODE を使います）。",
+        "先頭の文字の文字コードを返します（漢字などは JIS コード、JIS にない文字は 63。日本語版の Excel と同じ）。",
     ),
     f(
         "COLUMN",
@@ -567,10 +596,18 @@ pub(super) static TABLE: &[Def] = &[
     f(
         "INDEX",
         Old,
-        Raw(lookup::index, &[A, S]),
+        Ref(lookup::index, &[A, S]),
         &["配列", "行番号", "[列番号]", "[領域番号]"],
         None,
         "配列・範囲の、指定した行・列の値を返します（0 なら行・列のすべて）。",
+    ),
+    f(
+        "INDIRECT",
+        Old,
+        Ref(refs::indirect, &[S]),
+        &["参照文字列", "[A1形式]"],
+        None,
+        "文字列の表すセル・範囲・定義された名前の参照を返します（A1形式が FALSE なら R1C1 形式）。",
     ),
     f(
         "INT",
@@ -677,6 +714,14 @@ pub(super) static TABLE: &[Def] = &[
         "奇数なら TRUE を返します。",
     ),
     f(
+        "ISOMITTED",
+        Xlfn,
+        Raw(lambda::isomitted, &[R]),
+        &["引数"],
+        None,
+        "LAMBDA の省略できる引数が省略されたかを調べます。",
+    ),
+    f(
         "ISOWEEKNUM",
         Xlfn,
         Each(date::isoweeknum),
@@ -699,6 +744,14 @@ pub(super) static TABLE: &[Def] = &[
         &["文字列"],
         None,
         "半角の英数字・カタカナ・記号を全角にします（DBCS とも書けます）。",
+    ),
+    f(
+        "LAMBDA",
+        Xlfn,
+        Ref(lambda::lambda, &[R]),
+        &["引数または計算1", "[引数または計算2]"],
+        Some((1, 1)),
+        "引数を受け取って計算する関数を作ります（最後の引数が計算。省略できる引数は [名前]）。LAMBDA(x,x*2)(3) のように呼びます。",
     ),
     f(
         "LARGE",
@@ -749,6 +802,20 @@ pub(super) static TABLE: &[Def] = &[
         "バイト数（全角は 2、半角は 1）を返します。",
     ),
     f(
+        "LET",
+        Xlfn,
+        Ref(lambda::let_, &[R]),
+        &[
+            "名前1",
+            "値1",
+            "計算または名前2",
+            "[値2]",
+            "[計算または名前3]",
+        ],
+        Some((3, 2)),
+        "計算の途中の値に名前を付け、最後の引数の計算の結果を返します。",
+    ),
+    f(
         "LN",
         Old,
         Each(math::ln),
@@ -787,6 +854,22 @@ pub(super) static TABLE: &[Def] = &[
         &["文字列"],
         None,
         "英字を小文字にします。",
+    ),
+    f(
+        "MAKEARRAY",
+        Xlfn,
+        Raw(lambda::makearray, &[S, S, R]),
+        &["行数", "列数", "LAMBDA"],
+        None,
+        "行番号・列番号を受け取る LAMBDA で、指定した大きさの配列を作ります。",
+    ),
+    f(
+        "MAP",
+        Xlfn,
+        Raw(lambda::map, &[R]),
+        &["配列1", "LAMBDAまたは配列2", "[LAMBDAまたは配列3]"],
+        Some((2, 1)),
+        "配列の値を 1 つずつ LAMBDA で計算した配列を返します。",
     ),
     f(
         "MATCH",
@@ -973,6 +1056,14 @@ pub(super) static TABLE: &[Def] = &[
         "0 から遠い方の奇数に切り上げます。",
     ),
     f(
+        "OFFSET",
+        Old,
+        Ref(refs::offset, &[R, S]),
+        &["参照", "行数", "列数", "[高さ]", "[幅]"],
+        None,
+        "参照から指定した行・列だけずらした範囲の参照を返します。",
+    ),
+    f(
         "PERMUT",
         Old,
         Each(math::permut),
@@ -1108,6 +1199,14 @@ pub(super) static TABLE: &[Def] = &[
         "1 期あたりの利率を返します。",
     ),
     f(
+        "REDUCE",
+        Xlfn,
+        Ref(lambda::reduce, &[R]),
+        &["初期値", "配列", "LAMBDA"],
+        None,
+        "配列の値を順に LAMBDA(累計, 値) で計算し、最後の累計を返します。",
+    ),
+    f(
         "REPLACE",
         Old,
         Each(text::replace),
@@ -1154,6 +1253,14 @@ pub(super) static TABLE: &[Def] = &[
         &["既知のy", "既知のx"],
         None,
         "回帰直線の決定係数（相関係数の 2 乗）を返します。",
+    ),
+    f(
+        "SCAN",
+        Xlfn,
+        Raw(lambda::scan, &[R]),
+        &["初期値", "配列", "LAMBDA"],
+        None,
+        "配列の値を順に LAMBDA(累計, 値) で計算し、途中の累計を並べた配列を返します。",
     ),
     f(
         "SEARCH",
@@ -1297,7 +1404,7 @@ pub(super) static TABLE: &[Def] = &[
         Raw(math::subtotal, &[S, R]),
         &["集計方法", "範囲1", "[範囲2]"],
         Some((2, 1)),
-        "集計します（1・101 = 平均、2・102 = 数値の数、3・103 = 空でない数、4・104 = 最大、5・105 = 最小、6・106 = 積、7・107 = 標本標準偏差、8・108 = 標準偏差、9・109 = 合計、10・110 = 標本分散、11・111 = 分散）。範囲の中の SUBTOTAL は数えません。",
+        "集計します（1・101 = 平均、2・102 = 数値の数、3・103 = 空でない数、4・104 = 最大、5・105 = 最小、6・106 = 積、7・107 = 標本標準偏差、8・108 = 標準偏差、9・109 = 合計、10・110 = 標本分散、11・111 = 分散）。絞り込みで隠れた行と、範囲の中の SUBTOTAL・AGGREGATE は数えません。",
     ),
     f(
         "SUMIF",

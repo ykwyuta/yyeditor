@@ -1,11 +1,9 @@
 //! 統計の関数。
 
 use super::{Array, array, done, lift, matrix};
-use crate::eval::{Arg, Context, arg, eval, num, num_cmp};
-use crate::func::{
-    Agg, each_cell_any_order, each_number, ifs, numbers, percentile_of, ranges, sort_numbers,
-};
-use crate::parse::{Area, Expr, Ref};
+use crate::eval::{Arg, Bound, Context, Raw, Scope, arg, eval, num, num_cmp, resolve};
+use crate::func::{Agg, each_cell_any_order, ifs, numbers, percentile_of, ranges, sort_numbers};
+use crate::parse::{Area, Expr};
 use crate::{Cell, Error, Val};
 
 type N = Result<f64, Error>;
@@ -68,33 +66,27 @@ pub(super) fn averageif(args: &[Expr], cx: &Context<'_>) -> Val {
 
 /// `SUMIF`・`AVERAGEIF`: 合計範囲は左上だけを使い、大きさは条件範囲に合わせる。
 fn one_if(args: &[Expr], cx: &Context<'_>, agg: Agg) -> Val {
+    // 範囲は 1 回だけ求めて、名前で渡す
+    let range = resolve(&args[0], cx);
     let target = match args.get(2) {
-        None | Some(Expr::Missing) => args[0].clone(),
-        Some(t) => match (crate::eval::reference(&args[0], cx), source_ref(t, cx)) {
-            (Some(Err(e)), _) => return Val::Err(e),
-            (Some(Ok((_, c))), Some(r)) => Expr::Ref(Ref {
-                sheet: r.sheet.clone(),
-                area: resized(&r.area, &c),
-            }),
-            _ => t.clone(),
+        None | Some(Expr::Missing) => range.clone(),
+        Some(t) => match (&range, resolve(t, cx)) {
+            (Raw::V(Val::Err(e)), _) => return Val::Err(*e),
+            (Raw::R(_, c), Raw::R(s, a)) => Raw::R(s, resized(&a, c)),
+            (_, t) => t,
         },
     };
-    ifs(&[target, args[0].clone(), args[1].clone()], cx, agg)
-}
-
-fn source_ref(e: &Expr, cx: &Context<'_>) -> Option<Ref> {
-    match e {
-        Expr::Ref(r) => Some(r.clone()),
-        Expr::Paren(x) => source_ref(x, cx),
-        Expr::Name(n) => {
-            let (x, _) = cx.named(n)?;
-            match &*x {
-                Expr::Ref(r) => Some(r.clone()),
-                _ => None,
-            }
-        }
-        _ => None,
+    let (r, t): (std::sync::Arc<str>, std::sync::Arc<str>) = ("\u{1}r".into(), "\u{1}t".into());
+    let scope = Scope::push(cx.scope, r.clone(), Bound::Raw(range))
+        .and_then(|s| Scope::push(Some(&s), t.clone(), Bound::Raw(target)));
+    if scope.is_none() {
+        return Val::Err(Error::Num);
     }
+    let cx = Context {
+        scope: scope.as_ref(),
+        ..*cx
+    };
+    ifs(&[Expr::Name(t), Expr::Name(r), args[1].clone()], &cx, agg)
 }
 
 /// `a` の左上から `like` の大きさの範囲。
@@ -284,35 +276,40 @@ over_numbers! {
 
 /// `MODE`: 最も多く現れる値（同じ数なら先に出たもの。重複がなければ `#N/A`）。
 pub(super) fn mode(args: &[Expr], cx: &Context<'_>) -> Val {
+    done(numbers(args, cx).and_then(|v| mode_of(&v)))
+}
+
+pub(super) fn mode_of(v: &[f64]) -> Result<Val, Error> {
     let mut seen: std::collections::HashMap<u64, (u64, usize)> = Default::default();
-    let mut i = 0;
-    if let Err(e) = each_number(args, cx, &mut |x| {
+    for (i, &x) in v.iter().enumerate() {
         let x = if x == 0.0 { 0.0 } else { x };
         seen.entry(x.to_bits()).or_insert((0, i)).0 += 1;
-        i += 1;
-    }) {
-        return Val::Err(e);
     }
     let best = seen
         .into_iter()
         .filter(|(_, (n, _))| *n > 1)
         .max_by_key(|(_, (n, first))| (*n, std::cmp::Reverse(*first)));
     match best {
-        Some((bits, _)) => Val::Num(f64::from_bits(bits)),
-        None => Val::Err(Error::NA),
+        Some((bits, _)) => Ok(Val::Num(f64::from_bits(bits))),
+        None => Err(Error::NA),
     }
 }
 
 fn quartile(args: &[Expr], cx: &Context<'_>, inc: bool) -> Val {
     let go = || {
-        let q = num(&eval(&args[1], cx), cx.sys)?.trunc();
-        let ok = if inc { 0.0..=4.0 } else { 1.0..=3.0 };
-        if !ok.contains(&q) {
-            return Err(Error::Num);
-        }
-        Ok(percentile_of(numbers(&args[..1], cx)?, q / 4.0, inc))
+        let q = num(&eval(&args[1], cx), cx.sys)?;
+        quartile_of(numbers(&args[..1], cx)?, q, inc)
     };
     done(go())
+}
+
+pub(super) fn quartile_of(v: Vec<f64>, q: f64, inc: bool) -> Result<Val, Error> {
+    let q = q.trunc();
+    let ok = if inc { 0.0..=4.0 } else { 1.0..=3.0 };
+    if !ok.contains(&q) {
+        return Err(Error::Num);
+    }
+    Ok(percentile_of(v, q / 4.0, inc))
 }
 
 pub(super) fn quartile_inc(args: &[Expr], cx: &Context<'_>) -> Val {

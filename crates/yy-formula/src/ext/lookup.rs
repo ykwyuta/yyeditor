@@ -3,8 +3,8 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-use super::{array, done, lift, matrix, n, n_or, s};
-use crate::eval::{Arg, Context, MAX_ARRAY, compare, eval, num, reference, value};
+use super::{array, done, lift, matrix, n, n_or, s, to_matrix};
+use crate::eval::{Context, MAX_ARRAY, Raw, compare, eval, num, reference, resolve};
 use crate::func::{Range, binary_search, linear_search, missing, opt_bool, opt_num, ranges};
 use crate::parse::{Area, Expr};
 use crate::{Array, Cell, Error, Val};
@@ -256,22 +256,19 @@ pub(super) fn lookup(args: &[Expr], cx: &Context<'_>) -> Val {
     done(go())
 }
 
-/// `INDEX(配列, 行, [列], [領域])`: 行・列が 0 なら、その列・行のすべて。
-pub(super) fn index(args: &[Expr], cx: &Context<'_>) -> Val {
-    let go = || -> R {
+/// `INDEX(配列, 行, [列], [領域])`: 行・列が 0 なら、その列・行のすべて。範囲から選んだものは参照のまま返す。
+pub(super) fn index(args: &[Expr], cx: &Context<'_>) -> Raw {
+    enum Src {
+        A(usize, Area),
+        V(Arc<Array>),
+    }
+    let go = || -> Result<Raw, Error> {
         if opt_num(args, 3, 1.0, cx)?.trunc() != 1.0 {
             return Err(Error::Ref);
         }
-        enum Src {
-            A(usize, Area),
-            V(Arc<Array>),
-        }
-        let src = match reference(&args[0], cx) {
-            Some(r) => {
-                let (sheet, a) = r?;
-                Src::A(sheet, a)
-            }
-            None => Src::V(matrix(&args[0], cx)?),
+        let src = match resolve(&args[0], cx) {
+            Raw::R(sheet, a) => Src::A(sheet, a),
+            r => Src::V(to_matrix(r.val(cx))?),
         };
         let (rows, cols) = match &src {
             Src::A(_, a) => (
@@ -284,7 +281,7 @@ pub(super) fn index(args: &[Expr], cx: &Context<'_>) -> Val {
         let c = args.get(2).map(|e| eval(e, cx));
         let one_line = c.is_none() && rows == 1;
         let vals = [r, c.unwrap_or(Val::Num(if cols == 1 { 1.0 } else { 0.0 }))];
-        let pick = |v: &[Val]| -> R {
+        let pick = |v: &[Val]| -> Result<Raw, Error> {
             let (mut r, mut c) = (n(v, 0, cx)?.trunc(), n(v, 1, cx)?.trunc());
             if one_line {
                 (r, c) = (1.0, r);
@@ -307,7 +304,7 @@ pub(super) fn index(args: &[Expr], cx: &Context<'_>) -> Val {
                         p.c0 = a.c0 + c as u32 - 1;
                         p.c1 = p.c0;
                     }
-                    value(Arg::R(*sheet, crate::eval::clamp(cx, *sheet, &p)), cx)
+                    Raw::R(*sheet, p)
                 }
                 Src::V(a) => {
                     let rs = if r > 0 {
@@ -326,37 +323,37 @@ pub(super) fn index(args: &[Expr], cx: &Context<'_>) -> Val {
                             data.push(a.get(i, j).clone());
                         }
                     }
-                    array(rs.len(), cs.len(), data)
+                    Raw::V(array(rs.len(), cs.len(), data))
                 }
             })
         };
         if vals.iter().any(|v| matches!(v, Val::Array(_))) {
-            return Ok(lift(&vals, &|v| done(pick(v))));
+            return Ok(Raw::V(lift(&vals, &|v| {
+                pick(v).map_or_else(Val::Err, |r| r.val(cx))
+            })));
         }
         pick(&vals)
     };
-    done(go())
+    go().unwrap_or_else(Raw::err)
 }
 
-pub(super) fn choose(args: &[Expr], cx: &Context<'_>) -> Val {
-    let get = |v: &Val| -> R {
-        let i = num(v, cx.sys)?.trunc();
-        if i < 1.0 || i >= args.len() as f64 {
-            return Err(Error::Value);
-        }
-        Ok(match &args[i as usize] {
-            Expr::Missing => Val::Num(0.0),
-            e => eval(e, cx),
-        })
-    };
+/// `CHOOSE(番号, 値1, …)`: 番号が 1 つなら選んだ値だけを計算する（参照は参照のまま）。
+pub(super) fn choose(args: &[Expr], cx: &Context<'_>) -> Raw {
     let i = eval(&args[0], cx);
     if !matches!(i, Val::Array(_)) {
-        return done(get(&i));
+        return match num(&i, cx.sys).map(f64::trunc) {
+            Ok(i) if i < 1.0 || i >= args.len() as f64 => Raw::err(Error::Value),
+            Ok(i) => match &args[i as usize] {
+                Expr::Missing => Raw::V(Val::Num(0.0)),
+                e => resolve(e, cx),
+            },
+            Err(e) => Raw::err(e),
+        };
     }
     let vals: Vec<Val> = std::iter::once(i)
         .chain(args[1..].iter().map(|e| eval(e, cx)))
         .collect();
-    lift(&vals, &|v| {
+    Raw::V(lift(&vals, &|v| {
         done(num(&v[0], cx.sys).and_then(|i| {
             let i = i.trunc();
             if i < 1.0 || i >= v.len() as f64 {
@@ -364,7 +361,7 @@ pub(super) fn choose(args: &[Expr], cx: &Context<'_>) -> Val {
             }
             Ok(v[i as usize].clone())
         }))
-    })
+    }))
 }
 
 pub(super) fn column(args: &[Expr], cx: &Context<'_>) -> Val {
@@ -384,23 +381,20 @@ pub(super) fn column(args: &[Expr], cx: &Context<'_>) -> Val {
 
 /// 配列の行・列の数（列全体・行全体の参照は Excel の大きさ）。
 fn size(e: &Expr, cx: &Context<'_>) -> Result<(u64, u64), Error> {
-    match reference(e, cx) {
-        Some(r) => {
-            let (_, a) = r?;
-            Ok((
-                if a.r1 == u64::MAX { 1_048_575 } else { a.r1 }.saturating_sub(a.r0) + 1,
-                u64::from(
-                    if a.c1 == u32::MAX {
-                        crate::MAX_COL
-                    } else {
-                        a.c1
-                    }
-                    .saturating_sub(a.c0),
-                ) + 1,
-            ))
-        }
-        None => {
-            let a = matrix(e, cx)?;
+    match resolve(e, cx) {
+        Raw::R(_, a) => Ok((
+            if a.r1 == u64::MAX { 1_048_575 } else { a.r1 }.saturating_sub(a.r0) + 1,
+            u64::from(
+                if a.c1 == u32::MAX {
+                    crate::MAX_COL
+                } else {
+                    a.c1
+                }
+                .saturating_sub(a.c0),
+            ) + 1,
+        )),
+        r => {
+            let a = to_matrix(r.val(cx))?;
             Ok((a.rows as u64, a.cols as u64))
         }
     }
@@ -636,7 +630,7 @@ fn unique_key(v: &Val, out: &mut String) {
         Val::Text(t) => out.push_str(&format!("t{}:{}", t.len(), t.to_lowercase())),
         Val::Bool(b) => out.push_str(if *b { "b1" } else { "b0" }),
         Val::Err(e) => out.push_str(e.text()),
-        Val::Array(_) => {}
+        Val::Array(_) | Val::Lambda(_) => {}
     }
     out.push('\u{0}');
 }
@@ -686,8 +680,9 @@ pub(super) fn sequence(args: &[Expr], cx: &Context<'_>) -> Val {
         if r < 0.0 || c < 0.0 {
             return Err(Error::Value);
         }
+        // シートに入らない大きさ（Excel と同じ `#SPILL!`）
         if r * c > MAX_ARRAY as f64 {
-            return Err(Error::Num);
+            return Err(Error::Spill);
         }
         let data = (0..(r * c) as usize)
             .map(|i| Val::Num(start + step * i as f64))

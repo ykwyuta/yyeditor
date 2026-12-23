@@ -141,6 +141,12 @@ pub enum Func {
     CblMove,
     /// `CBL.HIGH-VALUE()`（COBOL の HIGH-VALUE。項目をすべて X'FF' にする）
     HighValue,
+    /// 参照どうしの `:`（`A1:INDEX(…)`。引数は両端）
+    Range,
+    /// スピルした範囲（`A1#`。引数はセル）
+    Spilled,
+    /// 値を関数として呼ぶ（`LAMBDA(x,x+1)(3)`。始めの引数が関数）
+    Invoke,
     /// 表で持つ関数（[`crate::ext`]）
     Lib(crate::ext::LibFn),
     /// 未登録（`#NAME?`）
@@ -236,10 +242,55 @@ impl Func {
             Func::HighValue => "CBL.HIGH-VALUE",
             Func::Iferror => "IFERROR",
             Func::CblMove => "CBL.MOVE",
+            Func::Range => ":",
+            Func::Spilled => "#",
+            Func::Invoke => "()",
             Func::Lib(f) => f.name(),
             Func::Unknown(n) => n,
         }
     }
+}
+
+/// `LET`・`LAMBDA` の名前の付け方の誤り（Excel が受け付けず、書くとファイルを開けなくなるもの）。
+fn name_error(f: &str, args: &[Expr]) -> Option<&'static str> {
+    let step = match f {
+        "LET" => 2,
+        "LAMBDA" => 1,
+        _ => return None,
+    };
+    if step == 2 && (args.len() < 3 || args.len() % 2 == 0) {
+        return Some("LET は、名前と値の組の後に計算を 1 つ書きます");
+    }
+    let (last, names) = args.split_last()?;
+    if step == 1 && matches!(last, Expr::Missing) {
+        return Some("LAMBDA の最後には計算を書きます");
+    }
+    let mut seen: Vec<&str> = Vec::new();
+    let mut optional = false;
+    for a in names.iter().step_by(step) {
+        let Expr::Name(n) = a else {
+            return Some("引数の名前の書き方が正しくありません");
+        };
+        // `.xlsx` の中での書き方
+        let head = n.get(..6).unwrap_or("");
+        let opt = n.starts_with('[') || head.eq_ignore_ascii_case("_xlop.");
+        let plain = match n.get(6..) {
+            Some(x) if opt && !n.starts_with('[') || head.eq_ignore_ascii_case("_xlpm.") => x,
+            _ => n.trim_matches(['[', ']']),
+        };
+        if plain.is_empty() || plain.contains('.') {
+            return Some("引数の名前に「.」は使えません");
+        }
+        if seen.iter().any(|x| crate::eq_text(x, plain)) {
+            return Some("引数の名前が重なっています");
+        }
+        if optional && !opt {
+            return Some("省略できる引数は最後に書きます");
+        }
+        optional |= opt;
+        seen.push(plain);
+    }
+    None
 }
 
 /// `_XLFN.`・`_XLFN._XLWS.`（`.xlsx` の中で新しい関数に付く接頭辞）を外した名前。
@@ -299,6 +350,7 @@ pub fn parse(src: &str) -> Result<Expr, ParseError> {
         i: 0,
         nest: 0,
         height: 0,
+        locals: Vec::new(),
     };
     p.skip_ws();
     if p.peek() == Some('=') {
@@ -312,6 +364,20 @@ pub fn parse(src: &str) -> Result<Expr, ParseError> {
     Ok(e)
 }
 
+/// 参照だけの文字列を読む（`INDIRECT` 用。前後の空白・`=` も認めない）。
+pub(crate) fn parse_ref(src: &str) -> Option<Ref> {
+    let s: Vec<char> = src.chars().collect();
+    let mut p = Parser {
+        s: &s,
+        i: 0,
+        nest: 0,
+        height: 0,
+        locals: Vec::new(),
+    };
+    let r = p.reference().ok()??;
+    (p.i == s.len()).then_some(r)
+}
+
 /// 入れ子（かっこ・関数・単項の演算子）の深さの上限（Excel の関数の入れ子は 64 まで）。
 const MAX_NEST: usize = 128;
 /// 式の木の高さの上限（`1+1+1+…` の長い連なりも、再帰で処理できる深さに抑える）。
@@ -323,6 +389,8 @@ struct Parser<'a> {
     nest: usize,
     /// 最後に読んだ部分の木の高さ
     height: usize,
+    /// `LET`・`LAMBDA` の名前（呼び出しの大文字・小文字を、書いた名前に合わせる）
+    locals: Vec<Arc<str>>,
 }
 
 impl Parser<'_> {
@@ -487,7 +555,97 @@ impl Parser<'_> {
             return Ok(Expr::At(Box::new(e)));
         }
         self.height = 1;
-        self.primary()
+        let e = self.primary()?;
+        self.postfix(e)
+    }
+
+    /// 値の後ろに続く `(…)`（関数の呼び出し）・`#`・`:`。
+    fn postfix(&mut self, mut e: Expr) -> Result<Expr, ParseError> {
+        loop {
+            match (self.peek(), &e) {
+                (Some('('), Expr::Call(..) | Expr::Paren(_)) => {
+                    self.i += 1;
+                    let h = self.height;
+                    let mut args = vec![e];
+                    args.extend(self.args(false)?);
+                    self.grow(h)?;
+                    e = Expr::Call(Func::Invoke, args);
+                }
+                (Some('#'), Expr::Ref(r))
+                    if r.area.kind == AreaKind::Cell
+                        && !matches!(self.peek_at(1), Some(c) if c.is_alphanumeric()) =>
+                {
+                    self.i += 1;
+                    self.grow(0)?;
+                    e = Expr::Call(Func::Spilled, vec![e]);
+                }
+                (Some(':'), Expr::Ref(_) | Expr::Call(..) | Expr::Name(_) | Expr::Paren(_)) => {
+                    self.i += 1;
+                    let h = self.height;
+                    self.height = 1;
+                    let mut r = self.nested(Self::primary)?;
+                    // 右の端の `(…)`・`#` は先に結び付く
+                    if self.peek() != Some(':') {
+                        r = self.nested(|p| p.postfix(r))?;
+                    }
+                    let ok = match (&e, &r) {
+                        // 3 次元の参照（`Sheet1:Sheet3!A1`）は読めない
+                        (Expr::Name(_), Expr::Ref(x)) => x.sheet.is_none(),
+                        (_, Expr::Ref(_) | Expr::Call(..) | Expr::Name(_) | Expr::Paren(_)) => true,
+                        _ => false,
+                    };
+                    if !ok {
+                        return Err(self.err("参照の書き方が正しくありません"));
+                    }
+                    self.grow(h)?;
+                    e = Expr::Call(Func::Range, vec![e, r]);
+                }
+                _ => return Ok(e),
+            }
+        }
+    }
+
+    /// 関数の引数（`(` の次から `)` まで）。`params` なら `LAMBDA` の省略できる引数の `[y]` も読む。
+    fn args(&mut self, params: bool) -> Result<Vec<Expr>, ParseError> {
+        let mut args = Vec::new();
+        let mut tallest = 1;
+        if !self.eat(')') {
+            loop {
+                self.skip_ws();
+                if matches!(self.peek(), Some(',') | Some(')')) {
+                    args.push(Expr::Missing);
+                } else if params && self.peek() == Some('[') {
+                    let start = self.i;
+                    self.i += 1;
+                    while matches!(self.peek(), Some(c) if c.is_alphanumeric() || matches!(c, '_' | '.'))
+                    {
+                        self.i += 1;
+                    }
+                    if self.i == start + 1 || !self.eat(']') {
+                        return Err(self.err("引数の名前の書き方が正しくありません"));
+                    }
+                    let t: String = self.s[start..self.i].iter().collect();
+                    args.push(Expr::Name(Arc::from(t)));
+                } else {
+                    let e = self.expr()?;
+                    if let Expr::Name(n) = &e {
+                        self.locals.push(n.clone());
+                    }
+                    args.push(e);
+                    tallest = tallest.max(self.height);
+                }
+                if self.eat(',') {
+                    continue;
+                }
+                if self.eat(')') {
+                    break;
+                }
+                return Err(self.err("関数のかっこが閉じていません"));
+            }
+        }
+        self.height = 0;
+        self.grow(tallest)?;
+        Ok(args)
     }
 
     fn primary(&mut self) -> Result<Expr, ParseError> {
@@ -638,28 +796,15 @@ impl Parser<'_> {
             }
         }
         if self.eat('(') {
-            let mut args = Vec::new();
-            let mut tallest = 1;
-            if !self.eat(')') {
-                loop {
-                    self.skip_ws();
-                    if matches!(self.peek(), Some(',') | Some(')')) {
-                        args.push(Expr::Missing);
-                    } else {
-                        args.push(self.expr()?);
-                        tallest = tallest.max(self.height);
-                    }
-                    if self.eat(',') {
-                        continue;
-                    }
-                    if self.eat(')') {
-                        break;
-                    }
-                    return Err(self.err("関数のかっこが閉じていません"));
-                }
+            let up = name.to_ascii_uppercase();
+            let mut args = self.args(plain_name(&up) == "LAMBDA")?;
+            if let Some(m) = name_error(plain_name(&up), &args) {
+                return Err(self.err(m));
             }
-            self.height = 0;
-            self.grow(tallest)?;
+            // `.xlsx` の中での `A1#` の書き方
+            if up == "_XLFN.ANCHORARRAY" && args.len() == 1 {
+                return Ok(Expr::Call(Func::Spilled, args));
+            }
             // `.xlsx` の中での `@x` の書き方
             if name.eq_ignore_ascii_case("_xlfn.SINGLE") && args.len() == 1 {
                 let x = args.remove(0);
@@ -670,7 +815,17 @@ impl Parser<'_> {
                     x => x,
                 })));
             }
-            return Ok(Expr::Call(Func::from_name(&name), args));
+            let f = match Func::from_name(&name) {
+                Func::Unknown(n) => Func::Unknown(
+                    self.locals
+                        .iter()
+                        .find(|l| crate::eq_text(l, &n))
+                        .cloned()
+                        .unwrap_or(n),
+                ),
+                f => f,
+            };
+            return Ok(Expr::Call(f, args));
         }
         match name.to_ascii_uppercase().as_str() {
             "TRUE" => Ok(Expr::Bool(true)),
@@ -699,8 +854,14 @@ impl Parser<'_> {
         let second = if self.peek() == Some(':') {
             self.i += 1;
             match self.part() {
-                Some(p) => Some(p),
-                None => {
+                // `A1:IF(…)`・`A1:INDEX(…)`・`A1:名前` の右は参照ではない（`:` は後で読む）
+                Some(p)
+                    if !matches!(self.peek(), Some(c) if c.is_alphanumeric() || matches!(c, '(' | '_' | '.' | '!'))
+                        && (matches!(p, Part::Cell(..)) || !matches!(first, Part::Cell(..))) =>
+                {
+                    Some(p)
+                }
+                _ => {
                     self.i = save;
                     None
                 }

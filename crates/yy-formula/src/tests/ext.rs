@@ -74,6 +74,9 @@ fn table_is_sorted_and_described() {
         assert!(!f.desc.is_empty(), "{}", f.name);
         // 式に書ける: 名前で引けて、引数が足りないとエラーになる
         assert!(FuncInfo::find(f.name).is_some());
+        if matches!(f.name, "LET" | "LAMBDA") {
+            continue;
+        }
         let e = parse(&format!("={}()", f.name)).unwrap();
         assert!(!matches!(e, Expr::Call(Func::Unknown(_), _)), "{}", f.name);
     }
@@ -521,7 +524,7 @@ fn array_functions() {
                 "=SEQUENCE(2,3,10,5)",
                 m(2, 3, &[10.0, 15.0, 20.0, 25.0, 30.0, 35.0]),
             ),
-            ("=SEQUENCE(9999,9999)", e(Error::Num)),
+            ("=SEQUENCE(9999,9999)", e(Error::Spill)),
             ("=TAKE(A1:A5,-2)", col(&[1.0, 5.0])),
             ("=DROP(A1:A5,3)", col(&[1.0, 5.0])),
             ("=DROP(A1:A5,5)", e(Error::Calc)),
@@ -610,7 +613,8 @@ fn names_clock_and_implicit_intersection() {
                     hour: 6,
                     ..Default::default()
                 }),
-                in_name: false,
+                scope: None,
+                depth: 0,
             },
         )
     };
@@ -618,7 +622,7 @@ fn names_clock_and_implicit_intersection() {
     assert_eq!(at("=SUM(数量)", 0, 0), n(14.0));
     assert_eq!(at("=SUMIF(数量,\">1\",$C$1:$C$5)", 0, 0), n(90.0));
     assert_eq!(at("=@数量", 2, 7), n(4.0));
-    assert_eq!(at("=入れ子", 0, 0), e(Error::Name));
+    assert_eq!(at("=入れ子", 0, 0), n(0.2));
     assert_eq!(at("=知らない名前+1", 0, 0), e(Error::Name));
     assert_eq!(at("=TODAY()", 0, 0), n(46302.0));
     assert_eq!(at("=NOW()", 0, 0), n(46302.25));
@@ -633,9 +637,9 @@ fn keeps_what_it_cannot_read() {
     for s in [
         "=表1[[#This Row],[金額]]*2",
         "=[1]Sheet1!$A$1+1",
-        "=SUM(A1#)",
-        "=LET(x,1,x+1)",
-        "=OFFSET(A1,1,0)",
+        "=SUM(Sheet1:Sheet3!A1)",
+        "=LET(x,1,x+y)",
+        "=FOO(A1,1,0)",
         "=売上高*2",
     ] {
         let e = parse_kept(s);
@@ -676,11 +680,12 @@ fn deep_formulas_do_not_overflow_the_stack() {
                     row: 0,
                     col: 0,
                     now: None,
-                    in_name: false,
+                    scope: None,
+                    depth: 0,
                 },
             );
             let _ = formula_text(&e);
-            let _ = for_file(&from_legacy(shift(&e, 1), &|_| false), true);
+            let _ = for_file(&from_legacy(shift(&e, 1), &|_| false), true, &|_| false);
             let _ = needs_array(&e, &|_| false);
         }
     };

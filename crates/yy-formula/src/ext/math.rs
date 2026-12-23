@@ -4,7 +4,7 @@ use std::cell::Cell as StdCell;
 use std::hash::{BuildHasher, Hasher};
 
 use super::{done, matrix, n, n_or, s};
-use crate::eval::{Context, eval};
+use crate::eval::{Context, Raw, eval};
 use crate::func::{each_number, ranges, round_to, snap15};
 use crate::parse::{Expr, Rounding};
 use crate::{Array, Cell, Error, Val};
@@ -370,49 +370,63 @@ pub(super) fn mmult(args: &[Expr], cx: &Context<'_>) -> Val {
     done(go())
 }
 
-/// `SUBTOTAL(集計方法, 範囲1, …)`: 1〜11 と 101〜111。範囲の中の `SUBTOTAL` の式は数えない。
-pub(super) fn subtotal(args: &[Expr], cx: &Context<'_>) -> Val {
-    let code = match crate::eval::num(&eval(&args[0], cx), cx.sys) {
-        Ok(c) => c.trunc(),
-        Err(e) => return Val::Err(e),
-    };
-    let code = if code > 100.0 { code - 100.0 } else { code } as i64;
-    if !(1..=11).contains(&code) {
-        return Val::Err(Error::Value);
+/// 集計で除くもの。
+struct Skip {
+    /// 絞り込みで隠れた行
+    hidden: bool,
+    /// エラー
+    errors: bool,
+    /// `SUBTOTAL`・`AGGREGATE` の式
+    nested: bool,
+}
+
+#[derive(Default)]
+struct Gathered {
+    nums: Vec<f64>,
+    filled: u64,
+    err: Option<Error>,
+}
+
+impl Gathered {
+    fn add(&mut self, v: Cell<'_>, skip: &Skip) {
+        match v {
+            Cell::Empty => return,
+            Cell::Err(_) if skip.errors => return,
+            Cell::Num(x) => self.nums.push(x),
+            Cell::Err(e) => {
+                self.err.get_or_insert(e);
+            }
+            _ => {}
+        }
+        self.filled += 1;
     }
-    let mut nums = Vec::new();
-    let mut filled = 0u64;
-    let mut err = None;
-    for e in &args[1..] {
-        let (sheet, area) = match crate::eval::arg(e, cx) {
-            crate::eval::Arg::R(s, Some(a)) => (s, a),
-            crate::eval::Arg::R(_, None) => continue,
-            crate::eval::Arg::V(Val::Err(e)) => return Val::Err(e),
-            _ => return Val::Err(Error::Value),
+
+    fn area(&mut self, sheet: usize, a: &crate::Area, skip: &Skip, cx: &Context<'_>) {
+        let Some(area) = crate::eval::clamp(cx, sheet, a) else {
+            return;
         };
         for c in area.c0..=area.c1 {
             cx.grid.scan(sheet, c, area.r0..area.r1 + 1, &mut |r, v| {
-                if matches!(v, Cell::Empty) || cx.grid.is_subtotal(sheet, r, c) {
+                if matches!(v, Cell::Empty)
+                    || (skip.hidden && cx.grid.is_hidden(sheet, r))
+                    || (skip.nested && cx.grid.is_subtotal(sheet, r, c))
+                {
                     return;
                 }
-                filled += 1;
-                match v {
-                    Cell::Num(x) => nums.push(x),
-                    Cell::Err(e) => {
-                        err.get_or_insert(e);
-                    }
-                    _ => {}
-                }
+                self.add(v, skip);
             });
         }
     }
-    match (code, err) {
-        (2, _) => return Val::Num(nums.len() as f64),
-        (3, _) => return Val::Num(filled as f64),
-        (_, Some(e)) => return Val::Err(e),
-        _ => {}
-    }
-    done(
+
+    /// 1〜13 の集計。
+    fn total(self, code: i64) -> R {
+        let nums = self.nums;
+        match (code, self.err) {
+            (2, _) => return Ok(Val::Num(nums.len() as f64)),
+            (3, _) => return Ok(Val::Num(self.filled as f64)),
+            (_, Some(e)) => return Err(e),
+            _ => {}
+        }
         match code {
             1 if nums.is_empty() => Err(Error::Div0),
             1 => Ok(nums.iter().sum::<f64>() / nums.len() as f64),
@@ -424,8 +438,113 @@ pub(super) fn subtotal(args: &[Expr], cx: &Context<'_>) -> Val {
             8 => super::stat::variance(&nums, false).map(f64::sqrt),
             9 => Ok(nums.iter().sum()),
             10 => super::stat::variance(&nums, true),
-            _ => super::stat::variance(&nums, false),
+            11 => super::stat::variance(&nums, false),
+            12 => return Ok(crate::func::percentile_of(nums, 0.5, true)),
+            _ => return super::stat::mode_of(&nums),
         }
-        .map(Val::Num),
-    )
+        .map(Val::Num)
+    }
+}
+
+/// `SUBTOTAL(集計方法, 範囲1, …)`: 1〜11 と 101〜111。絞り込みで隠れた行と、範囲の中の `SUBTOTAL`・
+/// `AGGREGATE` の式は数えない。
+pub(super) fn subtotal(args: &[Expr], cx: &Context<'_>) -> Val {
+    let skip = Skip {
+        hidden: true,
+        errors: false,
+        nested: true,
+    };
+    let go = || -> R {
+        let code = crate::eval::num(&eval(&args[0], cx), cx.sys)?.trunc();
+        let code = if code > 100.0 { code - 100.0 } else { code } as i64;
+        if !(1..=11).contains(&code) {
+            return Err(Error::Value);
+        }
+        let mut all = Gathered::default();
+        for e in &args[1..] {
+            match crate::eval::resolve(e, cx) {
+                Raw::R(s, a) => all.area(s, &a, &skip, cx),
+                // `SUBTOTAL(3,OFFSET(A1,ROW(A1:A9)-1,0))`: 1 つずつ集計して配列にする
+                Raw::Many(r, c, list) if args.len() == 2 => {
+                    let data = list
+                        .into_iter()
+                        .map(|x| {
+                            done(x.and_then(|(s, a)| {
+                                let mut g = Gathered::default();
+                                g.area(s, &a, &skip, cx);
+                                g.total(code)
+                            }))
+                        })
+                        .collect();
+                    return Ok(super::array(r, c, data));
+                }
+                Raw::V(Val::Err(e)) => return Err(e),
+                Raw::V(Val::Array(_)) => return Err(Error::Calc),
+                _ => return Err(Error::Value),
+            }
+        }
+        all.total(code)
+    };
+    done(go())
+}
+
+/// `AGGREGATE(集計方法, オプション, 範囲1, …)`・`AGGREGATE(集計方法, オプション, 配列, 順位・率)`（14〜19）。
+pub(super) fn aggregate(args: &[Expr], cx: &Context<'_>) -> Val {
+    let go = || -> R {
+        let code = crate::eval::num(&eval(&args[0], cx), cx.sys)?.trunc();
+        let opt = crate::eval::num(&eval(&args[1], cx), cx.sys)?.trunc();
+        if !(1.0..=19.0).contains(&code) || !(0.0..=7.0).contains(&opt) {
+            return Err(Error::Value);
+        }
+        let (code, opt) = (code as i64, opt as i64);
+        let skip = Skip {
+            hidden: opt % 2 == 1,
+            errors: matches!(opt, 2 | 3 | 6 | 7),
+            nested: opt < 4,
+        };
+        let mut all = Gathered::default();
+        if code <= 13 {
+            for e in &args[2..] {
+                match crate::eval::resolve(e, cx) {
+                    Raw::R(s, a) => all.area(s, &a, &skip, cx),
+                    Raw::V(Val::Err(e)) => return Err(e),
+                    _ => return Err(Error::Value),
+                }
+            }
+            return all.total(code);
+        }
+        if args.len() != 4 {
+            return Err(Error::Value);
+        }
+        match crate::eval::resolve(&args[2], cx) {
+            Raw::R(s, a) => all.area(s, &a, &skip, cx),
+            r => match r.val(cx) {
+                Val::Array(a) => a.data.iter().for_each(|v| all.add(v.cell(), &skip)),
+                v => all.add(v.cell(), &skip),
+            },
+        }
+        if let Some(e) = all.err {
+            return Err(e);
+        }
+        let mut nums = all.nums;
+        crate::func::sort_numbers(&mut nums);
+        Ok(crate::eval::map(&eval(&args[3], cx), &|k| {
+            done(crate::eval::num(k, cx.sys).and_then(|k| {
+                let n = nums.len();
+                // 順位は切り上げ
+                let rank = k.ceil();
+                let ok = rank >= 1.0 && rank <= n as f64;
+                match code {
+                    14 | 15 if !ok => Err(Error::Num),
+                    14 => Ok(Val::Num(nums[n - rank as usize])),
+                    15 => Ok(Val::Num(nums[rank as usize - 1])),
+                    16 => Ok(crate::func::percentile_of(nums.clone(), k, true)),
+                    17 => super::stat::quartile_of(nums.clone(), k, true),
+                    18 => Ok(crate::func::percentile_of(nums.clone(), k, false)),
+                    _ => super::stat::quartile_of(nums.clone(), k, false),
+                }
+            }))
+        }))
+    };
+    done(go())
 }

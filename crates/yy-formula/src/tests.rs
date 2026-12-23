@@ -42,7 +42,8 @@ impl Mem {
                 row: 0,
                 col: 0,
                 now: None,
-                in_name: false,
+                scope: None,
+                depth: 0,
             },
         )
     }
@@ -81,6 +82,7 @@ fn arr(rows: usize, cols: usize, v: Vec<Val>) -> Val {
 }
 
 mod ext;
+mod refs;
 
 #[test]
 fn parses_and_prints() {
@@ -110,10 +112,6 @@ fn parses_and_prints() {
     assert!(parse("=SUM(1,2").is_err());
     assert!(matches!(
         parse("=FOO(1)"),
-        Ok(Expr::Call(Func::Unknown(_), _))
-    ));
-    assert!(matches!(
-        parse("=OFFSET(A1,1,1)"),
         Ok(Expr::Call(Func::Unknown(_), _))
     ));
 }
@@ -423,7 +421,8 @@ fn indexes_and_batches_match_plain_evaluation() {
                 row: 0,
                 col: 0,
                 now: None,
-                in_name: false,
+                scope: None,
+                depth: 0,
             },
         );
         // まとめた計算は 2 回目から使われるので 2 回ずつ
@@ -439,7 +438,8 @@ fn indexes_and_batches_match_plain_evaluation() {
                     row: 0,
                     col: 0,
                     now: None,
-                    in_name: false,
+                    scope: None,
+                    depth: 0,
                 },
             );
             assert_eq!(quick, plain, "{f}");
@@ -478,7 +478,8 @@ fn shared_rows_match_per_row_evaluation() {
             row: 0,
             col: 0,
             now: None,
-            in_name: false,
+            scope: None,
+            depth: 0,
         };
         let mut got = Vec::new();
         eval_rows(&e, &cx, 250, &mut |i, v| {
@@ -535,7 +536,8 @@ fn shared_lookup_rows_use_the_index() {
             row: 0,
             col: 0,
             now: None,
-            in_name: false,
+            scope: None,
+            depth: 0,
         };
         let mut got = Vec::new();
         eval_rows(&e, &cx, 150, &mut |_, v| got.push(v));
@@ -889,7 +891,8 @@ fn and_or_ifs_and_row() {
         row: 9,
         col: 0,
         now: None,
-        in_name: false,
+        scope: None,
+        depth: 0,
     };
     assert_eq!(eval(&e, &cx), n(102.0));
     assert_eq!(eval(&parse("=ROW()").unwrap(), &cx), n(10.0));

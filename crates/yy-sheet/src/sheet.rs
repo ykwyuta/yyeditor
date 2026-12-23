@@ -1104,6 +1104,18 @@ impl Document {
         Ok(())
     }
 
+    /// 絞り込み・並べ替えの表示を入れ替える（編集として記録しない）。`SUBTOTAL` は計算し直す。
+    pub fn set_view(&mut self, sheet: usize, view: View) {
+        let s = &mut self.book.sheets[sheet];
+        s.view = view;
+        s.formulas.touch_view();
+        if self.defer_recalc {
+            self.recalc_pending |= self.book.sheets.iter().any(|s| !s.formulas.is_empty());
+        } else {
+            crate::formula::recalc(&mut self.book, &self.ctx);
+        }
+    }
+
     /// 任された再計算を引き取る（計算するブックの写し。計算したら [`Document::put_recalc`]）。
     pub fn take_recalc(&mut self) -> Option<Workbook> {
         std::mem::take(&mut self.recalc_pending).then(|| self.book.clone())

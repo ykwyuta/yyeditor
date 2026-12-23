@@ -7,20 +7,23 @@
 mod date;
 mod finance;
 mod info;
+mod lambda;
 mod lookup;
 mod math;
+mod refs;
 mod stat;
 mod table;
 mod text;
 
 use std::sync::Arc;
 
-use crate::eval::{Context, MAX_ARRAY, eval, num};
+use crate::eval::{Context, MAX_ARRAY, Raw as RawVal, eval, num, resolve};
 use crate::parse::Expr;
 use crate::{Array, Error, FuncInfo, Val};
 
 pub(crate) type EachFn = fn(&[Val], &Context<'_>) -> Result<Val, Error>;
 pub(crate) type RawFn = fn(&[Expr], &Context<'_>) -> Val;
+pub(crate) type RefFn = fn(&[Expr], &Context<'_>) -> RawVal;
 
 /// 引数の場所（`.xlsx` の式の変換で使う）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +45,8 @@ pub(crate) enum Kind {
     EachErr(EachFn),
     /// 引数の式を受け取る（引数の場所。足りない分は最後のもの）
     Raw(RawFn, &'static [ArgPlace]),
+    /// 引数の式を受け取り、参照も返せる（`OFFSET`・`INDEX`・`LET` など）
+    Ref(RefFn, &'static [ArgPlace]),
 }
 
 /// 関数が入った時期（ファイルでの接頭辞）。
@@ -77,7 +82,7 @@ impl LibFn {
         &table::TABLE[self.0 as usize]
     }
 
-    pub(crate) fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         self.def().info.name
     }
 
@@ -89,7 +94,7 @@ impl LibFn {
         let d = self.def();
         match &d.kind {
             Kind::Each(_) | Kind::EachErr(_) => ArgPlace::Scalar,
-            Kind::Raw(_, places) => {
+            Kind::Raw(_, places) | Kind::Ref(_, places) => {
                 let i = d.info.param_index(i).unwrap_or(i);
                 *places.get(i).or(places.last()).unwrap_or(&ArgPlace::Range)
             }
@@ -97,21 +102,34 @@ impl LibFn {
     }
 
     pub(crate) fn is_volatile(self) -> bool {
-        matches!(self.name(), "NOW" | "RAND" | "RANDBETWEEN" | "TODAY")
+        matches!(
+            self.name(),
+            "INDIRECT" | "NOW" | "OFFSET" | "RAND" | "RANDBETWEEN" | "TODAY"
+        )
     }
 
     /// 配列を返す（スピルする）関数か。
     pub(crate) fn returns_array(self) -> bool {
         matches!(
             self.name(),
-            "CHOOSECOLS"
+            "BYCOL"
+                | "BYROW"
+                | "CHOOSECOLS"
                 | "CHOOSEROWS"
                 | "DROP"
                 | "EXPAND"
                 | "FILTER"
                 | "FREQUENCY"
                 | "HSTACK"
+                | "INDIRECT"
+                | "LAMBDA"
+                | "LET"
+                | "MAKEARRAY"
+                | "MAP"
                 | "MMULT"
+                | "OFFSET"
+                | "REDUCE"
+                | "SCAN"
                 | "SEQUENCE"
                 | "SORT"
                 | "SORTBY"
@@ -129,7 +147,7 @@ impl LibFn {
     /// 共有式でまとめて計算できるか（要素ごとの関数で、引数の数が正しい）。
     pub(crate) fn vectorizable(self, args: usize) -> bool {
         !self.is_volatile()
-            && !matches!(self.def().kind, Kind::Raw(..))
+            && !matches!(self.def().kind, Kind::Raw(..) | Kind::Ref(..))
             && self.info().accepts(args)
     }
 
@@ -142,7 +160,7 @@ impl LibFn {
         let (f, errors) = match self.def().kind {
             Kind::Each(f) => (f, false),
             Kind::EachErr(f) => (f, true),
-            Kind::Raw(..) => return Val::Err(Error::Value),
+            Kind::Raw(..) | Kind::Ref(..) => return Val::Err(Error::Value),
         };
         if !errors && let Some(Val::Err(e)) = v.iter().find(|x| matches!(x, Val::Err(_))) {
             return Val::Err(*e);
@@ -151,6 +169,17 @@ impl LibFn {
             Ok(Val::Num(n)) => crate::eval::finite(n),
             Ok(v) => v,
             Err(e) => Val::Err(e),
+        }
+    }
+
+    /// 計算する（参照を返せる関数は参照のまま）。
+    pub(crate) fn resolve(self, args: &[Expr], cx: &Context<'_>) -> RawVal {
+        if !self.info().accepts(args.len()) {
+            return RawVal::err(Error::Value);
+        }
+        match self.def().kind {
+            Kind::Ref(f, _) => f(args, cx),
+            _ => RawVal::V(self.call(args, cx)),
         }
     }
 
@@ -164,7 +193,17 @@ impl LibFn {
                 v => v,
             };
         }
-        let vals: Vec<Val> = args.iter().map(|a| eval(a, cx)).collect();
+        if matches!(self.def().kind, Kind::Ref(..)) {
+            return self.resolve(args, cx).val(cx);
+        }
+        // `N`・`T` は参照の配列（`OFFSET(A1,{0;1;2},0)`）も 1 つずつ読む
+        let vals: Vec<Val> = if matches!(self.name(), "N" | "T") {
+            args.iter()
+                .map(|a| resolve(a, cx).firsts(cx).val(cx))
+                .collect()
+        } else {
+            args.iter().map(|a| eval(a, cx)).collect()
+        };
         lift(&vals, &|v| self.call_each(v, cx))
     }
 }
@@ -247,7 +286,11 @@ fn array(rows: usize, cols: usize, mut data: Vec<Val>) -> Val {
 
 /// 引数を配列として読む（1 つの値は 1×1）。
 fn matrix(e: &Expr, cx: &Context<'_>) -> Result<Arc<Array>, Error> {
-    match eval(e, cx) {
+    to_matrix(eval(e, cx))
+}
+
+fn to_matrix(v: Val) -> Result<Arc<Array>, Error> {
+    match v {
         Val::Array(a) => Ok(a),
         Val::Err(e) => Err(e),
         v => Ok(Arc::new(Array::new(1, 1, vec![v]))),

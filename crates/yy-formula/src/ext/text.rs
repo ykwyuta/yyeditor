@@ -4,6 +4,8 @@ use yy_numfmt::format::parsed;
 use yy_numfmt::{FmtValue, general};
 
 use super::{done, lift, matrix, n, n_or, s};
+use yy_encoding::Encoding;
+
 use crate::eval::{Context, eval, num, text as to_text};
 use crate::func::{MAX_TEXT, missing, opt_num, round_to};
 use crate::parse::{Expr, Rounding};
@@ -320,10 +322,34 @@ pub(super) fn numbervalue(v: &[Val], _: &Context<'_>) -> R {
 }
 
 /// `CHAR`: ASCII と半角カタカナ（日本語の Windows の文字コードの 1 バイトの範囲）。
+/// `CHAR`: 1〜255 は 1 バイトの文字、ほかは JIS コード（日本語版の Excel と同じ。33〜152 区は機種依存文字）。
 pub(super) fn char_(v: &[Val], cx: &Context<'_>) -> R {
-    let c = match n(v, 0, cx)?.trunc() {
-        x if (1.0..128.0).contains(&x) => x as u32,
+    let x = n(v, 0, cx)?.trunc();
+    let c = match x {
+        x if (1.0..=128.0).contains(&x) || x == 160.0 || (253.0..=255.0).contains(&x) => x as u32,
         x if (161.0..=223.0).contains(&x) => 0xFF61 + (x as u32 - 161),
+        x if (129.0..=252.0).contains(&x) => 0x20,
+        x if (256.0..65536.0).contains(&x) => {
+            let (hi, lo) = ((x as u32 >> 8) as u8, x as u32 as u8);
+            if !(0x21..=0x98).contains(&hi) || !(0x21..=0x7E).contains(&lo) {
+                return Err(Error::Value);
+            }
+            let row = (hi - 0x21) / 2;
+            let lead = row + if row < 0x1F { 0x81 } else { 0xC1 };
+            let trail = match (hi % 2 == 1, lo) {
+                (true, ..0x60) => lo + 0x1F,
+                (true, _) => lo + 0x20,
+                (false, _) => lo + 0x7E,
+            };
+            // 割り当てのない所は「・」
+            let (t, _) = yy_encoding::decode_all(Encoding::Cp932, &[lead, trail], false);
+            let t = String::from_utf8_lossy(&t);
+            let mut it = t.chars();
+            match (it.next(), it.next()) {
+                (Some(c), None) if c != '\u{FFFD}' => c as u32,
+                _ => 0x30FB,
+            }
+        }
         _ => return Err(Error::Value),
     };
     Ok(Val::text(
@@ -331,13 +357,42 @@ pub(super) fn char_(v: &[Val], cx: &Context<'_>) -> R {
     ))
 }
 
+/// `CODE`: 先頭の文字の番号（[`char_`] の逆。JIS にない文字は 63）。
 pub(super) fn code(v: &[Val], _: &Context<'_>) -> R {
-    let c = s(v, 0)?.chars().next().ok_or(Error::Value)? as u32;
+    let c = s(v, 0)?.chars().next().ok_or(Error::Value)?;
     match c {
-        1..=127 => Ok(Val::Num(f64::from(c))),
-        0xFF61..=0xFF9F => Ok(Val::Num(f64::from(c - 0xFF61 + 161))),
-        _ => Err(Error::Value),
+        '\u{81}'..='\u{9F}' => return Ok(Val::Num(0.0)),
+        '\u{A0}' | '\u{FD}'..='\u{FF}' => return Ok(Val::Num(f64::from(c as u32))),
+        // CP932 の 0xA0・0xFD〜0xFF を表す外字
+        '\u{F8F0}' => return Ok(Val::Num(160.0)),
+        '\u{F8F1}'..='\u{F8F3}' => return Ok(Val::Num(f64::from(c as u32 - 0xF8F1 + 253))),
+        _ => {}
     }
+    let mut buf = [0; 4];
+    let b = yy_encoding::encode_all(
+        Encoding::Cp932,
+        c.encode_utf8(&mut buf).as_bytes(),
+        yy_encoding::EscapeMode::Literal,
+    );
+    Ok(Val::Num(match b.as_deref() {
+        Ok([x]) => f64::from(*x),
+        // 似た文字への置き換え（`¥` → `￥` など）はしない
+        Ok(b @ [lead, trail])
+            if yy_encoding::decode_all(Encoding::Cp932, b, false).0
+                == c.encode_utf8(&mut [0; 4]).as_bytes() =>
+        {
+            let row = lead - if *lead < 0xA0 { 0x81 } else { 0xC1 };
+            let mut hi = u32::from(row) * 2 + 0x21;
+            let lo = if *trail >= 0x9F {
+                hi += 1;
+                trail - 0x7E
+            } else {
+                trail - if *trail > 0x7F { 0x20 } else { 0x1F }
+            };
+            f64::from(hi * 256 + u32::from(lo))
+        }
+        _ => 63.0,
+    }))
 }
 
 pub(super) fn unichar(v: &[Val], cx: &Context<'_>) -> R {
@@ -346,6 +401,10 @@ pub(super) fn unichar(v: &[Val], cx: &Context<'_>) -> R {
         return Err(Error::Value);
     }
     let c = char::from_u32(x as u32).ok_or(Error::NA)?;
+    // 文字に割り当てないと決められた番号
+    if matches!(c, '\u{FDD0}'..='\u{FDEF}') || (c as u32) & 0xFFFE == 0xFFFE {
+        return Err(Error::NA);
+    }
     Ok(Val::text(&c.to_string()))
 }
 

@@ -496,8 +496,13 @@ fn block_rows(cols: u32) -> u64 {
 impl Saver<'_> {
     /// 式を、シートの名前を直してファイルの書き方にする。
     fn text(&self, f: &Formula, array: bool) -> Result<String, yy_formula::FileError> {
+        let known = |n: &str| {
+            let hit = |x: &crate::formula::Name| yy_formula::eq_text(&x.name, n);
+            self.book.names.iter().any(hit)
+                || self.book.sheets.iter().any(|s| s.names.iter().any(hit))
+        };
         if !self.renamed {
-            return yy_formula::for_file(&f.expr, array);
+            return yy_formula::for_file(&f.expr, array, &known);
         }
         let map = |n: &str| {
             self.book
@@ -506,7 +511,7 @@ impl Saver<'_> {
                 .position(|s| yy_formula::eq_text(&s.name, n))
                 .map(|i| self.names[i].clone())
         };
-        yy_formula::for_file(&yy_formula::rename_sheets(&f.expr, &map), array)
+        yy_formula::for_file(&yy_formula::rename_sheets(&f.expr, &map), array, &known)
     }
 
     fn reference(&self, f: &Formula) -> String {

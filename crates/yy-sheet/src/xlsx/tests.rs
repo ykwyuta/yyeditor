@@ -195,7 +195,7 @@ fn reads_formulas_with_saved_values() {
     // 保存されていた値をそのまま見せる（わざと計算と違う値にしてある）
     let mut b = Book::new(
         "<row r=\"1\"><c r=\"A1\"><v>1</v></c><c r=\"B1\"><f>A1+1</f><v>100</v></c>\
-         <c r=\"C1\" t=\"str\"><f>OFFSET(A1,0,0)&amp;\"x\"</f><v>kept</v></c>\
+         <c r=\"C1\" t=\"str\"><f>CUBESETCOUNT(A1)&amp;\"x\"</f><v>kept</v></c>\
          <c r=\"D1\"><f>SUM(表1[金額])</f><v>55</v></c>\
          <c r=\"E1\"><f>[1]Sheet1!$A$1*2</f><v>66</v></c>\
          <c r=\"F1\"><f>_xlfn.XLOOKUP(1,A1:A3,A1:A3)</f><v>1</v></c>\
@@ -220,7 +220,7 @@ fn reads_formulas_with_saved_values() {
     let (l, lost) = round(&ctx, &d.book);
     assert!(lost.is_empty(), "{lost:?}");
     assert_eq!(l.kept, 3);
-    assert_eq!(text_of(&l.book, 0, 0, 2), "=OFFSET(A1,0,0)&\"x\"");
+    assert_eq!(text_of(&l.book, 0, 0, 2), "=CUBESETCOUNT(A1)&\"x\"");
     assert_eq!(text_of(&l.book, 0, 0, 3), "=SUM(表1[金額])");
     assert_eq!(text_of(&l.book, 0, 0, 4), "=[1]Sheet1!$A$1*2");
     assert_eq!(at(&ctx, &l.book, 0, 0, 3), 55.0.into());

@@ -27,10 +27,10 @@ pub use adjust::{Edit, adjust};
 pub use assist::{
     FuncInfo, RefSpan, Typing, area_text, functions, refs_in, sheet_prefix, toggle_abs, typing,
 };
-pub use eval::{Context, eval};
+pub use eval::{Context, Lambda, Scope, eval};
 pub use file::{
-    FileError, evaluable, for_file, from_legacy, has_subtotal, is_volatile, needs_array,
-    parse_file, parse_kept, rename_sheets,
+    FileError, evaluable, for_file, from_legacy, has_lambda, has_subtotal, is_dynamic, is_volatile,
+    names_in, needs_array, parse_file, parse_kept, rename_sheets,
 };
 pub use index::{Cache, ExactIndex};
 pub use parse::{Area, AreaKind, BinOp, Expr, Func, ParseError, Ref, Rounding, parse};
@@ -125,6 +125,8 @@ pub enum Val {
     Err(Error),
     /// 複数の値（スピルする）
     Array(Arc<Array>),
+    /// `LAMBDA`（セルの値としては `#CALC!`）
+    Lambda(Arc<Lambda>),
 }
 
 impl Val {
@@ -151,6 +153,7 @@ impl Val {
             Val::Bool(b) => Cell::Bool(*b),
             Val::Err(e) => Cell::Err(*e),
             Val::Array(a) => a.data.first().map_or(Cell::Empty, |v| v.cell()),
+            Val::Lambda(_) => Cell::Err(Error::Value),
         }
     }
 }
@@ -164,7 +167,13 @@ pub struct Array {
 }
 
 impl Array {
-    pub fn new(rows: usize, cols: usize, data: Vec<Val>) -> Array {
+    /// 配列を作る（`LAMBDA` は配列に入らないので `#CALC!` にする）。
+    pub fn new(rows: usize, cols: usize, mut data: Vec<Val>) -> Array {
+        for v in &mut data {
+            if matches!(v, Val::Lambda(_)) {
+                *v = Val::Err(Error::Calc);
+            }
+        }
         debug_assert_eq!(rows * cols, data.len());
         Array { rows, cols, data }
     }
@@ -219,7 +228,21 @@ pub trait Grid {
         None
     }
 
-    /// セルの式が `SUBTOTAL` か（`SUBTOTAL` の範囲の中の `SUBTOTAL` は数えない）。
+    /// `OFFSET`・`INDIRECT` などで、計算して初めて分かった範囲を読むことを知らせる（計算の順を決める側が
+    /// 使う）。
+    fn reads(&self, _sheet: usize, _area: &Area) {}
+
+    /// 式のセルのスピルした大きさ（`A1#` 用。スピルしていなければ `None`）。
+    fn spill(&self, _sheet: usize, _row: u64, _col: u32) -> Option<(u64, u32)> {
+        None
+    }
+
+    /// 絞り込みで隠れた行か（`SUBTOTAL`・`AGGREGATE` 用）。
+    fn is_hidden(&self, _sheet: usize, _row: u64) -> bool {
+        false
+    }
+
+    /// セルの式が `SUBTOTAL`・`AGGREGATE` か（その範囲の中のこれらの式は数えない）。
     fn is_subtotal(&self, _sheet: usize, _row: u64, _col: u32) -> bool {
         false
     }

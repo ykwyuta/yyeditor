@@ -846,6 +846,7 @@ dependencies = [
 name = "yy-formula"
 version = "0.1.0"
 dependencies = [
+ "yy-encoding",
  "yy-numfmt",
 ]
 

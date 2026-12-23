@@ -84,6 +84,7 @@ pub(super) fn type_(args: &[Expr], cx: &Context<'_>) -> Val {
         Val::Bool(_) => 4.0,
         Val::Err(_) => 16.0,
         Val::Array(_) => 64.0,
+        Val::Lambda(_) => 128.0,
     })
 }
 

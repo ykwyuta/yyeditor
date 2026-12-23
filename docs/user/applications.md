@@ -66,7 +66,7 @@ A spreadsheet application that reads and writes CSV / TSV, Excel `.xlsx`, its na
 
 - **Table editing**: Cell and formula-bar input, IME, multiple sheets, copy and paste, row and column insertion and deletion, undo / redo, fill handles, search and replace, and transposed paste.
 - **Data processing**: Filtering by multiple conditions, sorting by multiple keys, duplicate removal, and column types. Manually entered or pasted ranges can be converted to tables for filtering and sorting.
-- **Formulas**: Arithmetic, cell references, and about 230 Excel-compatible functions for lookup, aggregation, text, dates, statistics, and finance. Supports dynamic-array spills and dependency-based recalculation.
+- **Formulas**: Arithmetic, cell references, and about 240 Excel-compatible functions for lookup, aggregation, text, dates, statistics, and finance. Supports dynamic-array spills and dependency-based recalculation.
 - **Formatting**: Excel-compatible number, date, time, and Japanese-era formats, text colors, fills, bold and italic text, alignment, and borders.
 - **Excel files**: Open, edit, and save `.xlsx`, keeping values, formulas, number formats, basic formatting, defined names, and charts. Items that are not carried over, such as merged cells, conditional formatting, images, and macros, are listed on opening and confirmed before overwriting.
 - **Charts**: Insert column, bar, line, area, pie, doughnut, and scatter charts; move, resize, and change them.

@@ -52,8 +52,19 @@ impl fmt::Display for Expr {
                 };
                 write!(f, "{l}{o}{r}")
             }
+            Expr::Call(crate::Func::Range, args) if args.len() == 2 => {
+                write!(f, "{}:{}", args[0], args[1])
+            }
+            Expr::Call(crate::Func::Spilled, args) if args.len() == 1 => write!(f, "{}#", args[0]),
             Expr::Call(func, args) => {
-                f.write_str(func.name())?;
+                let (func, args) = match (func, args.split_first()) {
+                    (crate::Func::Invoke, Some((x, rest))) => {
+                        write!(f, "{x}")?;
+                        ("", rest)
+                    }
+                    _ => (func.name(), &args[..]),
+                };
+                f.write_str(func)?;
                 f.write_char('(')?;
                 for (i, a) in args.iter().enumerate() {
                     if i > 0 {

@@ -74,6 +74,26 @@ fn multi(a: &Area) -> bool {
     a.r0 != a.r1 || a.c0 != a.c1
 }
 
+/// 複数のセルの参照を返すことがある式（Excel が古い形式の式に `@` を付けるもの）か。
+fn may_spread(e: &Expr) -> bool {
+    let nonzero = |a: Option<&Expr>| matches!(a, Some(Expr::Num(n)) if n.trunc() != 0.0);
+    match e {
+        Expr::Call(Func::Range, _) => true,
+        Expr::Call(Func::Lib(l), args) => match l.name() {
+            "INDIRECT" => true,
+            "OFFSET" => {
+                args.len() > 3 || !matches!(args.first(), Some(Expr::Ref(r)) if !multi(&r.area))
+            }
+            "INDEX" => {
+                let line = matches!(args.first(), Some(Expr::Ref(r)) if r.area.r0 == r.area.r1 || r.area.c0 == r.area.c1);
+                !(nonzero(args.get(1)) && (nonzero(args.get(2)) || (args.len() < 3 && line)))
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 /// 子の式を場所とともに渡す。
 fn children(e: &Expr, place: Place, f: &mut dyn FnMut(&Expr, Place)) {
     let inner = if place == Place::Array {
@@ -106,6 +126,11 @@ pub fn needs_array(e: &Expr, is_range: &dyn Fn(&str) -> bool) -> bool {
         match e {
             Expr::Ref(r) => return place == Place::Scalar && multi(&r.area),
             Expr::Name(n) => return place == Place::Scalar && is_range(n),
+            e if place == Place::Scalar && may_spread(e) => return true,
+            Expr::Call(Func::Spilled, _) => return place == Place::Scalar,
+            // ふつうの式では、Excel が `OFFSET(A1,@{0;1},0)` のように `@` を付ける
+            Expr::Array(_) => return place == Place::Scalar,
+            Expr::Call(Func::Invoke | Func::Unknown(_), _) => return true,
             Expr::Call(Func::Row, args)
                 if args
                     .iter()
@@ -116,7 +141,7 @@ pub fn needs_array(e: &Expr, is_range: &dyn Fn(&str) -> bool) -> bool {
             // `IFS`・`SWITCH` は、配列の式にしないと Excel が `@` を付ける
             Expr::Call(Func::Textsplit | Func::Ifs, _) => return true,
             Expr::Call(Func::Lib(l), args)
-                if l.returns_array()
+                if (l.returns_array() && !matches!(l.name(), "INDIRECT" | "OFFSET"))
                     || l.name() == "SWITCH"
                     || (matches!(l.name(), "COLUMN")
                         && args
@@ -151,6 +176,9 @@ pub fn from_legacy(e: Expr, is_range: &dyn Fn(&str) -> bool) -> Expr {
             Expr::Name(n) if place == Place::Scalar && is_range(&n) => {
                 Expr::At(Box::new(Expr::Name(n)))
             }
+            e if place == Place::Scalar && may_spread(&e) => {
+                Expr::At(Box::new(go(e, Place::Range, is_range)))
+            }
             Expr::Neg(x) => Expr::Neg(sub(x, inner)),
             Expr::Plus(x) => Expr::Plus(sub(x, inner)),
             Expr::Percent(x) => Expr::Percent(sub(x, inner)),
@@ -160,7 +188,14 @@ pub fn from_legacy(e: Expr, is_range: &dyn Fn(&str) -> bool) -> Expr {
                 let args = args
                     .into_iter()
                     .enumerate()
-                    .map(|(i, a)| go(a, place_of(&f, i, place), is_range))
+                    .map(|(i, a)| match (&f, place_of(&f, i, place)) {
+                        (Func::Lib(l), Place::Scalar)
+                            if l.name() == "OFFSET" && matches!(a, Expr::Array(_)) =>
+                        {
+                            Expr::At(Box::new(a))
+                        }
+                        (_, p) => go(a, p, is_range),
+                    })
                     .collect();
                 Expr::Call(f, args)
             }
@@ -190,6 +225,21 @@ pub fn parse_kept(s: &str) -> Expr {
     })
 }
 
+/// 接頭辞（大文字・小文字を区別しない）を外した名前。
+fn strip<'a>(n: &'a str, prefix: &str) -> Option<&'a str> {
+    n.get(..prefix.len())
+        .filter(|p| p.eq_ignore_ascii_case(prefix))
+        .map(|_| &n[prefix.len()..])
+        .filter(|x| !x.is_empty())
+}
+
+/// `LET`・`LAMBDA` の名前（`_xlpm.x`）・関数の値（`_xleta.SUM`）の、画面での名前。
+fn local(n: &str) -> Option<Arc<str>> {
+    strip(n, "_xlpm.")
+        .or_else(|| strip(n, "_xleta."))
+        .map(Arc::from)
+}
+
 /// Excel のファイルの式を読む（`=` なし）。日本語版の Excel で名前の違う関数（ファイルの中の `DOLLAR` は
 /// 日本語版の `YEN`、`USDOLLAR` は `DOLLAR`）を、画面での名前にする。
 pub fn parse_file(s: &str) -> Expr {
@@ -208,24 +258,135 @@ pub fn parse_file(s: &str) -> Expr {
                     n if n.eq_ignore_ascii_case("USDOLLAR") => Func::from_name("DOLLAR"),
                     _ => f,
                 };
+                let f = match f {
+                    Func::Unknown(n) => Func::Unknown(local(&n).unwrap_or(n)),
+                    f => f,
+                };
                 Expr::Call(f, args.into_iter().map(go).collect())
             }
+            Expr::Name(n) => Expr::Name(match strip(&n, "_xlop.") {
+                Some(x) => format!("[{x}]").into(),
+                None => local(&n).unwrap_or(n),
+            }),
             e => e,
         }
     }
     go(parse_kept(&format!("={}", s.trim())))
 }
 
+/// 式の部分を、そこで見える `LET`・`LAMBDA` の名前とともに渡す（名前を付ける所は渡さない）。
+fn walk(e: &Expr, locals: &mut Vec<Arc<str>>, f: &mut dyn FnMut(&Expr, &[Arc<str>])) {
+    f(e, locals);
+    match e {
+        Expr::Neg(x) | Expr::Plus(x) | Expr::Percent(x) | Expr::Paren(x) | Expr::At(x) => {
+            walk(x, locals, f)
+        }
+        Expr::Bin(_, l, r) => {
+            walk(l, locals, f);
+            walk(r, locals, f);
+        }
+        Expr::Call(func, args) => {
+            let depth = locals.len();
+            for (i, a) in args.iter().enumerate() {
+                match declared(func, args, i) {
+                    // `LET` の値からは、その名前はまだ見えない
+                    Some(Declared::Let(n)) => {
+                        if let Some(v) = args.get(i + 1) {
+                            walk(v, locals, f);
+                        }
+                        locals.push(n);
+                    }
+                    Some(Declared::Param(n, _)) => locals.push(n),
+                    None if i > 0
+                        && matches!(declared(func, args, i - 1), Some(Declared::Let(_))) => {}
+                    None => walk(a, locals, f),
+                }
+            }
+            locals.truncate(depth);
+        }
+        _ => {}
+    }
+}
+
+/// 名前を付ける引数。
+enum Declared {
+    Let(Arc<str>),
+    /// `LAMBDA` の引数（省略できるか）
+    Param(Arc<str>, bool),
+}
+
+/// `i` 番目の引数が `LET`・`LAMBDA` の名前を付ける所なら、その名前。
+fn declared(f: &Func, args: &[Expr], i: usize) -> Option<Declared> {
+    let (Func::Lib(l), Some(Expr::Name(n))) = (f, args.get(i)) else {
+        return None;
+    };
+    if i + 1 >= args.len() {
+        return None;
+    }
+    match l.name() {
+        "LET" if i % 2 == 0 => Some(Declared::Let(n.clone())),
+        "LAMBDA" => Some(
+            match n.strip_prefix('[').and_then(|x| x.strip_suffix(']')) {
+                Some(x) => Declared::Param(x.into(), true),
+                None => Declared::Param(n.clone(), false),
+            },
+        ),
+        _ => None,
+    }
+}
+
+fn is_local(locals: &[Arc<str>], n: &str) -> bool {
+    locals.iter().any(|l| crate::eq_text(l, n))
+}
+
+/// 名前が組み込みの関数か（`BYROW(A1:B3,SUM)` の `SUM`）。
+fn is_function(n: &str) -> bool {
+    !matches!(Func::from_name(n), Func::Unknown(_))
+}
+
 /// 計算できる式か（未対応の関数・解釈できない部分・`known` でない名前を含まない）。
 pub fn evaluable(e: &Expr, known: &dyn Fn(&str) -> bool) -> bool {
-    !any(e, &|x| match x {
-        Expr::Call(Func::Unknown(_), _) | Expr::Opaque(_) => true,
-        Expr::Name(n) => !known(n),
+    let mut ok = true;
+    walk(e, &mut Vec::new(), &mut |x, locals| {
+        ok &= match x {
+            Expr::Call(Func::Unknown(n), _) => is_local(locals, n) || known(n),
+            Expr::Name(n) => is_local(locals, n) || known(n) || is_function(n),
+            Expr::Opaque(_) => false,
+            _ => true,
+        }
+    });
+    ok
+}
+
+/// 式の中の名前（定義された名前かもしれないもの）を渡す。
+pub fn names_in(e: &Expr, f: &mut dyn FnMut(&str)) {
+    walk(e, &mut Vec::new(), &mut |x, locals| {
+        if let Expr::Name(n) | Expr::Call(Func::Unknown(n), _) = x
+            && !is_local(locals, n)
+        {
+            f(n);
+        }
+    });
+}
+
+/// 参照先が計算するまで分からない式（`OFFSET`・`INDIRECT`・`A1:INDEX(…)`・`A1#`）を含むか。
+pub fn is_dynamic(e: &Expr) -> bool {
+    any(e, &|x| match x {
+        Expr::Call(Func::Range | Func::Spilled, _) => true,
+        Expr::Call(Func::Lib(l), _) => matches!(l.name(), "INDIRECT" | "OFFSET"),
         _ => false,
     })
 }
 
-/// 計算のたびに値が変わる式（`TODAY`・`NOW`・`RAND`・`RANDBETWEEN` を含む）か。
+/// `LAMBDA` を含むか（再帰が深くなり得る）。
+pub fn has_lambda(e: &Expr) -> bool {
+    any(
+        e,
+        &|x| matches!(x, Expr::Call(Func::Lib(l), _) if l.name() == "LAMBDA"),
+    )
+}
+
+/// 計算のたびに値が変わる式（`TODAY`・`NOW`・`RAND`・`OFFSET`・`INDIRECT` などを含む）か。
 pub fn is_volatile(e: &Expr) -> bool {
     any(
         e,
@@ -233,11 +394,11 @@ pub fn is_volatile(e: &Expr) -> bool {
     )
 }
 
-/// 式が `SUBTOTAL` を含むか。
+/// 式が `SUBTOTAL`・`AGGREGATE` を含むか。
 pub fn has_subtotal(e: &Expr) -> bool {
     any(
         e,
-        &|x| matches!(x, Expr::Call(Func::Lib(l), _) if l.name() == "SUBTOTAL"),
+        &|x| matches!(x, Expr::Call(Func::Lib(l), _) if matches!(l.name(), "SUBTOTAL" | "AGGREGATE")),
     )
 }
 
@@ -297,10 +458,16 @@ fn file_name(f: &Func) -> String {
     format!("{prefix}{name}")
 }
 
-/// Excel のファイルに書く式の文字列（`=` なし）。`array` は配列の式として書くか。
-pub fn for_file(e: &Expr, array: bool) -> Result<String, FileError> {
-    fn go(e: &Expr, array: bool, depth: usize) -> Result<Expr, FileError> {
-        let sub = |x: &Expr| go(x, array, depth).map(Box::new);
+/// Excel のファイルに書く式の文字列（`=` なし）。`array` は配列の式として書くか、`known` は定義された名前か。
+pub fn for_file(e: &Expr, array: bool, known: &dyn Fn(&str) -> bool) -> Result<String, FileError> {
+    fn go(
+        e: &Expr,
+        array: bool,
+        depth: usize,
+        locals: &mut Vec<Arc<str>>,
+        known: &dyn Fn(&str) -> bool,
+    ) -> Result<Expr, FileError> {
+        let mut sub = |x: &Expr| go(x, array, depth, locals, known).map(Box::new);
         Ok(match e {
             Expr::Ref(r) => {
                 let a = &r.area;
@@ -321,6 +488,10 @@ pub fn for_file(e: &Expr, array: bool) -> Result<String, FileError> {
                 Expr::Call(Func::Unknown("_xlfn.SINGLE".into()), vec![*sub(x)?])
             }
             Expr::At(x) => *sub(x)?,
+            Expr::Name(n) if is_local(locals, n) => Expr::Name(format!("_xlpm.{n}").into()),
+            Expr::Name(n) if is_function(n) && !known(n) => {
+                Expr::Name(format!("_xleta.{}", n.to_ascii_uppercase()).into())
+            }
             Expr::Call(f, args) => {
                 if matches!(f, Func::LowValue | Func::HighValue | Func::CblMove) {
                     return Err(FileError::Cobol);
@@ -331,12 +502,37 @@ pub fn for_file(e: &Expr, array: bool) -> Result<String, FileError> {
                 {
                     return Err(FileError::Limit);
                 }
-                let args = args
-                    .iter()
-                    .map(|a| go(a, array, depth + 1))
-                    .collect::<Result<_, _>>()?;
+                let outer = locals.len();
+                let mut out = Vec::with_capacity(args.len());
+                let mut pending = None;
+                for (i, a) in args.iter().enumerate() {
+                    out.push(match declared(f, args, i) {
+                        Some(Declared::Let(n)) => {
+                            let x = Expr::Name(format!("_xlpm.{n}").into());
+                            pending = Some(n);
+                            x
+                        }
+                        Some(Declared::Param(n, optional)) => {
+                            let p = if optional { "_xlop" } else { "_xlpm" };
+                            let x = Expr::Name(format!("{p}.{n}").into());
+                            locals.push(n);
+                            x
+                        }
+                        None => {
+                            let x = go(a, array, depth + 1, locals, known)?;
+                            locals.extend(pending.take());
+                            x
+                        }
+                    });
+                }
+                locals.truncate(outer);
+                let args = out;
                 let f = match f {
-                    Func::Unknown(_) => f.clone(),
+                    Func::Unknown(n) if is_local(locals, n) => {
+                        Func::Unknown(format!("_xlpm.{n}").into())
+                    }
+                    Func::Spilled => Func::Unknown("_xlfn.ANCHORARRAY".into()),
+                    Func::Unknown(_) | Func::Range | Func::Invoke => f.clone(),
                     f => Func::Unknown(file_name(f).into()),
                 };
                 Expr::Call(f, args)
@@ -344,7 +540,7 @@ pub fn for_file(e: &Expr, array: bool) -> Result<String, FileError> {
             e => e.clone(),
         })
     }
-    let s = go(e, array, 0)?.to_string();
+    let s = go(e, array, 0, &mut Vec::new(), known)?.to_string();
     if s.encode_utf16().count() > 8192 {
         return Err(FileError::Limit);
     }
@@ -406,7 +602,7 @@ mod tests {
 
     #[test]
     fn writes_file_names() {
-        let f = |s: &str, a| for_file(&parse(s).unwrap(), a);
+        let f = |s: &str, a| for_file(&parse(s).unwrap(), a, &|_| false);
         assert_eq!(
             f("=XLOOKUP(A1,B:B,C:C)+SUM(1)", false).unwrap(),
             "_xlfn.XLOOKUP(A1,B:B,C:C)+SUM(1)"
@@ -431,7 +627,11 @@ mod tests {
         // 読み直すと同じ式
         for s in ["=@A1:A3*2", "=@(A1:A3+1)", "=UNIQUE(A1:A3)", "=FOO.BAR(1)"] {
             let e = parse(s).unwrap();
-            assert_eq!(parse(&for_file(&e, true).unwrap()).unwrap(), e, "{s}");
+            assert_eq!(
+                parse(&for_file(&e, true, &|_| false).unwrap()).unwrap(),
+                e,
+                "{s}"
+            );
         }
     }
 }

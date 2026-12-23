@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use yy_numfmt::{DateSystem, Parsed};
 
-use crate::parse::{Area, BinOp, Expr};
+use crate::parse::{Area, AreaKind, BinOp, Expr, Func};
 use crate::{Array, Cell, Error, Grid, Val, cmp_text, func};
 
 /// 1 つの配列（スピル）の大きさの上限（セルの数）。
@@ -32,8 +32,239 @@ pub struct Context<'a> {
     pub col: u32,
     /// 今の日時（1 回の再計算の間は同じ。`TODAY`・`NOW` 用。なければ `#VALUE!`）
     pub now: Option<yy_numfmt::DateTime>,
-    /// 定義された名前の中身を評価しているか（名前の中の名前は使えない）
-    pub in_name: bool,
+    /// `LET`・`LAMBDA` の名前
+    pub scope: Option<&'a Arc<Scope>>,
+    /// 名前・`LAMBDA` を通した深さ（式の高さの合計。[`MAX_DEPTH`] まで）
+    pub depth: u32,
+}
+
+/// 名前・`LAMBDA` の呼び出しの深さ（通した式の高さの合計）の上限。
+pub(crate) const MAX_DEPTH: u32 = 40_000;
+
+/// 参照も含む値（`OFFSET`・`INDEX` などの結果。範囲は使っている範囲に縮める前）。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Raw {
+    V(Val),
+    R(usize, Area),
+    /// 参照の配列（`OFFSET(A1,{0;1;2},0)`。行・列の数）
+    Many(usize, usize, Vec<Result<(usize, Area), Error>>),
+}
+
+impl Raw {
+    pub(crate) fn err(e: Error) -> Raw {
+        Raw::V(Val::Err(e))
+    }
+
+    pub(crate) fn arg(self, cx: &Context<'_>) -> Arg {
+        match self {
+            Raw::V(v) => Arg::V(v),
+            Raw::R(s, a) => Arg::R(s, clamp(cx, s, &a)),
+            // 1 つずつの範囲として受け取る関数（`SUBTOTAL`・`N` など）のほかでは使えない
+            Raw::Many(r, c, _) => Arg::V(Val::Array(Arc::new(Array::new(
+                r,
+                c,
+                vec![Val::Err(Error::Value); r * c],
+            )))),
+        }
+    }
+
+    pub(crate) fn val(self, cx: &Context<'_>) -> Val {
+        value(self.arg(cx), cx)
+    }
+
+    /// 参照の配列なら、それぞれの左上のセルの値の配列にする（`N`・`T`・`SUM`）。
+    pub(crate) fn firsts(self, cx: &Context<'_>) -> Raw {
+        match self {
+            Raw::Many(r, c, list) => {
+                let data = list
+                    .into_iter()
+                    .map(|x| match x {
+                        Ok((s, a)) => cx.grid.get(s, a.r0, a.c0),
+                        Err(e) => Val::Err(e),
+                    })
+                    .collect();
+                Raw::V(Val::Array(Arc::new(Array::new(r, c, data))))
+            }
+            x => x,
+        }
+    }
+}
+
+/// `LET`・`LAMBDA` の名前（内側から外側へつながる）。
+#[derive(Debug, PartialEq)]
+pub struct Scope {
+    pub(crate) name: Arc<str>,
+    pub(crate) val: Bound,
+    next: Option<Arc<Scope>>,
+    /// つながりと、値が持つ `LAMBDA` の入れ子の深さ（解放の再帰を抑える）
+    nest: u32,
+}
+
+/// 名前の値。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Bound {
+    Raw(Raw),
+    /// 省略した引数（`ISOMITTED`）
+    Omitted,
+}
+
+/// `LAMBDA` の値。
+#[derive(Debug, PartialEq)]
+pub struct Lambda {
+    pub(crate) params: Vec<Param>,
+    pub(crate) body: Body,
+    scope: Option<Arc<Scope>>,
+    offset: i64,
+    height: u32,
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct Param {
+    pub(crate) name: Arc<str>,
+    pub(crate) optional: bool,
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum Body {
+    Expr(Expr),
+    /// 組み込みの関数（`BYROW(A1:B3,SUM)`）
+    Func(crate::Func),
+}
+
+impl Scope {
+    /// 名前を足す（つながりが深すぎれば `None`）。
+    pub(crate) fn push(
+        next: Option<&Arc<Scope>>,
+        name: Arc<str>,
+        val: Bound,
+    ) -> Option<Arc<Scope>> {
+        let inner = match &val {
+            Bound::Raw(Raw::V(Val::Lambda(l))) => l.scope.as_ref().map_or(0, |s| s.nest),
+            _ => 0,
+        };
+        let nest = inner.max(next.map_or(0, |s| s.nest)) + 1;
+        (nest <= 2000).then(|| {
+            Arc::new(Scope {
+                name,
+                val,
+                next: next.cloned(),
+                nest,
+            })
+        })
+    }
+
+    pub(crate) fn find<'s>(mut at: Option<&'s Arc<Scope>>, name: &str) -> Option<&'s Bound> {
+        while let Some(s) = at {
+            if crate::eq_text(&s.name, name) {
+                return Some(&s.val);
+            }
+            at = s.next.as_ref();
+        }
+        None
+    }
+}
+
+impl Lambda {
+    pub(crate) fn new(params: Vec<Param>, body: Expr, cx: &Context<'_>) -> Lambda {
+        let height = height(&body);
+        Lambda {
+            params,
+            body: Body::Expr(body),
+            scope: cx.scope.cloned(),
+            offset: cx.offset,
+            height,
+        }
+    }
+
+    fn builtin(f: crate::Func) -> Lambda {
+        Lambda {
+            params: Vec::new(),
+            body: Body::Func(f),
+            scope: None,
+            offset: 0,
+            height: 2,
+        }
+    }
+
+    /// 引数の数が合うか。
+    pub(crate) fn accepts(&self, n: usize) -> bool {
+        match &self.body {
+            Body::Func(f) => crate::FuncInfo::find(f.name()).is_none_or(|i| i.accepts(n)),
+            Body::Expr(_) => {
+                n <= self.params.len() && self.params.iter().skip(n).all(|p| p.optional)
+            }
+        }
+    }
+
+    pub(crate) fn invoke(&self, args: Vec<Bound>, cx: &Context<'_>) -> Raw {
+        let depth = cx.depth + self.height + 2;
+        if depth > MAX_DEPTH || cx.cache.is_some_and(|c| !c.tick()) {
+            return Raw::err(Error::Num);
+        }
+        let mut scope = self.scope.clone();
+        let mut push = |name: Arc<str>, v: Bound| match Scope::push(scope.as_ref(), name, v) {
+            Some(s) => {
+                scope = Some(s);
+                true
+            }
+            None => false,
+        };
+        let call;
+        let body = match &self.body {
+            Body::Expr(e) => {
+                if args.len() > self.params.len() {
+                    return Raw::err(Error::Value);
+                }
+                let mut args = args.into_iter();
+                for p in &self.params {
+                    let v = match args.next() {
+                        Some(Bound::Omitted) if !p.optional => Bound::Raw(Raw::V(Val::Empty)),
+                        Some(v) => v,
+                        None if p.optional => Bound::Omitted,
+                        None => return Raw::err(Error::Value),
+                    };
+                    if !push(p.name.clone(), v) {
+                        return Raw::err(Error::Num);
+                    }
+                }
+                e
+            }
+            Body::Func(f) => {
+                if crate::FuncInfo::find(f.name()).is_some_and(|i| !i.accepts(args.len())) {
+                    return Raw::err(Error::Value);
+                }
+                let names: Vec<Arc<str>> = (0..args.len())
+                    .map(|i| Arc::from(format!("\u{1}{i}")))
+                    .collect();
+                for (n, v) in names.iter().zip(args) {
+                    if !push(n.clone(), v) {
+                        return Raw::err(Error::Num);
+                    }
+                }
+                call = Expr::Call(f.clone(), names.into_iter().map(Expr::Name).collect());
+                &call
+            }
+        };
+        resolve(
+            body,
+            &Context {
+                scope: scope.as_ref(),
+                depth,
+                offset: self.offset,
+                ..*cx
+            },
+        )
+    }
+}
+
+/// 式の木の高さ。
+fn height(e: &Expr) -> u32 {
+    1 + match e {
+        Expr::Neg(x) | Expr::Plus(x) | Expr::Percent(x) | Expr::Paren(x) | Expr::At(x) => height(x),
+        Expr::Bin(_, l, r) => height(l).max(height(r)),
+        Expr::Call(_, args) => args.iter().map(height).max().unwrap_or(0),
+        _ => 0,
+    }
 }
 
 /// 引数（参照は値にせずに渡す。`SUMIFS` などは列を直接読む）。
@@ -68,32 +299,147 @@ pub(crate) fn clamp(cx: &Context<'_>, sheet: usize, a: &Area) -> Option<Area> {
 }
 
 pub(crate) fn arg(e: &Expr, cx: &Context<'_>) -> Arg {
+    resolve(e, cx).arg(cx)
+}
+
+/// 式を評価する（参照は参照のまま）。
+pub(crate) fn resolve(e: &Expr, cx: &Context<'_>) -> Raw {
+    let at = |r: Result<(usize, Area), Error>| match r {
+        Ok((s, a)) => Raw::R(s, a),
+        Err(e) => Raw::err(e),
+    };
     match e {
-        Expr::Ref(_) => match reference(e, cx) {
-            Some(Ok((sheet, area))) => Arg::R(sheet, clamp(cx, sheet, &area)),
-            Some(Err(e)) => Arg::V(Val::Err(e)),
-            None => Arg::V(Val::Err(Error::Ref)),
+        Expr::Ref(r) => at(sheet_area(r, cx)),
+        Expr::Paren(x) => resolve(x, cx),
+        Expr::Name(n) => name_value(n, cx),
+        Expr::Call(Func::Lib(l), args) => l.resolve(args, cx),
+        Expr::Call(Func::If, args) if (2..=3).contains(&args.len()) => func::if_(args, cx),
+        Expr::Call(Func::Range, args) => at(joined(args, cx)),
+        Expr::Call(Func::Spilled, args) => at(spilled(args, cx)),
+        Expr::Call(Func::Invoke, args) => match args.split_first() {
+            Some((f, args)) => call_value(resolve(f, cx), args, cx),
+            None => Raw::err(Error::Value),
         },
-        Expr::Paren(inner) => arg(inner, cx),
-        Expr::Name(n) => match cx.named(n) {
-            Some((x, c)) => arg(&x, &c),
-            None => Arg::V(Val::Err(Error::Name)),
+        Expr::Call(Func::Unknown(n), args) => match name_value(n, cx) {
+            Raw::V(Val::Err(Error::Name)) => Raw::err(Error::Name),
+            f => call_value(f, args, cx),
         },
-        e => Arg::V(eval_expr(e, cx)),
+        e => Raw::V(eval_expr(e, cx)),
     }
+}
+
+/// 名前の値（`LET`・`LAMBDA` の名前、定義された名前、組み込みの関数の順に探す）。
+fn name_value(n: &str, cx: &Context<'_>) -> Raw {
+    if let Some(b) = Scope::find(cx.scope, n) {
+        return match b {
+            Bound::Raw(r) => r.clone(),
+            Bound::Omitted => Raw::V(Val::Empty),
+        };
+    }
+    if let Some((x, c)) = cx.named(n) {
+        return if c.depth > MAX_DEPTH {
+            Raw::err(Error::Num)
+        } else {
+            resolve(&x, &c)
+        };
+    }
+    match Func::from_name(n) {
+        Func::Unknown(_) => Raw::err(Error::Name),
+        f => Raw::V(Val::Lambda(Arc::new(Lambda::builtin(f)))),
+    }
+}
+
+/// 引数を、名前に付ける値にする。
+pub(crate) fn bound(e: &Expr, cx: &Context<'_>) -> Bound {
+    match e {
+        Expr::Missing => Bound::Omitted,
+        e => Bound::Raw(resolve(e, cx)),
+    }
+}
+
+/// 値（`LAMBDA`）を呼ぶ。
+fn call_value(f: Raw, args: &[Expr], cx: &Context<'_>) -> Raw {
+    match f.val(cx) {
+        Val::Lambda(l) => l.invoke(args.iter().map(|a| bound(a, cx)).collect(), cx),
+        Val::Err(e) => Raw::err(e),
+        _ => Raw::err(Error::Ref),
+    }
+}
+
+/// `A1:INDEX(…)`: 両端の範囲を囲む範囲。
+fn joined(args: &[Expr], cx: &Context<'_>) -> Result<(usize, Area), Error> {
+    let end = |e: &Expr| match resolve(e, cx) {
+        Raw::R(s, a) => Ok((s, a)),
+        Raw::V(Val::Err(e)) => Err(e),
+        _ => Err(Error::Value),
+    };
+    let [l, r] = args else {
+        return Err(Error::Value);
+    };
+    let (s, a) = end(l)?;
+    let (mut t, b) = end(r)?;
+    // `Sheet1!A1:B2` のように、シートの名前を省いた右の端は左と同じシート
+    if matches!(r, Expr::Ref(x) if x.sheet.is_none()) {
+        t = s;
+    }
+    if s != t {
+        return Err(Error::Value);
+    }
+    let area = Area {
+        r0: a.r0.min(b.r0),
+        c0: a.c0.min(b.c0),
+        r1: a.r1.max(b.r1),
+        c1: a.c1.max(b.c1),
+        abs: [true; 4],
+        kind: AreaKind::Range,
+    };
+    cx.grid.reads(s, &area);
+    Ok((s, area))
+}
+
+/// `A1#`: スピルした範囲。
+fn spilled(args: &[Expr], cx: &Context<'_>) -> Result<(usize, Area), Error> {
+    let [e] = args else {
+        return Err(Error::Value);
+    };
+    match resolve(e, cx) {
+        Raw::R(s, a) if a.r0 == a.r1 && a.c0 == a.c1 => {
+            let (h, w) = cx.grid.spill(s, a.r0, a.c0).ok_or(Error::Ref)?;
+            Ok((
+                s,
+                Area {
+                    r1: a.r0 + h - 1,
+                    c1: a.c0 + w - 1,
+                    abs: [true; 4],
+                    kind: AreaKind::Range,
+                    ..a
+                },
+            ))
+        }
+        Raw::V(Val::Err(e)) => Err(e),
+        _ => Err(Error::Ref),
+    }
+}
+
+/// 参照のシートの番号と範囲。
+fn sheet_area(r: &crate::Ref, cx: &Context<'_>) -> Result<(usize, Area), Error> {
+    let sheet = match &r.sheet {
+        None => cx.sheet,
+        Some(name) => cx.grid.sheet(name).ok_or(Error::Ref)?,
+    };
+    let area = crate::offset_area(&r.area, cx.offset).ok_or(Error::Ref)?;
+    Ok((sheet, area))
 }
 
 impl<'a> Context<'a> {
     /// 定義された名前の中身と、それを評価する環境（名前の中の参照は動かない）。
     pub(crate) fn named(&self, name: &str) -> Option<(Arc<Expr>, Context<'a>)> {
-        if self.in_name {
-            return None;
-        }
         let e = self.grid.name(self.sheet, name)?;
         Some((
             e,
             Context {
-                in_name: true,
+                scope: None,
+                depth: self.depth + 8,
                 offset: 0,
                 ..*self
             },
@@ -101,36 +447,19 @@ impl<'a> Context<'a> {
     }
 }
 
-/// 式が参照（かっこ・定義された名前を通しても）なら、シートと範囲（使っている範囲に縮める前）。
+/// 式が参照（`OFFSET` などの結果も）なら、シートと範囲（使っている範囲に縮める前）。
 pub(crate) fn reference(e: &Expr, cx: &Context<'_>) -> Option<Result<(usize, Area), Error>> {
-    match e {
-        Expr::Ref(r) => {
-            let sheet = match &r.sheet {
-                None => cx.sheet,
-                Some(name) => match cx.grid.sheet(name) {
-                    Some(s) => s,
-                    None => return Some(Err(Error::Ref)),
-                },
-            };
-            Some(
-                crate::offset_area(&r.area, cx.offset)
-                    .map(|a| (sheet, a))
-                    .ok_or(Error::Ref),
-            )
-        }
-        Expr::Paren(x) => reference(x, cx),
-        Expr::Name(n) => {
-            let (x, c) = cx.named(n)?;
-            reference(&x, &c)
-        }
+    match resolve(e, cx) {
+        Raw::R(s, a) => Some(Ok((s, a))),
+        Raw::V(Val::Err(e)) => Some(Err(e)),
         _ => None,
     }
 }
 
 /// 暗黙の共通部分（`@`）: 1 列の範囲なら式と同じ行、1 行の範囲なら同じ列の値。配列は左上。
 fn intersect(e: &Expr, cx: &Context<'_>) -> Val {
-    match reference(e, cx) {
-        Some(Ok((sheet, a))) => {
+    match resolve(e, cx) {
+        Raw::R(sheet, a) => {
             let row = (cx.row as i64 + cx.offset).max(0) as u64;
             let (r, c) = match (a.r0 == a.r1, a.c0 == a.c1) {
                 (true, true) => (a.r0, a.c0),
@@ -141,8 +470,7 @@ fn intersect(e: &Expr, cx: &Context<'_>) -> Val {
             };
             cx.grid.get(sheet, r, c)
         }
-        Some(Err(e)) => Val::Err(e),
-        None => match eval(e, cx) {
+        r => match r.val(cx) {
             Val::Array(a) => a.data.first().cloned().unwrap_or_default(),
             v => v,
         },
