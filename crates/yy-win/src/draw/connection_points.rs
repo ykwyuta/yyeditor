@@ -38,10 +38,17 @@ impl App {
         } else {
             doc.nearest_port(q, 6. / zoom)
         };
+        // 非表示のレイヤー・編集中のグループの外の図形には接続点を出さない
+        let tab = &self.tabs[self.tab];
+        let allowed = tab.allowed();
+        let port =
+            port.filter(|e| !matches!(e, Endpoint::Attached { node, .. } if !allowed(*node)));
         let node = match port {
             Some(Endpoint::Attached { node, .. }) => Some(node),
             _ => node,
-        };
+        }
+        .filter(|n| allowed(*n));
+        drop(allowed);
         if self.hover_node != node || self.hover_port != port {
             self.hover_node = node;
             self.hover_port = port;

@@ -140,7 +140,7 @@ pub fn search_terms(shape: Shape) -> &'static str {
     }
 }
 #[derive(Clone)]
-enum Command {
+pub(crate) enum Command {
     Move(Point),
     Line(Point),
     Quad(Point, Point),
@@ -220,6 +220,10 @@ impl Path {
             .c(x - rx, y - ry * k, x - rx * k, y - ry, x, y - ry)
             .c(x + rx * k, y - ry, x + rx, y - ry * k, x + rx, y)
             .z()
+    }
+    /// 描画命令（図形の座標 0〜100）。
+    pub(crate) fn commands(&self) -> &[Command] {
+        &self.commands
     }
     /// 輪郭を線で近似した点列（図形の座標 0〜100）。
     pub fn contours(&self) -> &[Vec<Point>] {

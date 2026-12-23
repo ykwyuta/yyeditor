@@ -68,6 +68,9 @@ impl Document {
         let group = self.id();
         for n in &mut self.nodes {
             if selected.contains(&n.id) {
+                if let Some(old) = n.group {
+                    self.links.remove(&old);
+                }
                 n.group = Some(group);
             }
         }
@@ -83,6 +86,9 @@ impl Document {
         let selected: HashSet<_> = members.iter().copied().collect();
         for n in &mut self.nodes {
             if selected.contains(&n.id) {
+                if let Some(old) = n.group {
+                    self.links.remove(&old);
+                }
                 n.group = None;
             }
         }

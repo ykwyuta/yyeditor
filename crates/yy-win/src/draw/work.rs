@@ -109,8 +109,8 @@ pub enum Outcome {
     },
     Exported,
     Imported {
-        bundle: Document,
-        library: Document,
+        bundle: Box<Document>,
+        library: Box<Document>,
         uid: u64,
     },
     LibrarySaved(Document),
@@ -141,8 +141,8 @@ impl App {
             std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
             format::save_control(&path, &library, &c)?;
             Ok(Outcome::Imported {
-                bundle,
-                library,
+                bundle: Box::new(bundle),
+                library: Box::new(library),
                 uid,
             })
         }));
@@ -274,7 +274,7 @@ impl App {
                 library,
                 uid,
             }) => {
-                self.library = library;
+                self.library = *library;
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.uid == uid) {
                     let before = tab.doc.clone();
                     if let Err(e) = yy_draw::library::install(&mut tab.doc, &bundle, true) {

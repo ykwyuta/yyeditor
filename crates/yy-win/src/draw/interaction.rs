@@ -143,6 +143,9 @@ impl App {
                     0.
                 },
                 group: None,
+                text: TextStyle::default(),
+                curved: self.curved_lines && !draft.manual,
+                layer: tab.doc.active_layer,
             }
         } else {
             let (uid, id) = self.pending_connector?;

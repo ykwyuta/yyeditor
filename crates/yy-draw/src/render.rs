@@ -93,7 +93,79 @@ pub struct Renderer {
     cache: Arc<Mutex<Option<Prepared>>>,
     parts: Arc<Mutex<Parts>>,
     last: Arc<Mutex<Option<LastFrame>>>,
-    symbols: Arc<Mutex<std::collections::HashMap<Id, CachedSymbol>>>,
+    /// 素材と色ごとの解析済み SVG。
+    symbols: Arc<Mutex<Symbols>>,
+    /// 図形ごとの前回の SVG（変わっていない図形は作り直さない）
+    memo: Arc<Mutex<Memo>>,
+    /// 字体にない文字ごとに選んだ代わりの字体
+    fallback: Arc<Mutex<Fallback>>,
+    /// 断片ごとに描いた画像
+    sprites: Arc<Mutex<Sprites>>,
+}
+/// 図形・線ごとの前回の SVG（変わっていないものは作り直さない）。
+#[derive(Default)]
+struct Memo {
+    /// 変わり得ない線の経路を使い回す経路計算
+    routing: router::Incremental,
+    nodes: std::collections::HashMap<Id, NodeMemo>,
+    lines: std::collections::HashMap<Id, LineMemo>,
+}
+/// 線の SVG と文字の SVG、作ったときの線・経路・アーチ・字体。
+struct LineMemo {
+    connector: Connector,
+    route: router::Route,
+    bridges: Vec<(usize, Vec<f64>)>,
+    family: String,
+    line: String,
+    text: Option<String>,
+}
+/// 図形の SVG と、作ったときの図形（左上を原点にしたもの）・字体・素材。
+struct NodeMemo {
+    node: Node,
+    family: String,
+    asset: Option<String>,
+    svg: String,
+}
+/// 素材 ID とアイコンの色ごとの解析済み SVG。
+type Symbols = std::collections::HashMap<(Id, Option<u32>), CachedSymbol>;
+/// 文書の描く順に並べた断片の SVG。図形は自分の左上、線の文字は中ほどの点を原点に書き、
+/// `offset` の位置へずらして描く。動かしただけの図形は同じ文字列になり、解析結果を使い回せる。
+pub(crate) struct Fragment {
+    svg: String,
+    offset: Point,
+}
+/// 解析した断片と、描く位置のずれ。
+#[derive(Clone)]
+struct Piece {
+    tree: Arc<usvg::Tree>,
+    offset: Point,
+}
+impl Piece {
+    fn transform(&self, base: tiny_skia::Transform) -> tiny_skia::Transform {
+        base.pre_translate(self.offset.x as f32, self.offset.y as f32)
+    }
+    /// 前回と同じ断片か（解析結果と位置が同じ）
+    fn key(&self) -> (usize, u64, u64) {
+        (
+            Arc::as_ptr(&self.tree) as usize,
+            self.offset.x.to_bits(),
+            self.offset.y.to_bits(),
+        )
+    }
+    fn screen_bounds(&self, base: tiny_skia::Transform) -> Option<tiny_skia::Rect> {
+        screen_bounds(&self.tree, self.transform(base))
+    }
+    /// 断片が塗る範囲を、線の区間・図形ごとの細かい矩形で返す（長い線の外接矩形全体を
+    /// 描き直さないため）。細かくできないときは外接矩形一つ。
+    fn screen_parts(&self, base: tiny_skia::Transform) -> Vec<tiny_skia::Rect> {
+        let transform = self.transform(base);
+        let mut parts = vec![];
+        if !node_parts(self.tree.root(), transform, &mut parts) || parts.len() > 256 {
+            parts.clear();
+            parts.extend(screen_bounds(&self.tree, transform));
+        }
+        parts
+    }
 }
 struct CachedSymbol {
     source: String,
@@ -102,14 +174,14 @@ struct CachedSymbol {
 }
 struct Prepared {
     doc: Document,
-    layers: Vec<Arc<usvg::Tree>>,
+    layers: Vec<Piece>,
 }
-/// 背景なしで描いた前回の画像（選択表示の前）。表示範囲・倍率が同じなら、
-/// 変わった図形・線の範囲だけを描き直す。
+/// 背景なしで描いた前回の画像（選択表示の前）。倍率・大きさが同じなら、変わった図形・線の範囲と
+/// 表示の移動で新しく見えた帯だけを描き直す。
 struct LastFrame {
     bounds: Rect,
     scale: f64,
-    layers: Vec<Arc<usvg::Tree>>,
+    layers: Vec<Piece>,
     pixmap: tiny_skia::Pixmap,
     /// 変わった範囲を描く作業用（同じ大きさにして、線の切り取り方を全体描画とそろえる）
     scratch: Option<tiny_skia::Pixmap>,
@@ -120,6 +192,244 @@ struct Parts {
     trees: std::collections::HashMap<String, (Arc<usvg::Tree>, u64)>,
     /// 何回目の描画で使ったか（古いものから捨てる）
     clock: u64,
+}
+/// 断片ごとに描いた画像。図形を整数の画素だけ動かしたときは、描き直さずに重ねるだけにする。
+/// 断片・倍率・回転と、位置の画素未満の端数が同じなら同じ画像になる。
+#[derive(Default)]
+struct Sprites {
+    images: std::collections::HashMap<SpriteKey, Sprite>,
+    /// 一度だけ描いた断片。二度目に画像を作る（拡大・縮小の途中のように一度しか使わない
+    /// 倍率で画像を作らないため）
+    seen: std::collections::HashSet<SpriteKey>,
+    /// 覚えない断片を描く作業領域
+    spare: Vec<u8>,
+    bytes: usize,
+    clock: u64,
+}
+#[derive(PartialEq, Eq, Hash)]
+struct SpriteKey {
+    tree: usize,
+    /// 変換の拡大・傾きと、移動の画素未満の端数
+    transform: [u32; 6],
+}
+struct Sprite {
+    /// 同じ断片を指していることを保つ（アドレスの再利用を防ぐ）
+    _tree: Arc<usvg::Tree>,
+    image: tiny_skia::Pixmap,
+    /// 移動の整数部分から見た画像の左上
+    origin: (i32, i32),
+    used: u64,
+}
+impl Sprites {
+    /// 断片ごとの画像の大きさの上限（画素）。大きな断片（長い線など）は直接描く
+    const MAX_PIXELS: f32 = 512. * 512.;
+    /// 覚えておく画像の合計（バイト）
+    const BUDGET: usize = 96 << 20;
+    /// 断片の画像を（なければ作って）重ねる。使えない断片なら false。
+    fn draw(
+        &mut self,
+        piece: &Piece,
+        bounds: tiny_skia::Rect,
+        transform: tiny_skia::Transform,
+        pixmap: &mut tiny_skia::Pixmap,
+    ) -> bool {
+        if bounds.width() * bounds.height() > Self::MAX_PIXELS {
+            return false;
+        }
+        let (fx, fy) = (transform.tx.floor(), transform.ty.floor());
+        let key = SpriteKey {
+            tree: Arc::as_ptr(&piece.tree) as usize,
+            transform: [
+                transform.sx.to_bits(),
+                transform.kx.to_bits(),
+                transform.ky.to_bits(),
+                transform.sy.to_bits(),
+                (transform.tx - fx).to_bits(),
+                (transform.ty - fy).to_bits(),
+            ],
+        };
+        let clock = self.clock;
+        if !self.images.contains_key(&key) {
+            let left = bounds.left().floor() as i32 - 2;
+            let top = bounds.top().floor() as i32 - 2;
+            let right = bounds.right().ceil() as i32 + 2;
+            let bottom = bounds.bottom().ceil() as i32 + 2;
+            let (w, h) = ((right - left) as u32, (bottom - top) as u32);
+            let local = transform.post_translate(-left as f32, -top as f32);
+            if self.seen.len() > 100_000 {
+                self.seen.clear();
+            }
+            if self.seen.insert(SpriteKey {
+                tree: key.tree,
+                transform: key.transform,
+            }) {
+                // 初めての断片（拡大・縮小の途中など一度しか使わないことが多い）は覚えずに、
+                // 使い回す作業領域へ同じように描いて重ねる（覚えた画像と同じ画素になる）
+                let len = w as usize * h as usize * 4;
+                if self.spare.len() < len {
+                    self.spare.resize(len, 0);
+                }
+                let area = &mut self.spare[..len];
+                area.fill(0);
+                let Some(mut image) = tiny_skia::PixmapMut::from_bytes(area, w, h) else {
+                    return false;
+                };
+                render_visible(
+                    piece.tree.root(),
+                    local,
+                    tiny_skia::Transform::identity(),
+                    &mut image,
+                );
+                blend_over(&self.spare[..len], (w, h), (left, top), pixmap);
+                return true;
+            }
+            let Some(mut image) = tiny_skia::Pixmap::new(w, h) else {
+                return false;
+            };
+            render_visible(
+                piece.tree.root(),
+                local,
+                tiny_skia::Transform::identity(),
+                &mut image.as_mut(),
+            );
+            self.seen.remove(&key);
+            self.bytes += image.data().len();
+            self.images.insert(
+                SpriteKey {
+                    tree: key.tree,
+                    transform: key.transform,
+                },
+                Sprite {
+                    _tree: piece.tree.clone(),
+                    image,
+                    origin: (left - fx as i32, top - fy as i32),
+                    used: clock,
+                },
+            );
+            self.evict();
+        }
+        let Some(sprite) = self.images.get_mut(&key) else {
+            return false;
+        };
+        sprite.used = clock;
+        let at = (fx as i32 + sprite.origin.0, fy as i32 + sprite.origin.1);
+        let size = (sprite.image.width(), sprite.image.height());
+        blend_over(sprite.image.data(), size, at, pixmap);
+        true
+    }
+    /// 合計が上限を超えたら、長く使っていない画像から捨てる（今回の描画で使ったものは残す）。
+    fn evict(&mut self) {
+        if self.bytes <= Self::BUDGET {
+            return;
+        }
+        let mut order: Vec<_> = self
+            .images
+            .iter()
+            .filter(|(_, s)| s.used < self.clock)
+            .map(|(k, s)| (s.used, k.tree, k.transform))
+            .collect();
+        order.sort_unstable();
+        for (_, tree, transform) in order {
+            if self.bytes <= Self::BUDGET * 3 / 4 {
+                break;
+            }
+            if let Some(s) = self.images.remove(&SpriteKey { tree, transform }) {
+                self.bytes -= s.image.data().len();
+            }
+        }
+    }
+}
+/// 乗算済みの画像を `at` の位置に重ねる（source-over）。画像の外は切り捨てる。
+fn blend_over(data: &[u8], size: (u32, u32), at: (i32, i32), dst: &mut tiny_skia::Pixmap) {
+    let (sw, sh) = (size.0 as i32, size.1 as i32);
+    let (dw, dh) = (dst.width() as i32, dst.height() as i32);
+    let x0 = at.0.max(0);
+    let x1 = (at.0 + sw).min(dw);
+    let y0 = at.1.max(0);
+    let y1 = (at.1 + sh).min(dh);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let out = dst.data_mut();
+    for y in y0..y1 {
+        let s_row = ((y - at.1) * sw + (x0 - at.0)) as usize * 4;
+        let d_row = (y * dw + x0) as usize * 4;
+        let n = (x1 - x0) as usize * 4;
+        let s = &data[s_row..s_row + n];
+        let d = &mut out[d_row..d_row + n];
+        for (s, d) in s.chunks_exact(4).zip(d.chunks_exact_mut(4)) {
+            let a = s[3];
+            if a == 0 {
+                continue;
+            }
+            if a == 255 {
+                d.copy_from_slice(s);
+                continue;
+            }
+            let inv = 255 - u16::from(a);
+            for i in 0..4 {
+                let v = u16::from(d[i]) * inv + 128;
+                d[i] = s[i].saturating_add(((v + (v >> 8)) >> 8) as u8);
+            }
+        }
+    }
+}
+/// 字体にない文字の代わりの字体の選び方の記録。
+#[derive(Default)]
+struct Fallback {
+    /// 選んだ字体をメモリに読み込んだ後の字体の集まり（なければ最初の集まり）
+    fonts: Option<Arc<usvg::fontdb::Database>>,
+    /// 文字と使用済みの字体ごとに選んだ字体
+    chosen: std::collections::HashMap<(char, Vec<usvg::fontdb::ID>), Option<usvg::fontdb::ID>>,
+    /// ファイルの字体と、メモリに読み込んだ同じ字体
+    resident: std::collections::HashMap<usvg::fontdb::ID, usvg::fontdb::ID>,
+}
+impl Fallback {
+    /// ファイルの字体なら一度だけメモリに読み込み、その字体を返す。読めなければそのまま。
+    fn resident(
+        &mut self,
+        id: usvg::fontdb::ID,
+        fonts: &mut Arc<usvg::fontdb::Database>,
+    ) -> usvg::fontdb::ID {
+        if let Some(found) = self.resident.get(&id) {
+            return *found;
+        }
+        let Some(face) = fonts.face(id) else {
+            return id;
+        };
+        let (path, index) = match &face.source {
+            usvg::fontdb::Source::Binary(_) => return id,
+            usvg::fontdb::Source::File(path) | usvg::fontdb::Source::SharedFile(path, _) => {
+                (path.clone(), face.index)
+            }
+        };
+        let Ok(bytes) = std::fs::read(&path) else {
+            return id;
+        };
+        let added =
+            Arc::make_mut(fonts).load_font_source(usvg::fontdb::Source::Binary(Arc::new(bytes)));
+        // 同じファイルの他の字体（字体集）も、読み込んだものへ対応付ける
+        let same_file: Vec<_> = fonts
+            .faces()
+            .filter(|f| match &f.source {
+                usvg::fontdb::Source::File(p) | usvg::fontdb::Source::SharedFile(p, _) => {
+                    *p == path
+                }
+                usvg::fontdb::Source::Binary(_) => false,
+            })
+            .map(|f| (f.id, f.index))
+            .collect();
+        for (old, i) in same_file {
+            if let Some(new) = added.get(i as usize) {
+                self.resident.insert(old, *new);
+            }
+        }
+        self.fonts = Some(fonts.clone());
+        match (self.resident.get(&id), added.get(index as usize)) {
+            (Some(found), _) => *found,
+            _ => id,
+        }
+    }
 }
 impl Renderer {
     pub fn new(bundled_font: Option<&[u8]>) -> Self {
@@ -134,14 +444,43 @@ impl Renderer {
             parts: Arc::new(Mutex::new(Parts::default())),
             last: Arc::new(Mutex::new(None)),
             symbols: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            memo: Arc::new(Mutex::new(Memo::default())),
+            fallback: Arc::default(),
+            sprites: Arc::default(),
         }
     }
     fn options(&self) -> usvg::Options<'static> {
         let mut o = usvg::Options {
-            fontdb: self.fonts.clone(),
+            fontdb: self
+                .fallback
+                .lock()
+                .unwrap()
+                .fonts
+                .clone()
+                .unwrap_or_else(|| self.fonts.clone()),
             ..Default::default()
         };
         o.image_href_resolver.resolve_string = Box::new(|_, _| None);
+        // 字体にない文字の代わりの字体は、既定ではすべての字体を順に開いて調べて選び、
+        // 使うたびにファイルを開き直す。選んだ結果を覚え、選んだ字体はメモリに読み込む
+        let fallback = self.fallback.clone();
+        let select = usvg::FontResolver::default_fallback_selector();
+        o.font_resolver.select_fallback = Box::new(move |c, used, fonts| {
+            let mut state = fallback.lock().unwrap();
+            if let Some(db) = &state.fonts {
+                // 字体を足すだけなので、読み込み済みの集まりは今の集まりを含む
+                if !Arc::ptr_eq(db, fonts) {
+                    *fonts = db.clone();
+                }
+            }
+            let key = (c, used.to_vec());
+            if let Some(found) = state.chosen.get(&key) {
+                return *found;
+            }
+            let found = select(c, used, fonts).map(|id| state.resident(id, fonts));
+            state.chosen.insert(key, found);
+            found
+        });
         o
     }
     pub fn thumbnail(&self, svg: &str, size: u32) -> Result<tiny_skia::Pixmap> {
@@ -261,7 +600,15 @@ impl Renderer {
             false
         };
         if !reused {
-            draw_layers(&layers, transform, &mut pixmap);
+            // 画面用（背景なし）は断片ごとの画像を使い回す。書き出しは直接描く
+            let mut sprites = self.sprites.lock().unwrap();
+            draw_layers(
+                &layers,
+                transform,
+                &mut pixmap,
+                incremental.then_some(&mut *sprites),
+            );
+            drop(sprites);
             if incremental {
                 *self.last.lock().unwrap() = Some(LastFrame {
                     bounds: options.bounds,
@@ -280,161 +627,217 @@ impl Renderer {
         }
         Ok(pixmap)
     }
-    /// 前回と同じ表示範囲・倍率なら、増えた・消えた断片の範囲だけを描き直して
-    /// `pixmap` に入れる。使えないときは false（全体を描く）。
+    /// 前回と同じ倍率・大きさなら、前回の画像を使い、変わったところだけを描き直して
+    /// `pixmap` に入れる。表示範囲が画素単位でずれただけなら、前回の画像をずらして
+    /// 新しく見えた帯だけを描く。使えないときは false（全体を描く）。
     fn redraw_changes(
         &self,
         options: &Export,
         scale: f64,
-        layers: &[Arc<usvg::Tree>],
+        layers: &[Piece],
         transform: tiny_skia::Transform,
         pixmap: &mut tiny_skia::Pixmap,
     ) -> bool {
         let mut last = self.last.lock().unwrap();
         let Some(frame) = last.as_mut().filter(|f| {
-            f.bounds == options.bounds
-                && f.scale == scale
+            f.scale == scale
                 && f.pixmap.width() == pixmap.width()
                 && f.pixmap.height() == pixmap.height()
         }) else {
             return false;
         };
-        let key = |t: &Arc<usvg::Tree>| Arc::as_ptr(t) as usize;
-        let old: HashSet<usize> = frame.layers.iter().map(key).collect();
-        let new: HashSet<usize> = layers.iter().map(key).collect();
+        let (w, h) = (pixmap.width() as i32, pixmap.height() as i32);
+        // 表示範囲のずれ（画素）。整数の画素でなければ全体を描く
+        let shift = |d: f64| {
+            let px = d * scale;
+            ((px - px.round()).abs() < 1e-3).then_some(px.round() as i64)
+        };
+        let (Some(dx), Some(dy)) = (
+            shift(options.bounds.x - frame.bounds.x),
+            shift(options.bounds.y - frame.bounds.y),
+        ) else {
+            return false;
+        };
+        if dx.unsigned_abs() as f64 >= w as f64 * 0.5 || dy.unsigned_abs() as f64 >= h as f64 * 0.5
+        {
+            return false;
+        }
+        let (dx, dy) = (dx as i32, dy as i32);
+        let key = Piece::key;
+        let old: HashSet<_> = frame.layers.iter().map(key).collect();
+        let new: HashSet<_> = layers.iter().map(key).collect();
         // 残った断片の重なり順が変わったときは全体を描く
         let kept_old = frame.layers.iter().map(key).filter(|k| new.contains(k));
         let kept_new = layers.iter().map(key).filter(|k| old.contains(k));
         if !kept_old.eq(kept_new) {
             return false;
         }
-        let (w, h) = (pixmap.width() as f32, pixmap.height() as f32);
+        let mut regions: Vec<tiny_skia::IntRect> = vec![];
+        let mut add = |l: f32, t: f32, r: f32, b: f32| {
+            // 縁のぼかし分を足して画素の境目にそろえる
+            let l = (l.floor() as i32 - 2).max(0);
+            let t = (t.floor() as i32 - 2).max(0);
+            let r = (r.ceil() as i32 + 2).min(w);
+            let b = (b.ceil() as i32 + 2).min(h);
+            if let Some(rect) = tiny_skia::IntRect::from_ltrb(l, t, r, b) {
+                regions.push(rect);
+            }
+        };
+        if dx != 0 || dy != 0 {
+            // 新しく見えた帯
+            let (wf, hf) = (w as f32, h as f32);
+            if dx > 0 {
+                add((w - dx) as f32, 0., wf, hf);
+            } else if dx < 0 {
+                add(0., 0., (-dx) as f32, hf);
+            }
+            if dy > 0 {
+                add(0., (h - dy) as f32, wf, hf);
+            } else if dy < 0 {
+                add(0., 0., wf, (-dy) as f32);
+            }
+            // 前回の画像の端に掛かっていた断片。tiny-skia は画像の端で切った図形を少し違う形に
+            // 塗るため、端の近くだけでなく断片全体を描き直す
+            let (l, t, r, b) = ((-dx) as f32, (-dy) as f32, (w - dx) as f32, (h - dy) as f32);
+            for piece in layers {
+                if let Some(bb) = piece.screen_bounds(transform) {
+                    let inside_old = bb.left() >= l + 2.
+                        && bb.top() >= t + 2.
+                        && bb.right() <= r - 2.
+                        && bb.bottom() <= b - 2.;
+                    let outside_old = bb.right() < l - 2.
+                        || bb.left() > r + 2.
+                        || bb.bottom() < t - 2.
+                        || bb.top() > b + 2.;
+                    if !inside_old && !outside_old {
+                        add(bb.left(), bb.top(), bb.right(), bb.bottom());
+                    }
+                }
+            }
+        }
+        // 増えた・消えた断片の範囲（消えた断片も今の表示範囲の座標で求める）
         let changed = frame
             .layers
             .iter()
             .filter(|t| !new.contains(&key(t)))
             .chain(layers.iter().filter(|t| !old.contains(&key(t))));
-        let mut dirty: Option<tiny_skia::Rect> = None;
-        for tree in changed {
-            let Some(b) = screen_bounds(tree, transform) else {
-                continue;
-            };
-            dirty = Some(match dirty {
-                Some(d) => tiny_skia::Rect::from_ltrb(
-                    d.left().min(b.left()),
-                    d.top().min(b.top()),
-                    d.right().max(b.right()),
-                    d.bottom().max(b.bottom()),
-                )
-                .unwrap_or(d),
-                None => b,
-            });
-        }
-        if let Some(d) = dirty {
-            // 縁のぼかし分を足して画素の境目にそろえる
-            let left = (d.left().floor() - 2.).max(0.);
-            let top = (d.top().floor() - 2.).max(0.);
-            let right = (d.right().ceil() + 2.).min(w);
-            let bottom = (d.bottom().ceil() + 2.).min(h);
-            if right > left && bottom > top {
-                if (right - left) * (bottom - top) > w * h * 0.5 {
-                    return false;
-                }
-                let region = tiny_skia::IntRect::from_ltrb(
-                    left as i32,
-                    top as i32,
-                    right as i32,
-                    bottom as i32,
-                )
-                .expect("non-empty region");
-                // tiny-skia は画像の端で切り取った線のぼかしが少し変わるため、部分画像ではなく
-                // 同じ大きさの作業用画像に、範囲に掛かる断片だけを描いてから範囲を写す
-                let scratch = match &mut frame.scratch {
-                    Some(p) => p,
-                    slot => match tiny_skia::Pixmap::new(pixmap.width(), pixmap.height()) {
-                        Some(p) => slot.insert(p),
-                        None => return false,
-                    },
-                };
-                let area = region.to_rect();
-                scratch.fill_rect(
-                    area,
-                    &tiny_skia::Paint {
-                        blend_mode: tiny_skia::BlendMode::Clear,
-                        ..Default::default()
-                    },
-                    tiny_skia::Transform::identity(),
-                    None,
-                );
-                let touching: Vec<_> = layers
-                    .iter()
-                    .filter(|t| {
-                        screen_bounds(t, transform).is_some_and(|b| {
-                            b.right() >= area.left()
-                                && b.left() <= area.right()
-                                && b.bottom() >= area.top()
-                                && b.top() <= area.bottom()
-                        })
-                    })
-                    .cloned()
-                    .collect();
-                draw_layers(&touching, transform, scratch);
-                let Some(inner) = scratch.clone_rect(region) else {
-                    return false;
-                };
-                frame.pixmap.draw_pixmap(
-                    region.x(),
-                    region.y(),
-                    inner.as_ref(),
-                    &tiny_skia::PixmapPaint {
-                        blend_mode: tiny_skia::BlendMode::Source,
-                        ..Default::default()
-                    },
-                    tiny_skia::Transform::identity(),
-                    None,
-                );
+        for piece in changed {
+            for b in piece.screen_parts(transform) {
+                add(b.left(), b.top(), b.right(), b.bottom());
             }
         }
+        let regions = tile_regions(&regions, w, h);
+        let area: i64 = regions
+            .iter()
+            .map(|r| i64::from(r.width()) * i64::from(r.height()))
+            .sum();
+        if area * 2 > i64::from(w) * i64::from(h) {
+            return false;
+        }
+        if dx != 0 || dy != 0 {
+            let Some(mut moved) = tiny_skia::Pixmap::new(w as u32, h as u32) else {
+                return false;
+            };
+            // 前回の画像の (dx, dy) からを、今の画像の (0, 0) へ写す（重なる部分だけ）
+            let (sx, tx) = if dx >= 0 { (dx, 0) } else { (0, -dx) };
+            let (sy, ty) = if dy >= 0 { (dy, 0) } else { (0, -dy) };
+            copy_pixels(
+                &frame.pixmap,
+                (sx, sy),
+                &mut moved,
+                (tx, ty),
+                (w - dx.abs(), h - dy.abs()),
+            );
+            frame.pixmap = moved;
+        }
+        // tiny-skia は画像の端で切り取った線のぼかしが少し変わるため、部分画像ではなく
+        // 同じ大きさの作業用画像に、範囲に掛かる断片だけを描いてから範囲を写す
+        let scratch = match &mut frame.scratch {
+            Some(p) => p,
+            slot => match tiny_skia::Pixmap::new(w as u32, h as u32) {
+                Some(p) => slot.insert(p),
+                None => return false,
+            },
+        };
+        // 範囲を空にしてから、どれかの範囲に掛かる断片を一度だけ順に描き、範囲を写す。
+        // 範囲に掛からない断片はその範囲の画素に何も描かないので、範囲ごとに描いたのと同じになる
+        for region in &regions {
+            clear_pixels(scratch, region);
+        }
+        let touching: Vec<_> = layers
+            .iter()
+            .filter(|p| {
+                p.screen_bounds(transform).is_some_and(|b| {
+                    regions.iter().any(|r| {
+                        let r = r.to_rect();
+                        b.right() >= r.left()
+                            && b.left() <= r.right()
+                            && b.bottom() >= r.top()
+                            && b.top() <= r.bottom()
+                    })
+                })
+            })
+            .cloned()
+            .collect();
+        draw_layers(
+            &touching,
+            transform,
+            scratch,
+            Some(&mut self.sprites.lock().unwrap()),
+        );
+        for region in regions {
+            let at = (region.x(), region.y());
+            copy_pixels(
+                scratch,
+                at,
+                &mut frame.pixmap,
+                at,
+                (region.width() as i32, region.height() as i32),
+            );
+        }
+        frame.bounds = options.bounds;
         frame.layers = layers.to_vec();
         pixmap.data_mut().copy_from_slice(frame.pixmap.data());
         true
     }
-    /// 文書の断片ごとの解析結果（描く順）。前回までに解析した断片は使い回し、
-    /// 新しい断片だけを解析する。
-    fn layers(&self, doc: &Document) -> Result<Vec<Arc<usvg::Tree>>> {
-        let parts = fragments(doc);
+    fn layers(&self, doc: &Document) -> Result<Vec<Piece>> {
+        let parts = fragments(doc, Some(&mut self.memo.lock().unwrap()));
         let mut missing: Vec<&String> = {
             let cache = self.parts.lock().unwrap();
             parts
                 .iter()
+                .map(|p| &p.svg)
                 .filter(|p| !cache.trees.contains_key(*p))
                 .collect()
         };
         missing.sort_unstable();
         missing.dedup();
-        let parse = |part: &str| -> Result<usvg::Tree> {
-            // 幅・高さ 1 と viewBox 0 0 1 1 で、文書の座標をそのまま使う（変換なし）
-            let src = format!(
-                "<svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink' width='1' height='1' viewBox='0 0 1 1'>{part}</svg>"
-            );
-            usvg::Tree::from_str(&src, &self.options()).map_err(|e| e.to_string())
-        };
-        let parsed: Vec<(String, usvg::Tree)> = missing
+        let options = self.options();
+        let parsed = missing
             .iter()
-            .map(|p| parse(p).map(|t| ((*p).clone(), t)))
-            .collect::<Result<_>>()?;
+            .map(|part| {
+                // 幅・高さ 1 と viewBox 0 0 1 1 で、断片の座標をそのまま使う（変換なし）
+                let src = format!(
+                    "<svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink' width='1' height='1' viewBox='0 0 1 1'>{part}</svg>"
+                );
+                usvg::Tree::from_str(&src, &options).map_err(|e| e.to_string())
+            })
+            .collect::<Result<Vec<_>>>()?;
         let mut cache = self.parts.lock().unwrap();
         cache.clock += 1;
         let clock = cache.clock;
-        for (part, tree) in parsed {
-            cache.trees.insert(part, (Arc::new(tree), clock));
+        for (part, tree) in missing.into_iter().zip(parsed) {
+            cache.trees.insert(part.clone(), (Arc::new(tree), clock));
         }
         let layers = parts
             .iter()
             .map(|p| {
-                let entry = cache.trees.get_mut(p).expect("parsed fragment");
+                let entry = cache.trees.get_mut(&p.svg).expect("parsed fragment");
                 entry.1 = clock;
-                entry.0.clone()
+                Piece {
+                    tree: entry.0.clone(),
+                    offset: p.offset,
+                }
             })
             .collect();
         // 直近の数回の描画で使っていない断片を捨てる（ドラッグ中の途中の形など）
@@ -458,12 +861,18 @@ impl Renderer {
         scale: f64,
     ) -> Result<tiny_skia::Pixmap> {
         if options.grid
-            || doc
-                .nodes
-                .iter()
-                .any(|n| n.shape != Shape::Icon || !n.label.is_empty() || n.flip_h || n.flip_v)
+            || doc.layers.len() > 1
+            || doc.layers.iter().any(|l| !l.visible)
+            || doc.nodes.iter().any(|n| {
+                n.shape != Shape::Icon
+                    || !n.label.is_empty()
+                    || n.flip_h
+                    || n.flip_v
+                    || n.text.position != LabelPosition::Auto
+            })
             || doc.connectors.iter().any(|c| {
                 c.orthogonal
+                    || c.curved
                     || c.arrow_start
                     || c.arrow_end
                     || c.dashed
@@ -502,6 +911,106 @@ impl Renderer {
             );
         let mut paint = tiny_skia::Paint::default();
         let clip = options.bounds.expand(8. / scale);
+        let assets = doc
+            .assets
+            .iter()
+            .map(|a| (a.id, a))
+            .collect::<std::collections::HashMap<_, _>>();
+        let mut cache = self.symbols.lock().unwrap();
+        cache.retain(|(id, _), _| assets.contains_key(id));
+        for n in doc.nodes.iter().filter(|n| router::overlap(n.rect, clip)) {
+            let Some(asset) = n.asset.and_then(|id| assets.get(&id)) else {
+                continue;
+            };
+            let key = (asset.id, n.icon_color);
+            if cache
+                .get(&key)
+                .is_none_or(|entry| entry.source != asset.svg)
+            {
+                let tree = usvg::Tree::from_str(&crate::tint::icon_svg(n, asset), &self.options())
+                    .map_err(|e| e.to_string())?;
+                cache.insert(
+                    key,
+                    CachedSymbol {
+                        source: asset.svg.clone(),
+                        tree: Arc::new(tree),
+                        raster: None,
+                    },
+                );
+            }
+            let tree = cache[&key].tree.clone();
+            let tw = tree.size().width() as f64;
+            let th = tree.size().height() as f64;
+            let height = (n.rect.h - 24.).max(8.);
+            let fit = (n.rect.w / tw).min(height / th);
+            let x = (n.rect.x - options.bounds.x + (n.rect.w - tw * fit) / 2.) * scale;
+            let y = (n.rect.y - options.bounds.y + (height - th * fit) / 2.) * scale;
+            let t = tiny_skia::Transform::from_scale((fit * scale) as f32, (fit * scale) as f32)
+                .post_translate(x as f32, y as f32);
+            let raster_scale = fit * scale;
+            // Tiny-skia snaps translated bitmap patterns to integer pixels. Rasterize
+            // the fractional phase into the cached symbol, then blit at integer pixels.
+            let phase_x = (x - x.floor()) as f32;
+            let phase_y = (y - y.floor()) as f32;
+            let raster_key = (raster_scale.to_bits(), phase_x.to_bits(), phase_y.to_bits());
+            let rw = (tw * raster_scale).ceil();
+            let rh = (th * raster_scale).ceil();
+            // Bound the bitmap cache to 64 MiB. Oversized table cards use vectors.
+            let bytes = (rw + 2.) * (rh + 2.) * 4.;
+            let cached = cache[&key]
+                .raster
+                .as_ref()
+                .is_some_and(|(key, _)| *key == raster_key);
+            if !cached
+                && rw > 0.
+                && rh > 0.
+                && rw <= 8192.
+                && rh <= 8192.
+                && bytes <= 16. * 1024. * 1024.
+            {
+                let used = cache
+                    .values()
+                    .filter_map(|v| v.raster.as_ref())
+                    .map(|(_, p)| p.data().len())
+                    .sum::<usize>();
+                if used + bytes as usize > 64 * 1024 * 1024 {
+                    for v in cache.values_mut() {
+                        v.raster = None;
+                    }
+                }
+                if let Some(mut symbol) = tiny_skia::Pixmap::new(rw as u32 + 2, rh as u32 + 2) {
+                    resvg::render(
+                        &tree,
+                        tiny_skia::Transform::from_scale(raster_scale as f32, raster_scale as f32)
+                            .post_translate(1. + phase_x, 1. + phase_y),
+                        &mut symbol.as_mut(),
+                    );
+                    cache.get_mut(&key).unwrap().raster = Some((raster_key, symbol));
+                }
+            }
+            if let Some((_, image)) = cache[&key]
+                .raster
+                .as_ref()
+                .filter(|(key, _)| *key == raster_key)
+            {
+                let paint = tiny_skia::PixmapPaint {
+                    quality: tiny_skia::FilterQuality::Nearest,
+                    ..Default::default()
+                };
+                pixmap.draw_pixmap(
+                    x.floor() as i32 - 1,
+                    y.floor() as i32 - 1,
+                    image.as_ref(),
+                    &paint,
+                    tiny_skia::Transform::identity(),
+                    None,
+                );
+            } else {
+                resvg::render(&tree, t, &mut pixmap.as_mut());
+            }
+        }
+        // 接続線は図形の上（render::fragments と同じ順）
+        drop(cache);
         for c in &doc.connectors {
             let (Endpoint::Free(start), Endpoint::Free(end)) = (c.start, c.end) else {
                 unreachable!()
@@ -543,103 +1052,6 @@ impl Renderer {
                 pixmap.stroke_path(&path, &paint, &stroke, transform, None);
             }
         }
-        let assets = doc
-            .assets
-            .iter()
-            .map(|a| (a.id, a))
-            .collect::<std::collections::HashMap<_, _>>();
-        let mut cache = self.symbols.lock().unwrap();
-        cache.retain(|id, _| assets.contains_key(id));
-        for n in doc.nodes.iter().filter(|n| router::overlap(n.rect, clip)) {
-            let Some(asset) = n.asset.and_then(|id| assets.get(&id)) else {
-                continue;
-            };
-            if cache
-                .get(&asset.id)
-                .is_none_or(|entry| entry.source != asset.svg)
-            {
-                let tree =
-                    usvg::Tree::from_str(&asset.svg, &self.options()).map_err(|e| e.to_string())?;
-                cache.insert(
-                    asset.id,
-                    CachedSymbol {
-                        source: asset.svg.clone(),
-                        tree: Arc::new(tree),
-                        raster: None,
-                    },
-                );
-            }
-            let tree = cache[&asset.id].tree.clone();
-            let tw = tree.size().width() as f64;
-            let th = tree.size().height() as f64;
-            let height = (n.rect.h - 24.).max(8.);
-            let fit = (n.rect.w / tw).min(height / th);
-            let x = (n.rect.x - options.bounds.x + (n.rect.w - tw * fit) / 2.) * scale;
-            let y = (n.rect.y - options.bounds.y + (height - th * fit) / 2.) * scale;
-            let t = tiny_skia::Transform::from_scale((fit * scale) as f32, (fit * scale) as f32)
-                .post_translate(x as f32, y as f32);
-            let raster_scale = fit * scale;
-            // Tiny-skia snaps translated bitmap patterns to integer pixels. Rasterize
-            // the fractional phase into the cached symbol, then blit at integer pixels.
-            let phase_x = (x - x.floor()) as f32;
-            let phase_y = (y - y.floor()) as f32;
-            let raster_key = (raster_scale.to_bits(), phase_x.to_bits(), phase_y.to_bits());
-            let rw = (tw * raster_scale).ceil();
-            let rh = (th * raster_scale).ceil();
-            // Bound the bitmap cache to 64 MiB. Oversized table cards use vectors.
-            let bytes = (rw + 2.) * (rh + 2.) * 4.;
-            let cached = cache[&asset.id]
-                .raster
-                .as_ref()
-                .is_some_and(|(key, _)| *key == raster_key);
-            if !cached
-                && rw > 0.
-                && rh > 0.
-                && rw <= 8192.
-                && rh <= 8192.
-                && bytes <= 16. * 1024. * 1024.
-            {
-                let used = cache
-                    .values()
-                    .filter_map(|v| v.raster.as_ref())
-                    .map(|(_, p)| p.data().len())
-                    .sum::<usize>();
-                if used + bytes as usize > 64 * 1024 * 1024 {
-                    for v in cache.values_mut() {
-                        v.raster = None;
-                    }
-                }
-                if let Some(mut symbol) = tiny_skia::Pixmap::new(rw as u32 + 2, rh as u32 + 2) {
-                    resvg::render(
-                        &tree,
-                        tiny_skia::Transform::from_scale(raster_scale as f32, raster_scale as f32)
-                            .post_translate(1. + phase_x, 1. + phase_y),
-                        &mut symbol.as_mut(),
-                    );
-                    cache.get_mut(&asset.id).unwrap().raster = Some((raster_key, symbol));
-                }
-            }
-            if let Some((_, image)) = cache[&asset.id]
-                .raster
-                .as_ref()
-                .filter(|(key, _)| *key == raster_key)
-            {
-                let paint = tiny_skia::PixmapPaint {
-                    quality: tiny_skia::FilterQuality::Nearest,
-                    ..Default::default()
-                };
-                pixmap.draw_pixmap(
-                    x.floor() as i32 - 1,
-                    y.floor() as i32 - 1,
-                    image.as_ref(),
-                    &paint,
-                    tiny_skia::Transform::identity(),
-                    None,
-                );
-            } else {
-                resvg::render(&tree, t, &mut pixmap.as_mut());
-            }
-        }
         if !options.selected.is_empty() {
             let overlay = usvg::Tree::from_str(&selection_svg(doc, options), &self.options())
                 .map_err(|e| e.to_string())?;
@@ -653,6 +1065,81 @@ impl Renderer {
     }
 }
 /// 断片の画面上の範囲（線の太さ・文字を含む）。何も描かない断片は None。
+/// 群の中の各要素が塗る範囲を足す。塗る範囲を広げる効果（フィルター）や画像があれば false。
+fn node_parts(
+    group: &usvg::Group,
+    transform: tiny_skia::Transform,
+    out: &mut Vec<tiny_skia::Rect>,
+) -> bool {
+    if !group.filters().is_empty() {
+        return false;
+    }
+    for node in group.children() {
+        match node {
+            usvg::Node::Group(g) => {
+                if !node_parts(g, transform, out) {
+                    return false;
+                }
+            }
+            usvg::Node::Path(path) => {
+                if !path.is_visible() {
+                    continue;
+                }
+                if path.fill().is_some() || path.stroke().is_none() {
+                    // 塗りつぶす図形は中も塗るので外接矩形
+                    if let Some(r) = path.abs_stroke_bounding_box().transform(transform) {
+                        out.push(r);
+                    }
+                    continue;
+                }
+                // 線の太さの半分（角の尖りを含む）だけ区間ごとの矩形を広げる
+                let pad = path
+                    .stroke()
+                    .map_or(0., |s| s.width().get() / 2. * s.miterlimit().get().max(1.));
+                let ts = transform.pre_concat(path.abs_transform());
+                let mut last = tiny_skia::Point::zero();
+                let mut start = last;
+                for segment in path.data().segments() {
+                    use tiny_skia::PathSegment as S;
+                    let points: Vec<tiny_skia::Point> = match segment {
+                        S::MoveTo(p) => {
+                            last = p;
+                            start = p;
+                            continue;
+                        }
+                        S::LineTo(p) => vec![last, p],
+                        S::QuadTo(a, p) => vec![last, a, p],
+                        S::CubicTo(a, b, p) => vec![last, a, b, p],
+                        S::Close => vec![last, start],
+                    };
+                    last = *points.last().unwrap();
+                    let Some(rect) = tiny_skia::Rect::from_points(&points) else {
+                        continue;
+                    };
+                    let Some(rect) = tiny_skia::Rect::from_ltrb(
+                        rect.left() - pad,
+                        rect.top() - pad,
+                        rect.right() + pad,
+                        rect.bottom() + pad,
+                    ) else {
+                        continue;
+                    };
+                    if let Some(r) = rect.transform(ts) {
+                        out.push(r);
+                    }
+                }
+            }
+            // 画像（アイコン）の範囲は usvg が小さく返すことがあるので、断片全体の矩形にする
+            usvg::Node::Image(_) => return false,
+            usvg::Node::Text(text) => {
+                if let Some(r) = text.abs_stroke_bounding_box().transform(transform) {
+                    out.push(r);
+                }
+            }
+        }
+    }
+    true
+}
 fn screen_bounds(tree: &usvg::Tree, transform: tiny_skia::Transform) -> Option<tiny_skia::Rect> {
     if !tree.root().has_children() {
         return None;
@@ -662,23 +1149,122 @@ fn screen_bounds(tree: &usvg::Tree, transform: tiny_skia::Transform) -> Option<t
         .transform(transform)
         .map(|b| b.to_rect())
 }
+/// 描き直す範囲を 16 画素の升目にそろえ、印の付いた升目を横に続くものと、同じ幅で縦に続くものとで
+/// まとめた矩形にする（重ならない）。細い線の範囲が多くても数が増えすぎず、離れた範囲を一つに囲んで
+/// 間まで描くこともない。
+fn tile_regions(regions: &[tiny_skia::IntRect], w: i32, h: i32) -> Vec<tiny_skia::IntRect> {
+    const TILE: i32 = 16;
+    let (cols, rows) = ((w + TILE - 1) / TILE, (h + TILE - 1) / TILE);
+    if cols <= 0 || rows <= 0 {
+        return vec![];
+    }
+    let mut marked = vec![false; (cols * rows) as usize];
+    for r in regions {
+        let (c0, c1) = (r.left() / TILE, ((r.right() - 1) / TILE).min(cols - 1));
+        let (r0, r1) = (r.top() / TILE, ((r.bottom() - 1) / TILE).min(rows - 1));
+        for row in r0.max(0)..=r1 {
+            marked[(row * cols + c0.max(0)) as usize..=(row * cols + c1) as usize].fill(true);
+        }
+    }
+    let rect = |c0: i32, c1: i32, r0: i32, r1: i32| {
+        tiny_skia::IntRect::from_ltrb(c0 * TILE, r0 * TILE, (c1 * TILE).min(w), (r1 * TILE).min(h))
+    };
+    let mut out = vec![];
+    // 横に続く升目 (始まり, 終わり) と、それが始まった行
+    let mut open: Vec<(i32, i32, i32)> = vec![];
+    for row in 0..=rows {
+        let mut runs = vec![];
+        if row < rows {
+            let line = &marked[(row * cols) as usize..((row + 1) * cols) as usize];
+            let mut c = 0;
+            while c < cols {
+                if line[c as usize] {
+                    let start = c;
+                    while c < cols && line[c as usize] {
+                        c += 1;
+                    }
+                    runs.push((start, c));
+                } else {
+                    c += 1;
+                }
+            }
+        }
+        let mut next = vec![];
+        for (c0, c1, top) in open {
+            if let Some(i) = runs.iter().position(|r| *r == (c0, c1)) {
+                runs.swap_remove(i);
+                next.push((c0, c1, top));
+            } else {
+                out.extend(rect(c0, c1, top, row));
+            }
+        }
+        next.extend(runs.into_iter().map(|(c0, c1)| (c0, c1, row)));
+        open = next;
+    }
+    out
+}
+/// 画素をそのまま写す（tiny-skia の画像の描画は一般の変換を通るため、同じ倍率の写しには遅い）。
+/// `from` の位置から `size` の範囲を、`to` の位置へ。範囲は両方の画像の中にあること。
+fn copy_pixels(
+    src: &tiny_skia::Pixmap,
+    from: (i32, i32),
+    dst: &mut tiny_skia::Pixmap,
+    to: (i32, i32),
+    size: (i32, i32),
+) {
+    let (w, h) = (size.0.max(0) as usize, size.1.max(0) as usize);
+    let (sw, dw) = (src.width() as usize * 4, dst.width() as usize * 4);
+    let (sx, sy, tx, ty) = (
+        from.0 as usize,
+        from.1 as usize,
+        to.0 as usize,
+        to.1 as usize,
+    );
+    let data = src.data();
+    let out = dst.data_mut();
+    for row in 0..h {
+        let s = (sy + row) * sw + sx * 4;
+        let d = (ty + row) * dw + tx * 4;
+        out[d..d + w * 4].copy_from_slice(&data[s..s + w * 4]);
+    }
+}
+/// 範囲の画素を透明にする。
+fn clear_pixels(pixmap: &mut tiny_skia::Pixmap, region: &tiny_skia::IntRect) {
+    let stride = pixmap.width() as usize * 4;
+    let (x, y) = (region.x() as usize, region.y() as usize);
+    let (w, h) = (region.width() as usize, region.height() as usize);
+    let data = pixmap.data_mut();
+    for row in y..y + h {
+        data[row * stride + x * 4..row * stride + (x + w) * 4].fill(0);
+    }
+}
 /// 断片を順に描く。画面外の断片は中を見ずに飛ばす。
+/// `sprites` があれば、小さな断片は断片ごとの画像を作って覚え、重ねて描く。
 fn draw_layers(
-    layers: &[Arc<usvg::Tree>],
+    layers: &[Piece],
     transform: tiny_skia::Transform,
     pixmap: &mut tiny_skia::Pixmap,
+    mut sprites: Option<&mut Sprites>,
 ) {
     let (w, h) = (pixmap.width() as f32, pixmap.height() as f32);
-    for tree in layers {
-        let Some(b) = screen_bounds(tree, transform) else {
+    if let Some(sprites) = sprites.as_deref_mut() {
+        sprites.clock += 1;
+    }
+    for piece in layers {
+        let Some(b) = piece.screen_bounds(transform) else {
             continue;
         };
         if b.right() < -2. || b.bottom() < -2. || b.x() > w + 2. || b.y() > h + 2. {
             continue;
         }
+        if let Some(sprites) = sprites.as_deref_mut()
+            && sprites.draw(piece, b, piece.transform(transform), pixmap)
+        {
+            continue;
+        }
         render_visible(
-            tree.root(),
-            transform,
+            piece.tree.root(),
+            piece.transform(transform),
             tiny_skia::Transform::identity(),
             &mut pixmap.as_mut(),
         );
@@ -888,6 +1474,24 @@ fn selection_elements(doc: &Document, ids: &[Id], clip: Rect) -> String {
             ));
         }
     }
+    // 区間をつかむハンドル（線を 1 本だけ選んだとき）。ドラッグで折れる位置を調整する
+    let lines: Vec<_> = doc
+        .connectors
+        .iter()
+        .filter(|c| selected.contains(&c.id))
+        .collect();
+    if let [c] = lines.as_slice() {
+        for (_, p) in editing::segment_handles(doc, c) {
+            if !clip.expand(5.).contains(p) {
+                continue;
+            }
+            s.push_str(&format!(
+                "<rect x='{}' y='{}' width='8' height='8' rx='1.5' fill='#3974d7' stroke='white'/>",
+                p.x - 4.,
+                p.y - 4.
+            ));
+        }
+    }
     s
 }
 fn check_size(w: u32, h: u32) -> Result<()> {
@@ -958,8 +1562,15 @@ pub fn scene(doc: &Document, options: &Export) -> String {
             ));
         }
     }
-    for part in fragments(doc) {
-        s.push_str(&part);
+    for part in fragments(doc, None) {
+        if part.offset == Point::default() {
+            s.push_str(&part.svg);
+        } else {
+            s.push_str(&format!(
+                "<g transform='translate({} {})'>{}</g>",
+                part.offset.x, part.offset.y, part.svg
+            ));
+        }
     }
     if !options.selected.is_empty() {
         s.push_str(&selection_elements(doc, &options.selected, options.bounds));
@@ -969,15 +1580,92 @@ pub fn scene(doc: &Document, options: &Export) -> String {
 }
 /// 文書を描く順（線、図形）に分けた SVG 断片。断片ごとに解析結果を使い回せるよう、
 /// 一つの断片はほかの断片を参照せず、文書の座標のまま描く。
-fn fragments(doc: &Document) -> Vec<String> {
+fn fragments(doc: &Document, mut memo: Option<&mut Memo>) -> Vec<Fragment> {
     let mut parts = Vec::with_capacity(doc.connectors.len() + doc.nodes.len());
-    let routes = router::Router::new(doc).all();
+    let assets: std::collections::HashMap<Id, &Asset> =
+        doc.assets.iter().map(|a| (a.id, a)).collect();
+    if let Some(memo) = memo.as_deref_mut() {
+        let ids: HashSet<Id> = doc.nodes.iter().map(|n| n.id).collect();
+        memo.nodes.retain(|id, _| ids.contains(id));
+        let ids: HashSet<Id> = doc.connectors.iter().map(|c| c.id).collect();
+        memo.lines.retain(|id, _| ids.contains(id));
+    }
+    // レイヤーの奥から順に描き、同じレイヤーでは接続線を図形の上に描く（背面の図形に
+    // 矢印が隠れないように）。非表示のレイヤーは描かない。
+    let mut lines: Vec<(usize, Fragment, Option<Fragment>)> =
+        Vec::with_capacity(doc.connectors.len());
+    let routes = match memo.as_deref_mut() {
+        Some(memo) => memo.routing.all(doc),
+        None => router::Router::new(doc).all(),
+    };
     let points = routes.iter().map(|r| r.points.clone()).collect::<Vec<_>>();
-    let paths = geometry::connector_paths_for(doc, &points);
-    for (i, c) in doc.connectors.iter().enumerate() {
+    let bridges = geometry::bridges(doc, &points);
+    // 線ごとのアーチ（区間の番号順）。前回と同じ線・経路・アーチなら SVG を作り直さない
+    let mut own: std::collections::HashMap<usize, Vec<(usize, Vec<f64>)>> =
+        std::collections::HashMap::new();
+    for ((line, segment), at) in &bridges {
+        own.entry(*line).or_default().push((*segment, at.clone()));
+    }
+    for v in own.values_mut() {
+        v.sort_by_key(|(segment, _)| *segment);
+    }
+    for i in doc.connector_order() {
+        let c = &doc.connectors[i];
+        let mine = own.remove(&i).unwrap_or_default();
+        let reuse = memo
+            .as_deref()
+            .and_then(|m| m.lines.get(&c.id))
+            .filter(|m| {
+                m.connector == *c
+                    && m.route == routes[i]
+                    && m.bridges == mine
+                    && m.family == doc.font_family
+            });
+        let (line, text) = match reuse {
+            Some(m) => (m.line.clone(), m.text.clone()),
+            None => {
+                let (line, text) = line_svg(doc, c, i, &routes[i], &bridges);
+                if let Some(memo) = memo.as_deref_mut() {
+                    memo.lines.insert(
+                        c.id,
+                        LineMemo {
+                            connector: c.clone(),
+                            route: routes[i].clone(),
+                            bridges: mine,
+                            family: doc.font_family.clone(),
+                            line: line.clone(),
+                            text: text.clone(),
+                        },
+                    );
+                }
+                (line, text)
+            }
+        };
+        let points = &points[i];
+        // 文字は別の断片にし、中ほどの点を原点に書く（線の形が変わっても解析し直さない）
+        let text = text.map(|svg| Fragment {
+            svg,
+            offset: points[points.len() / 2],
+        });
+        lines.push((
+            doc.layer_rank(c.layer),
+            Fragment {
+                svg: line,
+                offset: Point::default(),
+            },
+            text,
+        ));
+    }
+    fn line_svg(
+        doc: &Document,
+        c: &Connector,
+        i: usize,
+        route: &router::Route,
+        bridges: &geometry::Bridges,
+    ) -> (String, Option<String>) {
+        let path = geometry::path_with(doc, i, &route.points, &route.curve, bridges);
         let mut s = String::new();
         s.push_str(&format!("<g id='line{}'>", c.id));
-        let path = &paths[i];
         let dash = if c.dashed {
             " stroke-dasharray='6 4'"
         } else {
@@ -985,14 +1673,10 @@ fn fragments(doc: &Document) -> Vec<String> {
         };
         s.push_str(&format!(
             "<path d='{path}' fill='none' stroke='{}' stroke-width='{}'{dash}/>",
-            color(if routes[i].resolved {
-                c.color
-            } else {
-                0xc53232
-            }),
+            color(if route.resolved { c.color } else { 0xc53232 }),
             c.width
         ));
-        let points = &points[i];
+        let points = &route.points;
         if points.len() > 1 {
             if c.arrow_end {
                 arrow(
@@ -1006,100 +1690,126 @@ fn fragments(doc: &Document) -> Vec<String> {
             if c.arrow_start {
                 arrow(&mut s, points[1], points[0], c.color, c.width);
             }
-            let p = points[points.len() / 2];
-            label(
-                &mut s,
-                &doc.font_family,
-                14.,
-                Rect {
-                    x: p.x - 80.,
-                    y: p.y - 30.,
-                    w: 160.,
-                    h: 24.,
-                },
-                &c.label,
-                0x243044,
-            );
         }
         s.push_str("</g>");
-        parts.push(s);
+        let text = (points.len() > 1 && !c.label.is_empty()).then(|| {
+            let mut svg = String::new();
+            label::connector_svg(&mut svg, &doc.font_family, c, Point::default());
+            svg
+        });
+        (s, text)
     }
-    for n in &doc.nodes {
-        let mut s = String::new();
-        let r = n.rect;
-        let x = r.x;
-        let y = r.y;
-        let w = r.w;
-        let h = r.h;
-        let attrs = format!(
-            "fill='{}' stroke='{}' stroke-width='{}'",
-            if matches!(n.shape, Shape::Text | Shape::Frame) {
-                "none".into()
-            } else {
-                color(n.fill)
-            },
-            color(n.stroke),
-            n.line_width
-        );
-        // 反転は図形だけに掛け、文字は反転しない
-        let flipped = (n.flip_h || n.flip_v) && shapes::geometry(n.shape).is_none();
-        if flipped {
-            let c = r.center();
-            s.push_str(&format!(
-                "<g transform='translate({} {}) scale({} {}) translate({} {})'>",
-                c.x,
-                c.y,
-                if n.flip_h { -1 } else { 1 },
-                if n.flip_v { -1 } else { 1 },
-                -c.x,
-                -c.y
-            ));
+    let mut lines = lines.into_iter().peekable();
+    for n in doc.node_order().into_iter().map(|i| &doc.nodes[i]) {
+        let rank = doc.layer_rank(n.layer);
+        // 奥のレイヤーの線は、手前のレイヤーの図形より先に描く
+        while let Some((_, line, text)) = lines.next_if(|(r, _, _)| *r < rank) {
+            parts.push(line);
+            parts.extend(text);
         }
-        match n.shape{
-            Shape::Rectangle|Shape::Rounded|Shape::Frame=>s.push_str(&format!("<rect x='{x}' y='{y}' width='{w}' height='{h}' rx='{}' {attrs}/>",if n.shape==Shape::Rounded{12.}else{0.})),
-            Shape::Ellipse=>s.push_str(&format!("<ellipse cx='{}' cy='{}' rx='{}' ry='{}' {attrs}/>",x+w/2.,y+h/2.,w/2.,h/2.)),
-            Shape::Diamond=>s.push_str(&format!("<path d='M {} {y} L {} {} L {} {} L {x} {} Z' {attrs}/>",x+w/2.,x+w,y+h/2.,x+w/2.,y+h,y+h/2.)),
-            Shape::Triangle=>s.push_str(&format!("<path d='M {} {y} L {} {} H {x} Z' {attrs}/>",x+w/2.,x+w,y+h)),
-            Shape::Cylinder=>{
-                let ry=(h/6.).min(w/4.);
-                s.push_str(&format!("<path d='M {x} {} V {} A {} {ry} 0 0 0 {} {} V {} Z' {attrs}/><ellipse cx='{}' cy='{}' rx='{}' ry='{ry}' {attrs}/>",y+ry,y+h-ry,w/2.,x+w,y+h-ry,y+ry,x+w/2.,y+ry,w/2.));
+        // 図形は自分の左上を原点に書く
+        let offset = Point::new(n.rect.x, n.rect.y);
+        let local = Node {
+            rect: Rect {
+                x: 0.,
+                y: 0.,
+                ..n.rect
             },
-            Shape::Cloud=>s.push_str(&format!("<path transform='translate({x} {y}) scale({} {})' d='M 18 65 C -5 65 -5 30 18 30 C 12 0 55 -8 62 15 C 88 0 105 25 90 38 C 115 55 96 80 78 70 H 20 Z' {attrs}/>",w/100.,h/80.)),
-            Shape::Icon=>{if let Some(a)=doc.assets.iter().find(|a|Some(a.id)==n.asset){s.push_str(&format!("<image x='{x}' y='{y}' width='{w}' height='{}' preserveAspectRatio='xMidYMid meet' href='data:image/svg+xml;base64,{}'/>",(h-24.).max(8.),STANDARD.encode(a.svg.as_bytes())));}},
-            Shape::Text=>{}
-            Shape::Junction=>s.push_str(&format!("<circle cx='{}' cy='{}' r='{}' fill='#243044'/>",x+w/2.,y+h/2.,w.min(h)/2.)),
-            _=>{
-                let geometry=shapes::node_geometry(n).expect("extended shape geometry");
-                s.push_str(&format!("<path d='{}' fill-rule='evenodd' {attrs}/>",geometry.outline.svg(r)));
-                s.push_str(&format!("<path d='{}' fill='none' stroke='{}' stroke-width='{}'/>",geometry.detail.svg(r),color(n.stroke),n.line_width));
-            },
-        }
-        if flipped {
-            s.push_str("</g>");
-        }
-        let text_rect = if n.shape == Shape::Icon {
-            Rect {
-                x,
-                y: y + h - 24.,
-                w,
-                h: 24.,
-            }
-        } else if let Some(geometry) = shapes::node_geometry(n) {
-            geometry.text_rect(r)
-        } else {
-            r
+            ..n.clone()
         };
-        label(
-            &mut s,
-            &doc.font_family,
-            n.font_size,
-            text_rect,
-            &n.label,
-            0x243044,
-        );
-        parts.push(s);
+        let asset = local
+            .asset
+            .filter(|_| local.shape == Shape::Icon)
+            .and_then(|id| assets.get(&id).copied());
+        let svg = match memo.as_deref_mut() {
+            Some(memo) => match memo.nodes.get(&n.id) {
+                Some(m)
+                    if m.node == local
+                        && m.family == doc.font_family
+                        && m.asset.as_deref() == asset.map(|a| a.svg.as_str()) =>
+                {
+                    m.svg.clone()
+                }
+                _ => {
+                    let svg = node_svg(&doc.font_family, asset, &local);
+                    memo.nodes.insert(
+                        n.id,
+                        NodeMemo {
+                            family: doc.font_family.clone(),
+                            asset: asset.map(|a| a.svg.clone()),
+                            svg: svg.clone(),
+                            node: local,
+                        },
+                    );
+                    svg
+                }
+            },
+            None => node_svg(&doc.font_family, asset, &local),
+        };
+        parts.push(Fragment { svg, offset });
+    }
+    for (_, line, text) in lines {
+        parts.push(line);
+        parts.extend(text);
     }
     parts
+}
+/// 図形 1 つの SVG（文書の座標のまま。呼び出し側で左上を原点にした図形を渡す）。
+fn node_svg(family: &str, asset: Option<&Asset>, n: &Node) -> String {
+    let mut s = String::new();
+    let r = n.rect;
+    let x = r.x;
+    let y = r.y;
+    let w = r.w;
+    let h = r.h;
+    let attrs = format!(
+        "fill='{}' stroke='{}' stroke-width='{}'",
+        if matches!(n.shape, Shape::Text | Shape::Frame) {
+            "none".into()
+        } else {
+            color(n.fill)
+        },
+        color(n.stroke),
+        n.line_width
+    );
+    // 反転は図形だけに掛け、文字は反転しない
+    let flipped = (n.flip_h || n.flip_v) && shapes::geometry(n.shape).is_none();
+    if flipped {
+        let c = r.center();
+        s.push_str(&format!(
+            "<g transform='translate({} {}) scale({} {}) translate({} {})'>",
+            c.x,
+            c.y,
+            if n.flip_h { -1 } else { 1 },
+            if n.flip_v { -1 } else { 1 },
+            -c.x,
+            -c.y
+        ));
+    }
+    match n.shape{
+        Shape::Rectangle|Shape::Rounded|Shape::Frame=>s.push_str(&format!("<rect x='{x}' y='{y}' width='{w}' height='{h}' rx='{}' {attrs}/>",if n.shape==Shape::Rounded{12.}else{0.})),
+        Shape::Ellipse=>s.push_str(&format!("<ellipse cx='{}' cy='{}' rx='{}' ry='{}' {attrs}/>",x+w/2.,y+h/2.,w/2.,h/2.)),
+        Shape::Diamond=>s.push_str(&format!("<path d='M {} {y} L {} {} L {} {} L {x} {} Z' {attrs}/>",x+w/2.,x+w,y+h/2.,x+w/2.,y+h,y+h/2.)),
+        Shape::Triangle=>s.push_str(&format!("<path d='M {} {y} L {} {} H {x} Z' {attrs}/>",x+w/2.,x+w,y+h)),
+        Shape::Cylinder=>{
+            let ry=(h/6.).min(w/4.);
+            s.push_str(&format!("<path d='M {x} {} V {} A {} {ry} 0 0 0 {} {} V {} Z' {attrs}/><ellipse cx='{}' cy='{}' rx='{}' ry='{ry}' {attrs}/>",y+ry,y+h-ry,w/2.,x+w,y+h-ry,y+ry,x+w/2.,y+ry,w/2.));
+        },
+        Shape::Cloud=>s.push_str(&format!("<path transform='translate({x} {y}) scale({} {})' d='M 18 65 C -5 65 -5 30 18 30 C 12 0 55 -8 62 15 C 88 0 105 25 90 38 C 115 55 96 80 78 70 H 20 Z' {attrs}/>",w/100.,h/80.)),
+        Shape::Icon=>{if let Some(a)=asset{let i=label::icon_image_rect(n);s.push_str(&format!("<image x='{}' y='{}' width='{}' height='{}' preserveAspectRatio='xMidYMid meet' href='data:image/svg+xml;base64,{}'/>",i.x,i.y,i.w,i.h,STANDARD.encode(crate::tint::icon_svg(n,a).as_bytes())));}},
+        Shape::Text=>{}
+        Shape::Junction=>s.push_str(&format!("<circle cx='{}' cy='{}' r='{}' fill='#243044'/>",x+w/2.,y+h/2.,w.min(h)/2.)),
+        _=>{
+            let geometry=shapes::node_geometry(n).expect("extended shape geometry");
+            s.push_str(&format!("<path d='{}' fill-rule='evenodd' {attrs}/>",geometry.outline.svg(r)));
+            s.push_str(&format!("<path d='{}' fill='none' stroke='{}' stroke-width='{}'/>",geometry.detail.svg(r),color(n.stroke),n.line_width));
+        },
+    }
+    if flipped {
+        s.push_str("</g>");
+    }
+    label::node_svg(&mut s, family, n);
+    s
 }
 fn arrow(s: &mut String, a: Point, b: Point, c: u32, width: f64) {
     let l = a.distance(b);
@@ -1119,16 +1829,6 @@ fn arrow(s: &mut String, a: Point, b: Point, c: u32, width: f64) {
         b.y - uy * size - ux * size / 2.,
         color(c)
     ));
-}
-fn label(s: &mut String, family: &str, size: f64, r: Rect, text: &str, c: u32) {
-    if text.is_empty() {
-        return;
-    }
-    let lines: Vec<_> = text.lines().collect();
-    let top = r.y + r.h / 2. - (lines.len().saturating_sub(1) as f64) * size * 0.65 + size * 0.35;
-    for (i, line) in lines.iter().enumerate() {
-        s.push_str(&format!("<text x='{}' y='{}' font-family='{}' font-size='{size}' text-anchor='middle' fill='{}'>{}</text>",r.x+r.w/2.,top+i as f64*size*1.3,escape(family),color(c),escape(line)));
-    }
 }
 #[cfg(test)]
 mod flat_tests {

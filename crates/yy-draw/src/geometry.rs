@@ -81,11 +81,94 @@ pub fn distance_to_segment(p: Point, a: Point, b: Point) -> f64 {
     let t = (((p.x - a.x) * ab.x + (p.y - a.y) * ab.y) / l).clamp(0., 1.);
     p.distance(Point::new(a.x + ab.x * t, a.y + ab.y * t))
 }
+/// 制御点を順に通る滑らかな曲線を折れ線で近似する。端の向き（`start`: 出る向き、
+/// `end`: 入る向き）があれば、図形の辺に垂直に出入りする。
+pub fn curve(controls: &[Point], start: Option<Point>, end: Option<Point>) -> Vec<Point> {
+    if controls.len() < 2 {
+        return controls.to_vec();
+    }
+    sample_curve(&curve_segments(controls, start, end))
+}
+/// 曲線を、点を順に通る 3 次ベジェ（始点・制御点 2 つ・終点）の列にする。
+pub fn curve_segments(
+    controls: &[Point],
+    start: Option<Point>,
+    end: Option<Point>,
+) -> Vec<[Point; 4]> {
+    let n = controls.len();
+    if n < 2 {
+        return vec![];
+    }
+    let sub = |a: Point, b: Point| Point::new(a.x - b.x, a.y - b.y);
+    let scale = |a: Point, k: f64| Point::new(a.x * k, a.y * k);
+    let tangents: Vec<Point> = (0..n)
+        .map(|i| {
+            if i == 0 {
+                let d = controls[0].distance(controls[1]);
+                start.map_or_else(|| sub(controls[1], controls[0]), |s| scale(s, d * 1.5))
+            } else if i == n - 1 {
+                let d = controls[n - 2].distance(controls[n - 1]);
+                end.map_or_else(
+                    || sub(controls[n - 1], controls[n - 2]),
+                    |e| scale(e, d * 1.5),
+                )
+            } else {
+                scale(sub(controls[i + 1], controls[i - 1]), 0.5)
+            }
+        })
+        .collect();
+    (0..n - 1)
+        .map(|i| {
+            let (p0, p3) = (controls[i], controls[i + 1]);
+            let p1 = Point::new(p0.x + tangents[i].x / 3., p0.y + tangents[i].y / 3.);
+            let p2 = Point::new(p3.x - tangents[i + 1].x / 3., p3.y - tangents[i + 1].y / 3.);
+            [p0, p1, p2, p3]
+        })
+        .collect()
+}
+/// ベジェの列を折れ線にする（当たり判定・交差・矢印の向き・draw.io に使う）。
+pub fn sample_curve(segments: &[[Point; 4]]) -> Vec<Point> {
+    let Some(first) = segments.first() else {
+        return vec![];
+    };
+    let mut out = vec![first[0]];
+    for &[p0, p1, p2, p3] in segments {
+        let steps = ((p0.distance(p3) / 6.).ceil() as usize).clamp(4, 32);
+        for k in 1..=steps {
+            let t = k as f64 / steps as f64;
+            let u = 1. - t;
+            let (a, b, c, d) = (u * u * u, 3. * u * u * t, 3. * u * t * t, t * t * t);
+            out.push(Point::new(
+                a * p0.x + b * p1.x + c * p2.x + d * p3.x,
+                a * p0.y + b * p1.y + c * p2.y + d * p3.y,
+            ));
+        }
+    }
+    out
+}
 pub fn hit(doc: &Document, p: Point, tolerance: f64) -> Option<Id> {
-    doc.nodes
-        .iter()
+    hit_where(doc, p, tolerance, |_| true)
+}
+/// `allowed` が真の図形・線だけから、見えているいちばん手前のものを選ぶ（非表示のレイヤーは除く）。
+pub fn hit_where(
+    doc: &Document,
+    p: Point,
+    tolerance: f64,
+    allowed: impl Fn(Id) -> bool,
+) -> Option<Id> {
+    // 描く順と同じく、手前のレイヤーから選ぶ。同じレイヤーでは線が図形の上にある
+    let node = doc
+        .node_order()
+        .into_iter()
         .rev()
+        .map(|i| &doc.nodes[i])
+        .filter(|n| allowed(n.id))
         .find(|n| {
+            // 図形の外に置いた文字も図形の一部として選べる
+            let outside = !n.label.is_empty() && label::outside(n);
+            if outside && label::node_label_rect(n).expand(tolerance / 2.).contains(p) {
+                return true;
+            }
             shapes::visual_rect(n).expand(tolerance / 2.).contains(p)
                 && (n.shape != Shape::Frame || !n.rect.expand(-tolerance).contains(p))
                 && shapes::node_geometry(n).is_none_or(|g| {
@@ -96,23 +179,24 @@ pub fn hit(doc: &Document, p: Point, tolerance: f64) -> Option<Id> {
                         ))
                         || g.near_outline(n.rect, p, tolerance / 2.)
                 })
-        })
-        .map(|n| n.id)
-        .or_else(|| {
-            let router = crate::router::Router::new(doc);
-            doc.connectors
-                .iter()
-                .rev()
-                .find(|c| {
-                    rounded_points(&router.route(c).points, c.corner_radius)
-                        .windows(2)
-                        .any(|s| {
-                            distance_to_segment(p, s[0], s[1])
-                                <= tolerance + if doc.jumps { doc.jump_radius } else { 0. }
-                        })
+        });
+    let node_rank = node.map(|n| doc.layer_rank(n.layer));
+    let router = crate::router::Router::new(doc);
+    let line = doc
+        .connector_order()
+        .into_iter()
+        .rev()
+        .map(|i| &doc.connectors[i])
+        .filter(|c| allowed(c.id) && node_rank.is_none_or(|r| doc.layer_rank(c.layer) >= r))
+        .find(|c| {
+            rounded_points(&router.route(c).points, c.corner_radius)
+                .windows(2)
+                .any(|s| {
+                    distance_to_segment(p, s[0], s[1])
+                        <= tolerance + if doc.jumps { doc.jump_radius } else { 0. }
                 })
-                .map(|c| c.id)
-        })
+        });
+    line.map(|c| c.id).or(node.map(|n| n.id))
 }
 
 /// Index segment bounds, then choose exactly one bridge at each crossing.
@@ -193,7 +277,35 @@ fn crossings(segments: &[Segment]) -> Crossings {
     crossings
 }
 pub fn connector_paths_for(doc: &Document, routes: &[Vec<Point>]) -> Vec<String> {
-    use std::collections::HashMap;
+    paths(doc, routes, &[])
+}
+/// 経路から線の SVG パスを作る。曲線は、交差のアーチがなければベジェのまま書く
+/// （折れ線より短く、拡大しても滑らか）。
+pub fn route_paths(doc: &Document, routes: &[crate::router::Route]) -> Vec<String> {
+    let points: Vec<_> = routes.iter().map(|r| r.points.clone()).collect();
+    let curves: Vec<_> = routes.iter().map(|r| r.curve.as_slice()).collect();
+    paths(doc, &points, &curves)
+}
+fn paths(doc: &Document, routes: &[Vec<Point>], curves: &[&[[Point; 4]]]) -> Vec<String> {
+    let bridges = bridges(doc, routes);
+    routes
+        .iter()
+        .enumerate()
+        .map(|(index, path)| {
+            path_with(
+                doc,
+                index,
+                path,
+                curves.get(index).copied().unwrap_or(&[]),
+                &bridges,
+            )
+        })
+        .collect()
+}
+/// 交差でアーチを描く位置（線の番号・区間の番号 → 区間の始点からの距離）。
+pub type Bridges = std::collections::HashMap<(usize, usize), Vec<f64>>;
+/// どの線のどの区間に、交差のアーチを描くか。
+pub fn bridges(doc: &Document, routes: &[Vec<Point>]) -> Bridges {
     let crossings = if doc.jumps && doc.connectors.iter().any(|c| c.jump != Jump::Never) {
         let segments: Vec<_> = routes
             .iter()
@@ -211,7 +323,7 @@ pub fn connector_paths_for(doc: &Document, routes: &[Vec<Point>]) -> Vec<String>
     } else {
         Crossings::new()
     };
-    let mut bridges = HashMap::<(usize, usize), Vec<f64>>::new();
+    let mut bridges = Bridges::new();
     for participants in crossings.values() {
         let winner = participants
             .iter()
@@ -229,11 +341,30 @@ pub fn connector_paths_for(doc: &Document, routes: &[Vec<Point>]) -> Vec<String>
             }
         }
     }
-    routes
-        .iter()
-        .enumerate()
-        .map(|(index, path)| build_path(doc, index, path, &bridges))
-        .collect()
+    bridges
+}
+/// 線 1 本の SVG パス。曲線は、アーチがなければベジェのまま書く（折れ線より短く、
+/// 拡大しても滑らか）。
+pub fn path_with(
+    doc: &Document,
+    index: usize,
+    points: &[Point],
+    curve: &[[Point; 4]],
+    bridges: &Bridges,
+) -> String {
+    if !curve.is_empty() && (0..points.len()).all(|s| !bridges.contains_key(&(index, s))) {
+        bezier_path(curve)
+    } else {
+        build_path(doc, index, points, bridges)
+    }
+}
+fn bezier_path(curve: &[[Point; 4]]) -> String {
+    use std::fmt::Write;
+    let mut out = format!("M {} {}", curve[0][0].x, curve[0][0].y);
+    for [_, a, b, c] in curve {
+        let _ = write!(out, " C {} {}, {} {}, {} {}", a.x, a.y, b.x, b.y, c.x, c.y);
+    }
+    out
 }
 pub fn connector_path(doc: &Document, index: usize) -> String {
     connector_paths(doc).get(index).cloned().unwrap_or_default()

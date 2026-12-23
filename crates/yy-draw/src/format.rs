@@ -77,10 +77,135 @@ pub fn encode(doc: &Document) -> Result<Vec<u8>> {
             data: postcard::to_allocvec(&styles).map_err(|e| e.to_string())?,
         });
     }
+    // 文字の書式: (ID, 位置, 基準, 色, Markdown)。既定と違う図形・線だけ
+    let text_styles: Vec<TextEntry> = doc
+        .nodes
+        .iter()
+        .chain(doc.pages.iter().flat_map(|p| &p.nodes))
+        .map(|n| (n.id, n.text))
+        .chain(
+            doc.connectors
+                .iter()
+                .chain(doc.pages.iter().flat_map(|p| &p.connectors))
+                .map(|c| (c.id, c.text)),
+        )
+        .filter(|(_, t)| *t != TextStyle::default())
+        .map(|(id, t)| {
+            (
+                id,
+                t.position.index(),
+                t.anchor.index(),
+                t.color,
+                t.markdown,
+            )
+        })
+        .collect();
+    if !text_styles.is_empty() {
+        chunks.push(Chunk {
+            kind: *b"TSTY",
+            flags: 1,
+            id: 0,
+            data: postcard::to_allocvec(&text_styles).map_err(|e| e.to_string())?,
+        });
+    }
+    // アイコン画像の色: (ID, 色)
+    let icon_colors: Vec<(Id, u32)> = doc
+        .nodes
+        .iter()
+        .chain(doc.pages.iter().flat_map(|p| &p.nodes))
+        .filter_map(|n| n.icon_color.map(|c| (n.id, c)))
+        .collect();
+    if !icon_colors.is_empty() {
+        chunks.push(Chunk {
+            kind: *b"ICOL",
+            flags: 1,
+            id: 0,
+            data: postcard::to_allocvec(&icon_colors).map_err(|e| e.to_string())?,
+        });
+    }
+    // レイヤー: (一覧, 今のレイヤー, レイヤー 0 以外に置いた図形・線)
+    let layered: Vec<(Id, Id)> = doc
+        .nodes
+        .iter()
+        .chain(doc.pages.iter().flat_map(|p| &p.nodes))
+        .map(|n| (n.id, n.layer))
+        .chain(
+            doc.connectors
+                .iter()
+                .chain(doc.pages.iter().flat_map(|p| &p.connectors))
+                .map(|c| (c.id, c.layer)),
+        )
+        .filter(|(_, l)| *l != 0)
+        .collect();
+    let has_layers = doc.layers != [Layer::base()] || doc.active_layer != 0 || !layered.is_empty();
+    if has_layers {
+        chunks.push(Chunk {
+            kind: *b"LAYR",
+            flags: 1,
+            id: 0,
+            data: postcard::to_allocvec(&(&doc.layers, doc.active_layer, &layered))
+                .map_err(|e| e.to_string())?,
+        });
+    }
+    // 曲線の線の ID
+    let curved: Vec<Id> = doc
+        .connectors
+        .iter()
+        .chain(doc.pages.iter().flat_map(|p| &p.connectors))
+        .filter(|c| c.curved)
+        .map(|c| c.id)
+        .collect();
+    if !curved.is_empty() {
+        chunks.push(Chunk {
+            kind: *b"CURV",
+            flags: 1,
+            id: 0,
+            data: postcard::to_allocvec(&curved).map_err(|e| e.to_string())?,
+        });
+    }
+    // グループのリンク: 今あるグループで、自分以外へリンクするものだけ
+    let groups: std::collections::HashSet<Id> = doc
+        .nodes
+        .iter()
+        .chain(doc.pages.iter().flat_map(|p| &p.nodes))
+        .filter_map(|n| n.group)
+        .chain(
+            doc.connectors
+                .iter()
+                .chain(doc.pages.iter().flat_map(|p| &p.connectors))
+                .filter_map(|c| c.group),
+        )
+        .collect();
+    let links: Vec<(Id, Id)> = doc
+        .links
+        .iter()
+        .filter(|(g, l)| g != l && groups.contains(g))
+        .map(|(g, l)| (*g, *l))
+        .collect();
+    if !links.is_empty() {
+        chunks.push(Chunk {
+            kind: *b"GLNK",
+            flags: 1,
+            id: 0,
+            data: postcard::to_allocvec(&links).map_err(|e| e.to_string())?,
+        });
+    }
     for chunk in &doc.extra_chunks {
         if chunk.flags & 1 != 0
             || (chunk.id == 0
-                && matches!(&chunk.kind, b"DOCS" | b"ASTS" | b"CRNR" | b"GRPS" | b"NSTY"))
+                && matches!(
+                    &chunk.kind,
+                    b"DOCS"
+                        | b"ASTS"
+                        | b"CRNR"
+                        | b"GRPS"
+                        | b"NSTY"
+                        | b"TSTY"
+                        | b"ICOL"
+                        | b"LAYR"
+                        | b"CURV"
+                        | b"GLNK"
+                ))
         {
             return Err("未知の必須チャンクは保存できません".into());
         }
@@ -131,7 +256,13 @@ pub fn encode(doc: &Document) -> Result<Vec<u8>> {
         .iter()
         .chain(doc.pages.iter().flat_map(|p| &p.nodes))
         .any(|n| n.shape.is_extended());
-    let minor: u16 = if !styles.is_empty() {
+    let minor: u16 = if has_layers || !curved.is_empty() || !links.is_empty() {
+        9
+    } else if !icon_colors.is_empty() {
+        8
+    } else if !text_styles.is_empty() {
+        7
+    } else if !styles.is_empty() {
         6
     } else if new_shapes {
         5
@@ -154,7 +285,7 @@ pub fn decode(bytes: &[u8]) -> Result<Document> {
     if bytes.len() < 52 || &bytes[..8] != MAGIC {
         return Err("yydraw 形式ではありません".into());
     }
-    if bytes[8..10] != [1, 0] || u16::from_le_bytes(bytes[10..12].try_into().unwrap()) > 6 {
+    if bytes[8..10] != [1, 0] || u16::from_le_bytes(bytes[10..12].try_into().unwrap()) > 9 {
         return Err("未対応のファイル版です".into());
     }
     let len = u64::from_le_bytes(bytes[12..20].try_into().unwrap());
@@ -187,6 +318,11 @@ fn decode_chunks(body: &[u8]) -> Result<Document> {
     let mut corners = Vec::<(Id, f64)>::new();
     let mut groups = Vec::<(Id, Id)>::new();
     let mut styles_data = Vec::<(Id, u8, Option<Point>)>::new();
+    let mut text_data = Vec::<TextEntry>::new();
+    let mut icon_data = Vec::<(Id, u32)>::new();
+    let mut layer_data: Option<LayerEntry> = None;
+    let mut curve_data = Vec::<Id>::new();
+    let mut link_data = Vec::<(Id, Id)>::new();
     let mut extras = vec![];
     let mut ranges = vec![];
     let mut ids = std::collections::HashSet::new();
@@ -220,6 +356,21 @@ fn decode_chunks(body: &[u8]) -> Result<Document> {
             }
             (b"NSTY", 0) => {
                 styles_data = postcard::from_bytes(data).map_err(|e| e.to_string())?;
+            }
+            (b"TSTY", 0) => {
+                text_data = postcard::from_bytes(data).map_err(|e| e.to_string())?;
+            }
+            (b"ICOL", 0) => {
+                icon_data = postcard::from_bytes(data).map_err(|e| e.to_string())?;
+            }
+            (b"LAYR", 0) => {
+                layer_data = Some(postcard::from_bytes(data).map_err(|e| e.to_string())?);
+            }
+            (b"CURV", 0) => {
+                curve_data = postcard::from_bytes(data).map_err(|e| e.to_string())?;
+            }
+            (b"GLNK", 0) => {
+                link_data = postcard::from_bytes(data).map_err(|e| e.to_string())?;
             }
             _ => {
                 if flags & 1 != 0 {
@@ -299,8 +450,117 @@ fn decode_chunks(body: &[u8]) -> Result<Document> {
     if !node_styles.is_empty() {
         return Err("反転・吹き出しの情報に対応する図形がありません".into());
     }
+    let mut texts = std::collections::HashMap::new();
+    for (id, position, anchor, color, markdown) in text_data {
+        let style = match (
+            LabelPosition::from_index(position),
+            Anchor::from_index(anchor),
+        ) {
+            (Some(position), Some(anchor)) if color <= 0xffffff => TextStyle {
+                position,
+                anchor,
+                color,
+                markdown,
+            },
+            _ => return Err("文字の書式の保存情報が不正です".into()),
+        };
+        if texts.insert(id, style).is_some() {
+            return Err("文字の書式の保存情報が重複しています".into());
+        }
+    }
+    for n in doc
+        .nodes
+        .iter_mut()
+        .chain(doc.pages.iter_mut().flat_map(|p| &mut p.nodes))
+    {
+        if let Some(t) = texts.remove(&n.id) {
+            n.text = t;
+        }
+    }
+    for c in doc
+        .connectors
+        .iter_mut()
+        .chain(doc.pages.iter_mut().flat_map(|p| &mut p.connectors))
+    {
+        if let Some(t) = texts.remove(&c.id) {
+            c.text = t;
+        }
+    }
+    if !texts.is_empty() {
+        return Err("文字の書式に対応する図形・線がありません".into());
+    }
+    let mut icons = std::collections::HashMap::new();
+    for (id, color) in icon_data {
+        if color > 0xffffff || icons.insert(id, color).is_some() {
+            return Err("アイコンの色の保存情報が不正です".into());
+        }
+    }
+    for n in doc
+        .nodes
+        .iter_mut()
+        .chain(doc.pages.iter_mut().flat_map(|p| &mut p.nodes))
+    {
+        n.icon_color = icons.remove(&n.id);
+    }
+    if !icons.is_empty() {
+        return Err("アイコンの色に対応する図形がありません".into());
+    }
+    doc.layers = vec![Layer::base()];
+    doc.active_layer = 0;
+    if let Some((layers, active, assigned)) = layer_data {
+        doc.layers = layers;
+        doc.active_layer = active;
+        let mut map = std::collections::HashMap::new();
+        for (id, layer) in assigned {
+            if map.insert(id, layer).is_some() {
+                return Err("レイヤーの保存情報が重複しています".into());
+            }
+        }
+        for n in doc
+            .nodes
+            .iter_mut()
+            .chain(doc.pages.iter_mut().flat_map(|p| &mut p.nodes))
+        {
+            n.layer = map.remove(&n.id).unwrap_or(0);
+        }
+        for c in doc
+            .connectors
+            .iter_mut()
+            .chain(doc.pages.iter_mut().flat_map(|p| &mut p.connectors))
+        {
+            c.layer = map.remove(&c.id).unwrap_or(0);
+        }
+        if !map.is_empty() {
+            return Err("レイヤーに対応する図形・線がありません".into());
+        }
+    }
+    let mut curves: std::collections::HashSet<Id> = std::collections::HashSet::new();
+    for id in curve_data {
+        if !curves.insert(id) {
+            return Err("曲線の保存情報が重複しています".into());
+        }
+    }
+    for c in doc
+        .connectors
+        .iter_mut()
+        .chain(doc.pages.iter_mut().flat_map(|p| &mut p.connectors))
+    {
+        c.curved = curves.remove(&c.id);
+    }
+    if !curves.is_empty() {
+        return Err("曲線に対応する線がありません".into());
+    }
+    for (group, link) in link_data {
+        if doc.links.insert(group, link).is_some() {
+            return Err("グループのリンクが重複しています".into());
+        }
+    }
     Ok(doc)
 }
+/// レイヤーの保存形: (一覧, 今のレイヤー, (図形・線の ID, レイヤー))。
+type LayerEntry = (Vec<Layer>, Id, Vec<(Id, Id)>);
+/// 文字の書式の保存形: (ID, 位置, 基準, 色, Markdown)。
+type TextEntry = (Id, u8, u8, u32, bool);
 #[derive(Deserialize)]
 struct Legacy {
     nodes: Vec<Node>,

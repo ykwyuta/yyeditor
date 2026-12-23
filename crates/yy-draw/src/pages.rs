@@ -120,6 +120,10 @@ impl Document {
             n.rect.x += offset.x;
             n.rect.y += offset.y;
             n.asset = n.asset.and_then(|id| map.get(&id).copied());
+            // 貼り付け先にないレイヤーのものは今のレイヤーに置く
+            if self.layer(n.layer).is_none() {
+                n.layer = self.active_layer;
+            }
             if let Some(group) = n.group {
                 n.group = Some(*groups.entry(group).or_insert_with(|| self.id()));
             }
@@ -129,6 +133,9 @@ impl Document {
         for c in &source.connectors {
             let mut c = c.clone();
             c.id = self.id();
+            if self.layer(c.layer).is_none() {
+                c.layer = self.active_layer;
+            }
             if let Some(group) = c.group {
                 c.group = Some(*groups.entry(group).or_insert_with(|| self.id()));
             }
@@ -151,6 +158,7 @@ impl Document {
             selected.push(c.id);
             self.connectors.push(c);
         }
+        self.link_pasted(source, &groups);
         for pack in &source.packs {
             let mut pack = pack.clone();
             pack.assets = pack
@@ -247,6 +255,7 @@ impl Document {
         {
             return Err("グループの ID が他の要素と重複しています".into());
         }
+        self.validate_layers(&all)?;
         let assets: HashSet<_> = self.assets.iter().map(|a| a.id).collect();
         let mut packs = HashSet::new();
         for p in &self.packs {

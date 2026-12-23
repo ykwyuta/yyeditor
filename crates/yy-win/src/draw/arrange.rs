@@ -16,6 +16,9 @@ pub(super) const ITEMS: &[(u16, &str)] = &[
     (DISTRIBUTE_Y, "上下に均等配置"),
     (ALIGN_SELECTION, "選択したオブジェクトを基準に整列"),
     (ALIGN_PAGE, "ページを基準に整列"),
+    (super::layers::EDIT_GROUP, "グループを編集\tCtrl+E"),
+    (super::layers::EXIT_GROUP, "グループの編集を終了\tEsc"),
+    (super::layers::UNLINK, "グループのリンクを解除"),
 ];
 fn action(id: u16) -> Option<layout::Align> {
     use layout::Align::*;
@@ -87,6 +90,15 @@ pub(super) fn handle(_hwnd: HWND, id: u16) -> bool {
     });
     true
 }
+/// 右クリックで選べる色の変更（区切りの後に出す）。
+const COLOR_ITEMS: &[(u16, &str)] = &[
+    (0, ""),
+    (super::colors::FILL, "塗りの色…"),
+    (super::colors::LINE, "線の色…"),
+    (super::colors::TEXT, "文字の色…"),
+    (super::colors::ICON, "アイコンの色…"),
+    (super::colors::ICON_RESET, "アイコンを元の色に戻す"),
+];
 pub(super) fn context_menu(hwnd: HWND, screen: Point) {
     let target = with(|a| unsafe {
         if a.drag.is_some() {
@@ -108,16 +120,17 @@ pub(super) fn context_menu(hwnd: HWND, screen: Point) {
         }
         let q = a.document_point(Point::new(p.x as f64, p.y as f64));
         let tab = a.current();
-        if let Some(hit) = geometry::hit(&tab.doc, q, 6. / tab.zoom)
+        if let Some(hit) = geometry::hit_where(&tab.doc, q, 6. / tab.zoom, tab.allowed())
             && !tab.selected.contains(&hit)
         {
-            tab.selected = tab.doc.expanded_selection(&[hit]);
+            tab.selected = tab.expand(&[hit]);
             a.properties();
             a.invalidate();
         }
         let menu = CreatePopupMenu().ok()?;
-        for &(id, label) in ITEMS {
-            if AppendMenuW(menu, MF_STRING, id as usize, &HSTRING::from(label)).is_err() {
+        for &(id, label) in ITEMS.iter().chain(COLOR_ITEMS) {
+            let flags = if id == 0 { MF_SEPARATOR } else { MF_STRING };
+            if AppendMenuW(menu, flags, id as usize, &HSTRING::from(label)).is_err() {
                 let _ = DestroyMenu(menu);
                 return None;
             }

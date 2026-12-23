@@ -1,8 +1,22 @@
 //! Native color palette with RGB entry and sixteen custom swatches.
 use super::*;
 use windows::Win32::{Foundation::COLORREF, Graphics::Gdi::*, UI::Controls::Dialogs::*};
-pub const FILL: u16 = 40;
-pub const LINE: u16 = 41;
+// メニューの 40～42（線の矢印・破線の切り替え）と重ならない番号にする
+pub const FILL: u16 = 73;
+pub const LINE: u16 = 74;
+pub const TEXT: u16 = 75;
+pub const ICON: u16 = 76;
+/// アイコンの色を素材の元の色に戻すボタン。
+pub const ICON_RESET: u16 = 77;
+/// 色の入力欄（プロパティの番号）。
+pub fn field(target: u16) -> usize {
+    match target {
+        FILL => 5,
+        LINE => 6,
+        ICON => 15,
+        _ => 13,
+    }
+}
 pub fn colorref(rgb: u32) -> COLORREF {
     COLORREF(((rgb & 255) << 16) | (rgb & 0xff00) | ((rgb >> 16) & 255))
 }
@@ -16,7 +30,7 @@ pub fn choose(hwnd: HWND, target: u16) {
             if target == 67 {
                 a.export_color
             } else {
-                a.active_color(target == FILL)
+                a.active_color(target)
             },
             a.custom_colors,
         )
@@ -40,30 +54,33 @@ pub fn choose(hwnd: HWND, target: u16) {
                 a.transparent = false;
                 a.status("背景色を変更しました");
             } else {
-                a.apply_chosen_color(target == FILL, color);
+                a.apply_chosen_color(target, color);
             }
         });
     }
 }
 impl App {
-    fn active_color(&self, fill: bool) -> u32 {
-        u32::from_str_radix(
-            text(self.fields[if fill { 5 } else { 6 }]).trim_start_matches('#'),
-            16,
-        )
-        .ok()
-        .filter(|v| *v <= 0xffffff)
-        .unwrap_or(if fill {
-            self.fill_color
-        } else {
-            self.line_color
-        })
+    fn active_color(&self, target: u16) -> u32 {
+        u32::from_str_radix(text(self.fields[field(target)]).trim_start_matches('#'), 16)
+            .ok()
+            .filter(|v| *v <= 0xffffff)
+            .unwrap_or(match target {
+                FILL => self.fill_color,
+                LINE => self.line_color,
+                // 空欄（元の色）は白い見本にする
+                ICON => 0xffffff,
+                _ => self.text_color,
+            })
     }
-    pub(super) fn apply_chosen_color(&mut self, fill: bool, color: u32) -> bool {
+    pub(super) fn apply_chosen_color(&mut self, target: u16, color: u32) -> bool {
         if color > 0xffffff {
             return false;
         }
-        let index = if fill { 5 } else { 6 };
+        if target == ICON && !self.icon_selected() {
+            self.status("色を変えるアイコンを選んでください");
+            return false;
+        }
+        let index = field(target);
         unsafe {
             let _ = SetWindowTextW(self.fields[index], &HSTRING::from(format!("{color:06X}")));
         }
@@ -71,14 +88,38 @@ impl App {
         if !self.apply_properties() {
             return false;
         }
-        if fill {
-            self.fill_color = color;
-        } else {
-            self.line_color = color;
+        match target {
+            FILL => self.fill_color = color,
+            LINE => self.line_color = color,
+            // アイコンの色は選んだアイコンだけに使い、新しく置くアイコンは元の色のまま
+            ICON => {}
+            _ => self.text_color = color,
         }
         self.properties();
         self.invalidate();
         true
+    }
+    fn icon_selected(&self) -> bool {
+        let tab = &self.tabs[self.tab];
+        tab.doc
+            .nodes
+            .iter()
+            .any(|n| n.shape == Shape::Icon && tab.selected.contains(&n.id))
+    }
+    /// 選択中のアイコンを素材の元の色に戻す。
+    pub(super) fn reset_icon_color(&mut self) {
+        if !self.icon_selected() {
+            self.status("元の色に戻すアイコンを選んでください");
+            return;
+        }
+        unsafe {
+            let _ = SetWindowTextW(self.fields[field(ICON)], w!(""));
+        }
+        self.property_dirty = true;
+        if self.apply_properties() {
+            self.properties();
+            self.invalidate();
+        }
     }
     pub(super) fn draw_color_button(&self, item: &DRAWITEMSTRUCT) {
         unsafe {
@@ -88,8 +129,7 @@ impl App {
             r.top += 4;
             r.right = r.left + 18;
             r.bottom -= 4;
-            let brush =
-                CreateSolidBrush(colorref(self.active_color(item.CtlID == u32::from(FILL))));
+            let brush = CreateSolidBrush(colorref(self.active_color(item.CtlID as u16)));
             FillRect(item.hDC, &r, brush);
             FrameRect(item.hDC, &r, GetSysColorBrush(COLOR_BTNSHADOW));
             let _ = DeleteObject(brush.into());
