@@ -2,13 +2,14 @@ use yy_draw::*;
 #[test]
 fn bundled_catalog_is_complete_static_and_renderable() {
     let entries = catalog::all();
-    assert_eq!(entries.len(), 2430);
+    assert_eq!(entries.len(), 2550);
     for (vendor, count) in [
         ("AWS", 859),
         ("Azure", 714),
         ("Google Cloud", 261),
         ("業務・IT", 376),
         ("イラスト", 220),
+        ("作図オブジェクト", 120),
     ] {
         assert_eq!(entries.iter().filter(|e| e.vendor == vendor).count(), count);
     }
@@ -308,6 +309,165 @@ fn placement_embeds_only_used_artwork_and_deduplicates_it() {
     let bytes = format::encode(&d).unwrap();
     assert!(bytes.len() < 200_000);
     assert_eq!(format::decode(&bytes).unwrap(), d);
+}
+
+#[test]
+fn drawing_objects_cover_catalog_categories_and_search_aliases() {
+    let objects: Vec<_> = catalog::all()
+        .iter()
+        .filter(|entry| entry.vendor == "作図オブジェクト")
+        .collect();
+    for (category, count, query, file) in [
+        ("人物・役割", 6, "courier", "courier.png"),
+        ("時計・予定", 5, "書類 受け皿", "document-tray.png"),
+        ("荷物・移動", 7, "返品 段ボール", "return-parcel.png"),
+        ("施設・環境", 10, "wayfinding", "wayfinding-sign.png"),
+        ("飲食店", 7, "order kiosk", "order-kiosk.png"),
+        ("病院・クリニック", 7, "調剤 窓口", "pharmacy-window.png"),
+        ("学校", 7, "下駄箱", "school-shoe-cubbies.png"),
+        ("オフィス", 4, "会議机", "conference-table.png"),
+        ("倉庫", 7, "loading dock", "loading-dock.png"),
+        ("町・商店街", 14, "ベーカリー", "bakery-storefront.png"),
+        ("果物", 8, "mandarin", "mandarin.png"),
+        ("野菜", 8, "馬鈴薯", "potato.png"),
+        ("動物", 8, "茶トラ", "cat.png"),
+        (
+            "ゲームアイテム",
+            13,
+            "open chest",
+            "open-treasure-chest.png",
+        ),
+        (
+            "二頭身キャラクター",
+            9,
+            "chibi robot",
+            "chibi-guide-robot.png",
+        ),
+    ] {
+        let entries: Vec<_> = objects
+            .iter()
+            .filter(|entry| entry.category == category)
+            .collect();
+        assert_eq!(entries.len(), count, "{category}");
+        let entry = entries.iter().find(|entry| entry.file == file).unwrap();
+        assert!(
+            search::find(query, &entry.name, &entry.keywords, &entry.category_path()).is_some(),
+            "{query} must find {file}"
+        );
+    }
+    for (query, file) in [
+        ("出入り口", "entrance-exit.png"),
+        ("stairs", "staircase.png"),
+        ("昇降機", "elevator.png"),
+        ("pedestrian crossing", "pedestrian-crossing.png"),
+        ("バリアフリー スロープ", "access-ramp.png"),
+        ("takeout pickup", "takeout-window.png"),
+        ("入院 ベッド", "hospital-bed.png"),
+        ("給食 カート", "school-lunch-cart.png"),
+        ("weighing platform", "parcel-scale.png"),
+        ("薬局 外観", "pharmacy-storefront.png"),
+        ("watermelon", "watermelon.png"),
+        ("aubergine", "eggplant.png"),
+        ("牧場 ヒツジ", "sheep.png"),
+        ("quest medal", "quest-medal.png"),
+        ("chibi fox", "chibi-fox-companion.png"),
+    ] {
+        let entry = objects.iter().find(|entry| entry.file == file).unwrap();
+        assert!(
+            search::find(query, &entry.name, &entry.keywords, &entry.category_path()).is_some(),
+            "{query} must find {file}"
+        );
+    }
+}
+
+#[test]
+fn bitmap_objects_keep_search_transparency_and_color_through_export() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let renderer = render::Renderer::new(None);
+    let mut document = Document::default();
+    let (index, entry) = catalog::all()
+        .iter()
+        .enumerate()
+        .find(|(_, e)| e.file == "examination-couch.png")
+        .unwrap();
+    for query in ["病院 診察台", "EXAMINATION couch"] {
+        assert!(
+            search::find(query, &entry.name, &entry.keywords, &entry.category_path()).is_some()
+        );
+    }
+    let id = catalog::place(&mut document, index).unwrap();
+    let imported = renderer
+        .normalize_asset(
+            include_bytes!("../assets/objects/examination-couch.png"),
+            "imported".into(),
+            String::new(),
+            document.next_id,
+        )
+        .unwrap();
+    document.next_id += 1;
+    let imported_id = imported.id;
+    document.assets.push(imported);
+    document.add_node(Shape::Icon, Point::default(), Some(id));
+    document.nodes.last_mut().unwrap().label.clear();
+    document.add_node(Shape::Icon, Point::new(144., 0.), Some(imported_id));
+    let imported_node = document.nodes.last_mut().unwrap();
+    imported_node.label.clear();
+    imported_node.icon_color = Some(0x8e251d);
+    imported_node.flip_h = true;
+    let reopened = format::decode(&format::encode(&document).unwrap()).unwrap();
+    let options = render::Export::document(&reopened);
+    let png = renderer.png(&reopened, &options, 1.).unwrap();
+    let image = resvg::tiny_skia::Pixmap::decode_png(&png).unwrap();
+    let split = (image.width() / 2) as usize;
+    let has_pixels = |left: bool| {
+        image
+            .pixels()
+            .iter()
+            .enumerate()
+            .any(|(i, px)| (i % (image.width() as usize) < split) == left && px.alpha() > 0)
+    };
+    assert!(has_pixels(true) && has_pixels(false));
+    assert_eq!(image.pixel(0, 0).unwrap().alpha(), 0);
+    let svg = renderer.svg(&reopened, &options).unwrap();
+    assert_eq!(svg.matches("data:image/png;base64,").count(), 2);
+    assert!(svg.contains("feColorMatrix"));
+    let xml = drawio::export(&reopened, None).unwrap();
+    let icons = xml
+        .split("image=data:image/svg+xml,")
+        .skip(1)
+        .collect::<Vec<_>>();
+    assert_eq!(icons.len(), 2);
+    for encoded in icons {
+        let svg = String::from_utf8(STANDARD.decode(encoded.split(';').next().unwrap()).unwrap())
+            .unwrap();
+        assert!(svg.contains("data:image/png;base64,"));
+        let preview = renderer.thumbnail(&svg, 48).unwrap();
+        assert!(preview.pixels().iter().any(|px| px.alpha() > 0));
+    }
+    let from_drawio =
+        drawio_import::import(xml.as_bytes(), &renderer, &jobs::Control::default()).unwrap();
+    assert_eq!(from_drawio.nodes.len(), 2);
+    for node in &from_drawio.nodes {
+        assert_eq!(node.shape, Shape::Icon);
+        assert_eq!(node.text.position, LabelPosition::Auto);
+        let asset = from_drawio
+            .assets
+            .iter()
+            .find(|a| Some(a.id) == node.asset)
+            .unwrap();
+        assert!(asset.svg.contains("data:image/png;base64,"));
+    }
+    assert!(
+        from_drawio
+            .nodes
+            .iter()
+            .any(|n| n.flip_h && n.icon_color == Some(0x8e251d))
+    );
+    let returned = renderer
+        .svg(&from_drawio, &render::Export::document(&from_drawio))
+        .unwrap();
+    assert_eq!(returned.matches("data:image/png;base64,").count(), 2);
+    assert!(returned.contains("feColorMatrix"));
 }
 #[test]
 fn cropped_icon_layers_match_full_svg_for_every_category() {

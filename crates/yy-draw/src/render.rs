@@ -51,6 +51,104 @@ pub fn png_dib(png: &[u8]) -> Result<Vec<u8>> {
 fn color(c: u32) -> String {
     format!("#{:06x}", c & 0xffffff)
 }
+pub(crate) fn png_asset_svg(bytes: &[u8], w: u32, h: u32) -> String {
+    format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='{w}' height='{h}'><image width='{w}' height='{h}' href='data:image/png;base64,{}'/></svg>",
+        STANDARD.encode(bytes)
+    )
+}
+/// A bare full-size bitmap, including the normalized SVG written for imported PNGs.
+fn bitmap_href(svg: &str) -> Option<(&str, f64, f64)> {
+    if !svg.contains("data:image/png;") && !svg.contains("data:image/jpeg;") {
+        return None;
+    }
+    let xml = roxmltree::Document::parse(svg).ok()?;
+    let root = xml.root_element();
+    if !root.has_tag_name(("http://www.w3.org/2000/svg", "svg"))
+        || root
+            .attributes()
+            .any(|a| !matches!(a.name(), "width" | "height"))
+    {
+        return None;
+    }
+    let mut children = root.children().filter(|n| {
+        n.is_element()
+            && !(n.has_tag_name("defs")
+                && n.attributes().len() == 0
+                && !n.children().any(|c| c.is_element()))
+    });
+    let mut image = children.next()?;
+    if children.next().is_some() {
+        return None;
+    }
+    while image.has_tag_name("g") && image.attributes().len() == 0 {
+        let mut children = image.children().filter(|n| n.is_element());
+        image = children.next()?;
+        if children.next().is_some() {
+            return None;
+        }
+    }
+    if !image.has_tag_name(("http://www.w3.org/2000/svg", "image"))
+        || image
+            .attributes()
+            .any(|a| !matches!(a.name(), "width" | "height" | "href"))
+        || root.attribute("width")? != image.attribute("width")?
+        || root.attribute("height")? != image.attribute("height")?
+    {
+        return None;
+    }
+    let url = image
+        .attribute_node("href")
+        .or_else(|| image.attribute_node(("http://www.w3.org/1999/xlink", "href")))?;
+    let href = &svg[url.range_value()];
+    let data = href
+        .strip_prefix("data:image/png;base64,")
+        .or_else(|| href.strip_prefix("data:image/jpeg;base64,"))?;
+    let width = root.attribute("width")?.parse::<f64>().ok()?;
+    let height = root.attribute("height")?.parse::<f64>().ok()?;
+    (width.is_finite()
+        && width > 0.
+        && height.is_finite()
+        && height > 0.
+        && data.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || b.is_ascii_whitespace() || matches!(b, b'+' | b'/' | b'=')
+        }))
+    .then_some((href, width, height))
+}
+
+pub(crate) fn icon_image(n: &Node, asset: &Asset, rect: Rect) -> String {
+    let bitmap = bitmap_href(&asset.svg);
+    let href = bitmap.map_or_else(
+        || {
+            format!(
+                "data:image/svg+xml;base64,{}",
+                STANDARD.encode(crate::tint::icon_svg(n, asset).as_bytes())
+            )
+            .into()
+        },
+        |(href, _, _)| std::borrow::Cow::Borrowed(href),
+    );
+    let rect = bitmap.map_or(rect, |(_, width, height)| {
+        let scale = (rect.w / width).min(rect.h / height);
+        let (w, h) = (width * scale, height * scale);
+        Rect {
+            x: rect.x + (rect.w - w) / 2.,
+            y: rect.y + (rect.h - h) / 2.,
+            w,
+            h,
+        }
+    });
+    let image = format!(
+        "<image x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" preserveAspectRatio=\"xMidYMid meet\" href=\"{href}\"/>",
+        rect.x, rect.y, rect.w, rect.h
+    );
+    match (bitmap, n.icon_color) {
+        (Some(_), Some(color)) => {
+            crate::tint::color_filter(&format!("yy-icon-tint-{}", n.id), color, &image)
+        }
+        _ => image,
+    }
+}
 pub fn validate_svg(svg: &str) -> Result<()> {
     if svg.len() > 8 * 1024 * 1024 {
         return Err("SVG は 8 MiB までです".into());
@@ -555,10 +653,7 @@ impl Renderer {
             let h = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
             check_size(w, h)?;
             tiny_skia::Pixmap::decode_png(bytes).map_err(|e| e.to_string())?;
-            format!(
-                "<svg xmlns='http://www.w3.org/2000/svg' width='{w}' height='{h}'><image width='{w}' height='{h}' href='data:image/png;base64,{}'/></svg>",
-                STANDARD.encode(bytes)
-            )
+            png_asset_svg(bytes, w, h)
         } else {
             let s = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
             validate_svg(s)?;
@@ -1934,31 +2029,6 @@ fn jpeg_svg(bytes: &[u8]) -> Option<String> {
         STANDARD.encode(bytes)
     ))
 }
-/// 1 枚の PNG・JPEG だけを入れた素材（`normalize_asset` が作る形）の画像のデータ URI。
-/// usvg は入れ子の SVG の中の画像を読まないため、この形の素材は画像を直接描く。
-fn bitmap(svg: &str) -> Option<&str> {
-    // 普通の SVG を毎回調べないよう、画像のデータが先頭の近くにあるものだけを見る
-    let head = svg.char_indices().nth(1024).map_or(svg, |(i, _)| &svg[..i]);
-    let start = head.find("data:image/")?;
-    let data = &svg[start..];
-    let end = data.find(['"', '\''])?;
-    if !data.starts_with("data:image/png;base64,") && !data.starts_with("data:image/jpeg;base64,") {
-        return None;
-    }
-    let simple = |s: &str| {
-        s.split('<').skip(1).all(|t| {
-            [
-                "svg", "image", "g>", "g ", "/", "?xml", "defs", "clipPath", "rect",
-            ]
-            .iter()
-            .any(|n| t.starts_with(n))
-        }) && !s.contains("transform")
-            && !s.contains("fill")
-            && !s.contains("opacity")
-    };
-    (simple(&svg[..start]) && simple(&data[end..]) && svg.matches("<image").count() == 1)
-        .then(|| &data[..end])
-}
 fn polyline(points: &[Point]) -> String {
     let points: Vec<_> = points.iter().map(|p| format!("{} {}", p.x, p.y)).collect();
     format!("M {}", points.join(" L "))
@@ -2110,7 +2180,7 @@ fn body_svg(s: &mut String, asset: Option<&Asset>, n: &Node) {
         },
         Shape::Cloud=>s.push_str(&format!("<path transform='translate({x} {y}) scale({} {})' d='M 18 65 C -5 65 -5 30 18 30 C 12 0 55 -8 62 15 C 88 0 105 25 90 38 C 115 55 96 80 78 70 H 20 Z' {attrs}/>",w/100.,h/80.)),
         Shape::Icon if n.style.outline=>{if let Some(a)=asset{let (svg,o)=crate::tint::outline(n,a);s.push_str(&format!("<image x='{}' y='{}' width='{}' height='{}' preserveAspectRatio='none' href='data:image/svg+xml;base64,{}'/>",o.x,o.y,o.w,o.h,STANDARD.encode(svg.as_bytes())));}},
-        Shape::Icon=>{if let Some(a)=asset{let i=label::icon_image_rect(n);if let Some(href)=bitmap(&a.svg).filter(|_|n.icon_color.is_none()){s.push_str(&format!("<image x='{}' y='{}' width='{}' height='{}' preserveAspectRatio='xMidYMid meet' href='{href}'/>",i.x,i.y,i.w,i.h));}else{s.push_str(&format!("<image x='{}' y='{}' width='{}' height='{}' preserveAspectRatio='xMidYMid meet' href='data:image/svg+xml;base64,{}'/>",i.x,i.y,i.w,i.h,STANDARD.encode(crate::tint::icon_svg(n,a).as_bytes())));}}},
+        Shape::Icon=>{if let Some(a)=asset{s.push_str(&icon_image(n,a,label::icon_image_rect(n)));}},
         Shape::Text=>{}
         Shape::Junction=>s.push_str(&format!("<circle cx='{}' cy='{}' r='{}' fill='#243044'/>",x+w/2.,y+h/2.,w.min(h)/2.)),
         _=>{

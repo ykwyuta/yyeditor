@@ -257,19 +257,24 @@ fn filtered(svg: &str, color: u32) -> String {
     if svg[..start].ends_with("/>") || start > close {
         return svg.to_owned();
     }
+    format!(
+        "{}{}{}",
+        &svg[..start],
+        color_filter("yy-icon-tint", color, &svg[start..close]),
+        &svg[close..]
+    )
+}
+pub(crate) fn color_filter(id: &str, color: u32, content: &str) -> String {
     let channel = |shift: u32| f64::from((color >> shift) & 255) / 255.;
     let row = |t: f64| {
         let k = 1. - t;
         format!("{} {} {} 0 {t}", k * 0.2126, k * 0.7152, k * 0.0722)
     };
     format!(
-        "{}<defs><filter id='yy-icon-tint' color-interpolation-filters='sRGB'><feColorMatrix type='matrix' values='{} {} {} 0 0 0 1 0'/></filter></defs><g filter='url(#yy-icon-tint)'>{}</g>{}",
-        &svg[..start],
+        "<defs><filter id='{id}' color-interpolation-filters='sRGB'><feColorMatrix type='matrix' values='{} {} {} 0 0 0 1 0'/></filter></defs><g filter='url(#{id})'>{content}</g>",
         row(channel(16)),
         row(channel(8)),
-        row(channel(0)),
-        &svg[start..close],
-        &svg[close..]
+        row(channel(0))
     )
 }
 fn hsl(c: u32) -> (f64, f64, f64) {
