@@ -3141,6 +3141,8 @@ dependencies = [
 name = "yy-sheet"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
+ "flate2",
  "memchr",
  "postcard",
  "rayon",

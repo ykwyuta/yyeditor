@@ -1,6 +1,6 @@
 [package]
 name = "yy-sheet"
-description = "Spreadsheet core for yysheet: columnar chunks, edits and snapshots, memory budget, the .yys format, parallel CSV import/export"
+description = "Spreadsheet core for yysheet: columnar chunks, edits and snapshots, memory budget, the .yys and .xlsx formats, charts, parallel CSV import/export"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

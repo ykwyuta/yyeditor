@@ -11,7 +11,7 @@ Windows tools for editing, terminals, transfer, spreadsheets, diagrams, database
 | **yyeditor** | Huge text, Japanese/EBCDIC, CSV, fixed records, binary and live Markdown | [Guide](crates/yy-win/help/help.md) |
 | **yyterm** | Local/SSH/3270 terminals, tmux/screen, macros and per-tab logs | [Guide](crates/yy-win/help/help.md) |
 | **yysftp** | SFTP/SCP, resumable transfers, SSH gateways and per-host listing commands | [Guide](demo/yysftp/README.md) |
-| **yysheet** | Large CSV, formulas, COBOL fixed records and layout/record-length inference | [Guide](crates/yy-win/help/sheet.md) |
+| **yysheet** | Large CSV, Excel (.xlsx), formulas, charts, COBOL fixed records and layout/record-length inference | [Guide](crates/yy-win/help/sheet.md) |
 | **yyclip** | Clipboard history, templates, favorites and recent user files | [Guide](apps/yyclip/README.md) |
 | **yytoolbox** | Regex, Base64, hashes, JWT, JSON/SQL formatting, passwords, dummy CSV and date/finance calculators | [Guide](docs/user/yytoolbox.md) |
 | **yyfilemanager** | File Explorer replacement (flat view, batch rename, archive browsing), folder synchronization, search, duplicate/version cleanup and recovery | [Guide](crates/yy-win/help/filemanager.md) |

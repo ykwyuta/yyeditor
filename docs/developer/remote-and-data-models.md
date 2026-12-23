@@ -18,6 +18,18 @@ VERSIONが異なるエージェントは配置し直します。上限・チャ�
 [yy-sheet](../../crates/yy-sheet/src/lib.rs)は値、型別の列チャンク、列の編集差分、シートとUndoを分離します。
 Contextがメモリ予算・チャンクキャッシュ・作業用Storeを文書間で共有します。
 CSV取り込み・固定長レイアウト・クエリ・数式・`.yys`保存は各モジュールで扱います。
+[xlsx](../../crates/yy-sheet/src/xlsx/mod.rs)はZIPとXMLの読み取りも自前で持ち、シートのXMLを逐次に読み書きします
+（外部クレートはflate2とcrc32fastだけ）。大きな表は列チャンクへ、少ないセルは自由なセルへ入れます。
+展開後の大きさ・圧縮率・エントリー数・XMLの深さ・行列の範囲に上限を設け、外部参照は取得しません。
+引き継げないものは種類ごとに集め、開いたとき・上書きするときに画面が知らせます。
+計算できない式は`Kept`として式と値を残します（[formula](../../crates/yy-sheet/src/formula.rs)）。
+Excelのファイルの中だけの書き方（`_xlfn.`、配列の式、日本語版で名前の違う`YEN`・`DOLLAR`・`JIS`）は
+[file](../../crates/yy-formula/src/file.rs)が変換します。
+関数を足すときは[ext/table](../../crates/yy-formula/src/ext/table.rs)に説明と引数を書き、ヘルプの関数の表にも加えます
+（`help.rs`の試験が照合します）。
+[chart](../../crates/yy-sheet/src/chart/mod.rs)は参照だけを持つグラフのモデル、
+[chart/layout](../../crates/yy-sheet/src/chart/layout.rs)は描く図形を求める計算で、描画は`yy-ui-win`の`grid`が行います。
+読んだグラフは元のXMLも持ち、書き戻すときは参照だけを置き換えます。
 固定長の推定結果も編集可能なレイアウトとして扱い、COBOLの符号・桁数の処理はyy-cobolを利用します。
 操作と保存項目は[シートヘルプ](../../crates/yy-win/help/sheet.md)を参照します。
 

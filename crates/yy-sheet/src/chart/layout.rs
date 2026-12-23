@@ -50,9 +50,18 @@ pub struct Metrics<'a> {
     pub dates: DateSystem,
 }
 
+/// `i` 番目の色。一巡したら濃さを変えて、隣と見分けられるようにする。
+fn color(i: usize) -> u32 {
+    let c = COLORS[i % COLORS.len()];
+    let shade = [1.0, 0.6, 0.8, 0.45][i / COLORS.len() % 4];
+    [16, 8, 0].into_iter().fold(0, |out, s| {
+        out | (((c >> s & 0xFF) as f32 * shade) as u32) << s
+    })
+}
+
 /// 系列の色（指定がなければ順に）。
 fn series_color(c: &Chart, i: usize) -> u32 {
-    c.series[i].color.unwrap_or(COLORS[i % COLORS.len()])
+    c.series[i].color.unwrap_or_else(|| color(i))
 }
 
 /// 1 本の軸の目盛り。
@@ -189,7 +198,7 @@ pub fn layout(c: &Chart, data: &[Points], (w, h): (f32, f32), m: &Metrics<'_>) -
                     .get(i)
                     .cloned()
                     .unwrap_or_else(|| (i + 1).to_string());
-                (name, COLORS[i % COLORS.len()])
+                (name, color(i))
             })
             .collect()
     } else {
@@ -319,7 +328,7 @@ fn round(c: &Chart, data: &[Points], area: Box4, o: &mut Out<'_>) {
                 continue;
             }
             let to = from + part;
-            let color = COLORS[i % COLORS.len()];
+            let color = color(i);
             let steps = ((part * 120.0).ceil() as usize).max(2);
             let arc = |r: f32| {
                 (0..=steps).map(move |s| {

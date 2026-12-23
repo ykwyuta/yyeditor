@@ -9,6 +9,7 @@
 | yysheetの保存と固定長 | [yy-sheet](../../crates/yy-sheet/src/lib.rs) / [yy-cobol](../../crates/yy-cobol/src/lib.rs) | [シートヘルプ](../../crates/yy-win/help/sheet.md) |
 | yydraw文書・素材 | [yy-draw](../../crates/yy-draw/src/lib.rs) | [保存・素材パック](../../crates/yy-win/help/draw.md) |
 | ERモデルYAML・計画ファイル | [yy-db-core](../../apps/yydbmanager/crates/yy-db-core/src/lib.rs) | [ER YAML・計画のヘルプ](../../apps/yydbmanager/help/help.md) |
+| `.xlsx`の読み書きとグラフ | [xlsx](../../crates/yy-sheet/src/xlsx/mod.rs) / [chart](../../crates/yy-sheet/src/chart/mod.rs) / [file](../../crates/yy-formula/src/file.rs) | [Excelのファイル](../../crates/yy-win/help/sheet.md) |
 | 比較規則・作業セッション・同期記録 | [yy-merge-core](../../apps/yymerge/crates/yy-merge-core/src/lib.rs) | [yymergeヘルプ](../../apps/yymerge/help/help.md) |
 | YY3Designer文書・PNG・OBJ | [yy3-core](../../apps/yy3designer/crates/yy3-core/src/lib.rs) | [座標・保存形式](../../apps/yy3designer/help/help.md) |
 
