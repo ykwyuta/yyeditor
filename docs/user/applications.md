@@ -154,7 +154,7 @@ yyfilemanager stores jobs, indexes, and operation records in `filemanager/` unde
 
 - [yydbmanager](yydbmanager.md): seven database engines, SQL, execution plans, ER design, YAML and Markdown export.
 - [yymerge](yymerge.md): 2/3-way comparison and merge, folder sync, read-only Office/image/PDF comparison and per-input encodings.
-- [yydraw](yydraw.md): diagrams, icons, ports, grouping/alignment, native storage and SVG/PNG/draw.io export.
+- [yydraw](yydraw.md): diagrams, icons, ports, grouping/alignment, native storage, SVG/PNG/draw.io export and draw.io import.
 - [YY3Designer](yy3designer.md): pixel editing, image conversion, six-view/thickness 3D, rounded dots and editable examples.
 
 ## License

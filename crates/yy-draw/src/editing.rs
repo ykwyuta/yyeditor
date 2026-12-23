@@ -2,46 +2,25 @@ use crate::*;
 pub type Guide = (Point, Point);
 /// Capture only the selected geometry once, then apply absolute drag deltas in O(selection).
 pub struct MoveSelection {
-    nodes: Vec<(usize, Id, Rect, bool)>,
+    nodes: Vec<(usize, Id, Rect)>,
     connectors: Vec<(usize, Connector)>,
 }
 impl MoveSelection {
     pub fn new(doc: &Document, ids: &[Id]) -> Self {
-        let ids: HashSet<_> = ids.iter().copied().collect();
-        let locked_groups: HashSet<_> = doc
-            .nodes
-            .iter()
-            .filter(|n| n.locked)
-            .filter_map(|n| n.group)
-            .collect();
+        let ids = doc.movable(ids);
         Self {
-            nodes: doc
-                .nodes
-                .iter()
-                .enumerate()
+            nodes: (doc.nodes.iter().enumerate())
                 .filter(|(_, n)| ids.contains(&n.id))
-                .map(|(i, n)| {
-                    (
-                        i,
-                        n.id,
-                        n.rect,
-                        n.locked || n.group.is_some_and(|g| locked_groups.contains(&g)),
-                    )
-                })
+                .map(|(i, n)| (i, n.id, n.rect))
                 .collect(),
-            connectors: doc
-                .connectors
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| {
-                    ids.contains(&c.id) && !c.group.is_some_and(|g| locked_groups.contains(&g))
-                })
+            connectors: (doc.connectors.iter().enumerate())
+                .filter(|(_, c)| ids.contains(&c.id))
                 .map(|(i, c)| (i, c.clone()))
                 .collect(),
         }
     }
     pub fn apply(&self, doc: &mut Document, delta: Point) {
-        for &(index, id, rect, locked) in &self.nodes {
+        for &(index, id, rect) in &self.nodes {
             let index = if doc.nodes.get(index).is_some_and(|n| n.id == id) {
                 Some(index)
             } else {
@@ -50,10 +29,8 @@ impl MoveSelection {
             if let Some(index) = index {
                 let n = &mut doc.nodes[index];
                 n.rect = rect;
-                if !locked {
-                    n.rect.x += delta.x;
-                    n.rect.y += delta.y;
-                }
+                n.rect.x += delta.x;
+                n.rect.y += delta.y;
             }
         }
         for (index, original) in &self.connectors {
@@ -69,24 +46,15 @@ impl MoveSelection {
             if let Some(index) = index {
                 let c = &mut doc.connectors[index];
                 c.clone_from(original);
-                for e in [&mut c.start, &mut c.end] {
-                    if let Endpoint::Free(p) = e {
-                        p.x += delta.x;
-                        p.y += delta.y;
-                    }
-                }
-                for p in &mut c.waypoints {
-                    p.x += delta.x;
-                    p.y += delta.y;
-                }
+                c.shift(delta.x, delta.y);
             }
         }
     }
 }
 pub fn align(doc: &Document, ids: &[Id], delta: Point, tolerance: f64) -> (Point, Vec<Guide>) {
-    let ids: HashSet<_> = ids.iter().copied().collect();
+    let ids: HashSet<_> = doc.with_contents(ids).into_iter().collect();
     let selected = doc.nodes.iter().filter(|n| ids.contains(&n.id));
-    let bounds = selected.map(|n| n.rect).reduce(Rect::union);
+    let bounds = selected.map(|n| n.frame()).reduce(Rect::union);
     let Some(mut bounds) = bounds else {
         return (delta, vec![]);
     };
@@ -99,7 +67,7 @@ pub fn align(doc: &Document, ids: &[Id], delta: Point, tolerance: f64) -> (Point
     let mut gx = None;
     let mut gy = None;
     for n in doc.nodes.iter().filter(|n| !ids.contains(&n.id)) {
-        let r = n.rect;
+        let r = n.frame();
         for target in [r.x, r.x + r.w / 2., r.x + r.w] {
             for x in xs {
                 let d = target - x;
@@ -235,9 +203,9 @@ pub fn segment_handles(doc: &Document, c: &Connector) -> Vec<(usize, Point)> {
 }
 /// 曲線が通る点（両端と途中点）。
 fn curve_controls(doc: &Document, c: &Connector) -> Vec<Point> {
-    let mut points = vec![doc.endpoint(c.start)];
+    let mut points = vec![doc.line_end(c, false)];
     points.extend(&c.waypoints);
-    points.push(doc.endpoint(c.end));
+    points.push(doc.line_end(c, true));
     points
 }
 fn tidy(points: &mut Vec<Point>) {
@@ -340,18 +308,37 @@ pub fn junction(doc: &mut Document, p: Point, tolerance: f64) -> Id {
         }) {
             let mut after = doc.connectors[i].clone();
             after.id = doc.id();
-            after.start = Endpoint::Attached { node: id, side: 0 };
+            after.attach(false, Endpoint::Attached { node: id, side: 0 });
             after.waypoints = route.points[segment + 1..route.points.len() - 1].to_vec();
             after.arrow_start = false;
             after.label.clear();
             let before = &mut doc.connectors[i];
-            before.end = Endpoint::Attached { node: id, side: 0 };
+            before.attach(true, Endpoint::Attached { node: id, side: 0 });
             before.waypoints = route.points[1..segment + 1].to_vec();
             before.arrow_end = false;
+            // 端に寄せた文字は、近いほうの線に残す
+            after.style.label_place = None;
+            after.style.labels.retain(|l| l.place.at > 0.);
+            before.style.labels.retain(|l| l.place.at <= 0.);
             doc.connectors.push(after);
         }
     }
     id
+}
+
+/// 回転のつまみの位置（回転する前の座標）。
+pub fn rotation_handle(r: Rect) -> Point {
+    Point::new(r.x + r.w / 2., r.y - 22.)
+}
+/// 回転のつまみを `p`（文書の座標）へ動かしたときの角度。`step` があればその倍数にそろえる。
+pub fn rotation_to(n: &Node, p: Point, step: Option<f64>) -> f64 {
+    let c = n.rect.center();
+    let angle = (p.x - c.x).atan2(c.y - p.y).to_degrees();
+    let angle = match step {
+        Some(step) => (angle / step).round() * step,
+        None => (angle * 10.).round() / 10.,
+    };
+    style::normalize_angle(angle)
 }
 
 /// サイズ変更のつまみ（四隅と各辺の中央）。
@@ -465,7 +452,11 @@ impl Document {
     /// 図形はそれぞれの場所で向きだけを変え、グループはメンバーの配置も入れ替える。
     /// 文字は反転しない。つないだ接続線は、図形の同じ場所につないだままにする。
     pub fn flip(&mut self, ids: &[Id], horizontal: bool) {
-        let units = self.layout_units(ids);
+        self.flip_in(ids, horizontal, None);
+    }
+    /// `flip` と同じ。`scope` はグループの編集中のグループ。
+    pub fn flip_in(&mut self, ids: &[Id], horizontal: bool, scope: Option<Id>) {
+        let units = self.layout_units_in(ids, scope);
         let mut moved = HashSet::new();
         let mut olds = vec![];
         for u in units.iter().filter(|u| !u.locked) {
@@ -486,7 +477,7 @@ impl Document {
                         if let Endpoint::Attached { node, .. } = e
                             && node == id
                         {
-                            olds.push((c.id, start, mirror(self.endpoint(e))));
+                            olds.push((c.id, start, mirror(self.line_end(c, !start))));
                         }
                     }
                 }
@@ -501,6 +492,7 @@ impl Document {
                     n.rect.y = 2. * c.y - r.y - r.h;
                     n.flip_v = !n.flip_v;
                 }
+                n.style.rotation = style::normalize_angle(-n.style.rotation);
             }
             for &i in &u.connectors {
                 let con = &mut self.connectors[i];
@@ -539,12 +531,12 @@ impl Document {
                 })
                 .unwrap_or(0);
             let e = Endpoint::Attached { node, side };
+            let (r, q) = (n.rect, n.unturned(p));
+            let ratio = Point::new((q.x - r.x) / r.w, (q.y - r.y) / r.h);
             let c = &mut self.connectors[index];
-            if start {
-                c.start = e;
-            } else {
-                c.end = e;
-            }
+            let pinned = c.style.pins[usize::from(!start)].is_some();
+            c.attach(!start, e);
+            c.style.pins[usize::from(!start)] = pinned.then_some((side, ratio));
         }
     }
 }

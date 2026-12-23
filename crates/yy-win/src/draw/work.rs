@@ -7,7 +7,8 @@ pub struct Frame {
     pub size: (u32, u32),
     pub preview: bool,
     pub sprite: Option<Sprite>,
-    pub preview_ids: Vec<Id>,
+    /// 動かしている図形と、それにつれて動く線。
+    pub preview_ids: std::collections::HashSet<Id>,
 }
 pub struct Sprite {
     pub pixels: Vec<u8>,
@@ -28,17 +29,16 @@ pub fn draw_frame(
         origin: Point::new(options.bounds.x, options.bounds.y),
         scale,
     };
-    let preview_ids = moving.clone().unwrap_or_default();
+    let preview_ids = moving
+        .as_ref()
+        .map(|ids| doc.touched(ids))
+        .unwrap_or_default();
     let sprite = if let Some(ids) = moving {
-        let selected: std::collections::HashSet<_> = ids.iter().copied().collect();
         let mut fragment = doc.fragment(&ids);
         fragment.connectors.clear();
-        doc.nodes.retain(|n| !selected.contains(&n.id));
-        doc.connectors.retain(|c| {
-            !selected.contains(&c.id)
-                && !matches!(c.start,Endpoint::Attached{node,..} if selected.contains(&node))
-                && !matches!(c.end,Endpoint::Attached{node,..} if selected.contains(&node))
-        });
+        // 折りたたんだ容器の外へ出る線も、容器と一緒に描き直す
+        doc.nodes.retain(|n| !preview_ids.contains(&n.id));
+        doc.connectors.retain(|c| !preview_ids.contains(&c.id));
         if fragment.nodes.is_empty() {
             None
         } else {
@@ -106,6 +106,8 @@ pub enum Outcome {
     Opened {
         path: PathBuf,
         doc: Document,
+        /// draw.io 形式から変換した文書か（元のファイルには保存しない）。
+        converted: bool,
     },
     Exported,
     Imported {
@@ -234,6 +236,7 @@ impl App {
                         close = tab.doc == snapshot;
                         tab.saved = snapshot;
                         tab.path = Some(path);
+                        tab.imported = None;
                         found = Some(i);
                         break;
                     }
@@ -252,7 +255,11 @@ impl App {
                 }
                 self.closing_all = false;
             }
-            Ok(Outcome::Opened { path, doc }) => {
+            Ok(Outcome::Opened {
+                path,
+                doc,
+                converted,
+            }) => {
                 if self.tabs.len() == 1
                     && self.tabs[0].path.is_none()
                     && !self.tabs[0].dirty()
@@ -262,12 +269,24 @@ impl App {
                 {
                     self.tabs.clear();
                 }
-                self.tabs.push(Tab::new(doc, Some(path)));
+                // draw.io 形式は書き戻せないので、保存先のない文書にする
+                self.tabs.push(if converted {
+                    let mut tab = Tab::new(doc, None);
+                    tab.imported = Some(path);
+                    tab
+                } else {
+                    Tab::new(doc, Some(path))
+                });
                 self.tab = self.tabs.len() - 1;
                 self.properties();
                 self.rebuild_palette();
                 self.refresh_tabs();
                 self.invalidate();
+                if converted {
+                    self.status(
+                        "draw.io 形式を読み込みました（保存は .yyd の別ファイルになります）",
+                    );
+                }
             }
             Ok(Outcome::Imported {
                 bundle,

@@ -24,19 +24,9 @@ pub fn rgb(color: COLORREF) -> u32 {
     let c = color.0;
     ((c & 255) << 16) | (c & 0xff00) | ((c >> 16) & 255)
 }
-pub fn choose(hwnd: HWND, target: u16) {
-    let Some((initial, mut custom)) = with(|a| {
-        (
-            if target == 67 {
-                a.export_color
-            } else {
-                a.active_color(target)
-            },
-            a.custom_colors,
-        )
-    }) else {
-        return;
-    };
+/// 色の選択画面を出す。
+pub fn pick(hwnd: HWND, initial: u32) -> Option<u32> {
+    let mut custom = with(|a| a.custom_colors)?;
     let mut dialog = CHOOSECOLORW {
         lStructSize: std::mem::size_of::<CHOOSECOLORW>() as u32,
         hwndOwner: hwnd,
@@ -45,10 +35,23 @@ pub fn choose(hwnd: HWND, target: u16) {
         Flags: CC_RGBINIT | CC_FULLOPEN | CC_ANYCOLOR,
         ..Default::default()
     };
-    if unsafe { ChooseColorW(&mut dialog) }.as_bool() {
-        let color = rgb(dialog.rgbResult);
+    if !unsafe { ChooseColorW(&mut dialog) }.as_bool() {
+        return None;
+    }
+    let color = rgb(dialog.rgbResult);
+    with(|a| a.custom_colors = custom);
+    Some(color)
+}
+pub fn choose(hwnd: HWND, target: u16) {
+    let initial = with(|a| {
+        if target == 67 {
+            a.export_color
+        } else {
+            a.active_color(target)
+        }
+    });
+    if let Some(color) = initial.and_then(|c| pick(hwnd, c)) {
         with(|a| {
-            a.custom_colors = custom;
             if target == 67 {
                 a.export_color = color;
                 a.transparent = false;

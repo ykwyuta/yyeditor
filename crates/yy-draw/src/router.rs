@@ -5,9 +5,15 @@ pub struct Router<'a> {
     doc: &'a Document,
     index: Index,
 }
+/// 線につながる線をたどる深さの上限。
+pub const MAX_CHAIN: usize = 32;
 /// An owned geometry snapshot; labels, icon assets and pages are never cloned.
 pub struct Index {
     nodes: HashMap<Id, Node>,
+    /// ほかの線がつながる線と、そこからたどれる線。
+    lines: HashMap<Id, Connector>,
+    /// `lines` の経路。
+    paths: HashMap<Id, Vec<Point>>,
     obstacles: Vec<Rect>,
     tiles: HashMap<(i32, i32), Vec<usize>>,
     large: Vec<usize>,
@@ -39,7 +45,7 @@ impl Index {
             .nodes
             .iter()
             .filter(|n| !matches!(n.shape, Shape::Text | Shape::Frame | Shape::Junction))
-            .map(|n| n.rect.expand(8.))
+            .map(|n| n.frame().expand(8.))
             .collect::<Vec<_>>();
         let mut tiles: HashMap<_, Vec<_>> = HashMap::new();
         let mut large = vec![];
@@ -55,21 +61,45 @@ impl Index {
                 }
             }
         }
-        Self {
+        let mut index = Self {
             nodes: doc.nodes.iter().map(|n| (n.id, port_frame(n))).collect(),
+            lines: carriers(doc),
+            paths: HashMap::new(),
             obstacles,
             tiles,
             large,
+        };
+        for line in index.lines.keys().copied().collect::<Vec<_>>() {
+            index.trace_line(line, MAX_CHAIN + 1);
+        }
+        index
+    }
+    /// 線 `line` の、割合 `at` の位置。
+    pub fn on_line(&self, line: Id, at: f64) -> Point {
+        (self.paths.get(&line)).map_or(Point::default(), |p| crate::geometry::along(p, at, 0.))
+    }
+    /// 線の経路を、相手の線から順に決める。
+    fn trace_line(&mut self, line: Id, depth: usize) {
+        if depth == 0 || self.paths.contains_key(&line) {
+            return;
+        }
+        if let Some(c) = self.lines.get(&line).cloned() {
+            for target in rests(&c) {
+                self.trace_line(target, depth - 1);
+            }
+            let points = self.route(&c).points;
+            self.paths.insert(line, points);
         }
     }
-    fn endpoint(&self, e: Endpoint) -> Point {
-        match e {
+    pub fn endpoint(&self, c: &Connector, end: bool) -> Point {
+        match if end { c.end } else { c.start } {
             Endpoint::Free(p) => p,
             Endpoint::Attached { node, side } => self
                 .nodes
                 .get(&node)
-                .map(|n| ports::point(n, side))
+                .map(|n| c.end_on(n, end, side))
                 .unwrap_or_default(),
+            Endpoint::OnLine { line, at } => self.on_line(line, at),
         }
     }
     fn nearby(&self, r: Rect) -> Vec<Rect> {
@@ -106,6 +136,9 @@ impl Index {
         if n.shape == Shape::Junction {
             return None;
         }
+        if n.style.rotation != 0. {
+            return Some(ports::direction(ports::facing(n, side)));
+        }
         // 接続点にいちばん近い辺の外向き
         let p = ports::point(n, side);
         let r = n.rect;
@@ -124,8 +157,25 @@ impl Index {
     }
     /// 経路と、経路を探すときに見た範囲（この範囲に重なる障害物だけが経路に効く）。
     fn traced(&self, c: &Connector, areas: &mut Vec<Rect>) -> Route {
-        let a = self.endpoint(c.start);
-        let b = self.endpoint(c.end);
+        let a = self.endpoint(c, false);
+        let b = self.endpoint(c, true);
+        if c.curved && c.style.pull {
+            let path = if c.orthogonal {
+                self.orthogonal(c, (a, b), areas)
+            } else {
+                straight(c, a, b)
+            };
+            let curve = crate::geometry::pulled_segments(&path.points);
+            return Route {
+                points: if curve.is_empty() {
+                    path.points
+                } else {
+                    crate::geometry::sample_curve(&curve)
+                },
+                curve,
+                ..path
+            };
+        }
         if c.curved {
             let mut controls = vec![a];
             controls.extend(&c.waypoints);
@@ -144,10 +194,19 @@ impl Index {
             };
         }
         if !c.orthogonal {
-            let mut points = vec![a];
-            points.extend(&c.waypoints);
-            points.push(b);
-            points.dedup_by(|a, b| a.distance(*b) < 1e-6);
+            return straight(c, a, b);
+        }
+        self.orthogonal(c, (a, b), areas)
+    }
+    fn orthogonal(&self, c: &Connector, (a, b): (Point, Point), areas: &mut Vec<Rect>) -> Route {
+        if c.style.pull
+            && let Some(mut points) = plain_path(
+                (a, self.outward(c.start)),
+                (b, self.outward(c.end)),
+                &c.waypoints,
+            )
+        {
+            simplify(&mut points);
             return Route {
                 points,
                 resolved: true,
@@ -161,7 +220,15 @@ impl Index {
                     .get(&node)
                     .is_some_and(|n| n.shape != Shape::Junction) =>
             {
-                ports::exit(&self.nodes[&node], side)
+                let n = &self.nodes[&node];
+                let mut out = ports::exit(n, side);
+                // 辺に沿った位置は、線の端に合わせる
+                if ports::facing(n, side) % 2 == 0 {
+                    out.x = p.x;
+                } else {
+                    out.y = p.y;
+                }
+                out
             }
             _ => p,
         };
@@ -288,18 +355,113 @@ struct Traced {
     areas: Vec<Rect>,
     route: Route,
 }
+/// draw.io と同じ通り方の直交線: 図形を避けず、少ない折れ方（L 字、中央で折る Z 字、
+/// コの字）で結ぶ。`a`・`b` は端の位置と外向き。この折れ方で結べない配置では `None`。
+fn plain_path(
+    (a, from): (Point, Option<Point>),
+    (b, to): (Point, Option<Point>),
+    waypoints: &[Point],
+) -> Option<Vec<Point>> {
+    let mut out = vec![a];
+    // 縦に進んでから横に進むときの角と、その逆
+    let corner = |vertical: bool, p: Point, q: Point| {
+        if vertical {
+            Point::new(p.x, q.y)
+        } else {
+            Point::new(q.x, p.y)
+        }
+    };
+    let aligned = |p: Point, q: Point| (p.x - q.x).abs() < 1e-6 || (p.y - q.y).abs() < 1e-6;
+    if !waypoints.is_empty() {
+        let mut vertical = from.is_none_or(|d| d.y != 0.);
+        for w in waypoints {
+            let now = *out.last()?;
+            if !aligned(now, *w) {
+                out.push(corner(vertical, now, *w));
+            } else if now.distance(*w) > 1e-6 {
+                // まっすぐ来たら、次は曲がる向きから
+                vertical = (now.y - w.y).abs() < 1e-6;
+            }
+            out.push(*w);
+        }
+        let now = *out.last()?;
+        if !aligned(now, b) {
+            out.push(corner(to.map_or(vertical, |d| d.y == 0.), now, b));
+        }
+        out.push(b);
+        return Some(out);
+    }
+    if aligned(a, b) && (from.is_none() || to.is_none()) {
+        return Some(vec![a, b]);
+    }
+    // 自由な端は、始点は横へ、終点は縦から
+    let from = from.unwrap_or(Point::new((b.x - a.x).signum(), 0.));
+    let to = to.unwrap_or(Point::new(0., (a.y - b.y).signum()));
+    let ahead = |d: Point, p: Point, q: Point| (q.x - p.x) * d.x + (q.y - p.y) * d.y;
+    if (from.x == 0.) != (to.x == 0.) {
+        let k = corner(from.x == 0., a, b);
+        return (ahead(from, a, k) >= 0. && ahead(to, b, k) >= 0.).then(|| vec![a, k, b]);
+    }
+    let gap = ahead(from, a, b);
+    let along = if from == to {
+        gap.max(0.) + 20.
+    } else if gap >= 20. {
+        gap / 2.
+    } else {
+        return None;
+    };
+    let p = Point::new(a.x + from.x * along, a.y + from.y * along);
+    Some(vec![a, p, corner(from.x != 0., p, b), b])
+}
+/// 線につながる端の、相手の線（たどれるものすべて）。
+fn carriers(doc: &Document) -> HashMap<Id, Connector> {
+    let mut wanted: Vec<Id> = doc.connectors.iter().flat_map(rests).collect();
+    if wanted.is_empty() {
+        return HashMap::new();
+    }
+    let lines: HashMap<Id, &Connector> = doc.connectors.iter().map(|c| (c.id, c)).collect();
+    let mut out = HashMap::new();
+    while let Some(id) = wanted.pop() {
+        if let Some(c) = lines.get(&id)
+            && out.insert(id, (*c).clone()).is_none()
+        {
+            wanted.extend(rests(c));
+        }
+    }
+    out
+}
+/// 線の端がつながっている線。
+fn rests(c: &Connector) -> impl Iterator<Item = Id> {
+    [c.start, c.end].into_iter().filter_map(|e| match e {
+        Endpoint::OnLine { line, .. } => Some(line),
+        _ => None,
+    })
+}
+fn straight(c: &Connector, a: Point, b: Point) -> Route {
+    let mut points = vec![a];
+    points.extend(&c.waypoints);
+    points.push(b);
+    points.dedup_by(|a, b| a.distance(*b) < 1e-6);
+    Route {
+        points,
+        resolved: true,
+        curve: vec![],
+    }
+}
 /// 線の経路に関わるところだけを比べる（色・文字などは経路に効かない）。
 fn same_path(a: &Connector, b: &Connector) -> bool {
     a.start == b.start
         && a.end == b.end
         && a.orthogonal == b.orthogonal
         && a.curved == b.curved
+        && a.style.pull == b.style.pull
         && a.waypoints == b.waypoints
+        && a.style.pins == b.style.pins
 }
 fn attached(c: &Connector) -> impl Iterator<Item = Id> {
     [c.start, c.end].into_iter().filter_map(|e| match e {
         Endpoint::Attached { node, .. } => Some(node),
-        Endpoint::Free(_) => None,
+        _ => None,
     })
 }
 impl Incremental {
@@ -308,7 +470,7 @@ impl Incremental {
         let index = std::cell::OnceCell::new();
         let obstacle = |n: &Node| {
             (!matches!(n.shape, Shape::Text | Shape::Frame | Shape::Junction))
-                .then(|| n.rect.expand(8.))
+                .then(|| n.frame().expand(8.))
         };
         // 前回から変わった障害物の範囲（前の位置と今の位置）
         let mut changed: Vec<Rect> = vec![];
@@ -349,7 +511,9 @@ impl Incremental {
             .iter()
             .map(|c| {
                 let reuse = self.routes.get(&c.id).filter(|t| {
-                    same_path(&t.connector, c)
+                    // 相手の線の経路に従う線は、毎回求め直す
+                    rests(c).next().is_none()
+                        && same_path(&t.connector, c)
                         && t.ends
                             .iter()
                             .all(|(id, old)| nodes.get(id).is_some_and(|n| n.0 == *old))
@@ -408,6 +572,10 @@ fn port_frame(n: &Node) -> Node {
         text: TextStyle::default(),
         icon_color: None,
         layer: 0,
+        style: NodeStyle {
+            rotation: n.style.rotation,
+            ..Default::default()
+        },
     }
 }
 #[derive(Default)]
@@ -418,7 +586,8 @@ pub struct Cache {
 }
 impl Cache {
     pub fn prepare(&mut self, doc: &Document) {
-        let unchanged = self.index.is_some()
+        let lines = carriers(doc);
+        let unchanged = (self.index.as_ref()).is_some_and(|index| index.lines == lines)
             && self.geometry.len() == doc.nodes.len()
             && self.geometry.iter().zip(&doc.nodes).all(|(old, n)| {
                 old.id == n.id
@@ -427,6 +596,7 @@ impl Cache {
                     && old.flip_h == n.flip_h
                     && old.flip_v == n.flip_v
                     && old.tail == n.tail
+                    && old.style.rotation == n.style.rotation
             });
         if unchanged {
             return;
@@ -436,13 +606,7 @@ impl Cache {
         self.routes.clear();
     }
     pub fn route(&mut self, c: &Connector) -> &Route {
-        let unchanged = self.routes.get(&c.id).is_some_and(|(old, _)| {
-            old.start == c.start
-                && old.end == c.end
-                && old.orthogonal == c.orthogonal
-                && old.curved == c.curved
-                && old.waypoints == c.waypoints
-        });
+        let unchanged = (self.routes.get(&c.id)).is_some_and(|(old, _)| same_path(old, c));
         if !unchanged {
             // A bounded working set for interactive previews, rather than a second full document.
             if self.routes.len() >= 256 {

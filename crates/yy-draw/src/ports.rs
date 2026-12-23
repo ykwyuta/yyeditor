@@ -207,7 +207,26 @@ fn mirror(id: u8, h: bool, v: bool) -> u8 {
     }
     4 + side * 4 + k
 }
+/// 回転を含めて、接続点が向く辺（0 上・1 右・2 下・3 左）。斜めの図形は近いほうにする。
+pub fn facing(n: &Node, id: u8) -> u8 {
+    let turns = (n.style.rotation / 90.).round().rem_euclid(4.) as u8;
+    (edge(id) + turns) % 4
+}
+/// 辺の外向きの単位ベクトル。
+pub fn direction(side: u8) -> Point {
+    match side {
+        0 => Point::new(0., -1.),
+        1 => Point::new(1., 0.),
+        2 => Point::new(0., 1.),
+        _ => Point::new(-1., 0.),
+    }
+}
+/// 接続点の位置（文書の座標、回転を含む）。
 pub fn point(n: &Node, id: u8) -> Point {
+    n.turned(local_point(n, id))
+}
+/// 接続点の位置（回転する前の座標）。
+pub fn local_point(n: &Node, id: u8) -> Point {
     if n.shape == Shape::Junction {
         return n.rect.center();
     }
@@ -299,8 +318,8 @@ pub fn exit(n: &Node, id: u8) -> Point {
     if n.shape == Shape::Junction {
         return p;
     }
-    let rect = n.rect;
-    match edge(id) {
+    let rect = n.frame();
+    match facing(n, id) {
         0 => p.y = rect.y - 16.,
         1 => p.x = rect.x + rect.w + 16.,
         2 => p.y = rect.y + rect.h + 16.,
@@ -325,11 +344,13 @@ impl Document {
     pub fn nearest_port(&self, p: Point, tolerance: f64) -> Option<Endpoint> {
         let mut best = None;
         let mut distance = tolerance;
+        let folded = self.folded_away();
         for n in self
             .nodes
             .iter()
             .rev()
-            .filter(|n| n.rect.expand(tolerance).contains(p))
+            .filter(|n| n.rect.expand(tolerance).contains(n.unturned(p)))
+            .filter(|n| !folded.contains_key(&n.id))
         {
             for side in ids(n) {
                 let d = point(n, side).distance(p);
@@ -345,7 +366,13 @@ impl Document {
         if let Some(e) = self.nearest_port(p, tolerance) {
             return e;
         }
-        if let Some(n) = self.nodes.iter().rev().find(|n| n.rect.contains(p)) {
+        let folded = self.folded_away();
+        if let Some(n) = self
+            .nodes
+            .iter()
+            .rev()
+            .find(|n| n.rect.contains(n.unturned(p)) && !folded.contains_key(&n.id))
+        {
             let side = ids(n)
                 .into_iter()
                 .min_by(|a, b| {

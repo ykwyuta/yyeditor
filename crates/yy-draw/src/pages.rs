@@ -6,11 +6,13 @@ impl Document {
             return Err("ページが見つかりません".into());
         }
         if index != self.active_page {
+            self.park_layers();
             self.pages[self.active_page].nodes = std::mem::take(&mut self.nodes);
             self.pages[self.active_page].connectors = std::mem::take(&mut self.connectors);
             self.nodes = std::mem::take(&mut self.pages[index].nodes);
             self.connectors = std::mem::take(&mut self.pages[index].connectors);
             self.active_page = index;
+            self.unpark_layers();
         }
         Ok(())
     }
@@ -52,9 +54,15 @@ impl Document {
                 .collect::<Vec<_>>(),
         );
         let page = self.pages[self.active_page].clone();
+        let layers = (self.layers.clone(), self.active_layer);
         let index = self.add_page(format!("{} コピー", page.name))?;
+        if page.layers.is_some() {
+            self.set_own_layers(true);
+            (self.layers, self.active_layer) = layers;
+        }
         self.pages[index].width = page.width;
         self.pages[index].height = page.height;
+        self.pages[index].background = page.background;
         self.paste(&source, Point::default());
         Ok(index)
     }
@@ -68,17 +76,22 @@ impl Document {
         }
     }
     pub fn fragment(&self, ids: &[Id]) -> Self {
+        self.fragment_in(ids, None)
+    }
+    /// `fragment` と同じ。グループ `scope` の編集中は、そのグループと外側のグループを除く。
+    pub fn fragment_in(&self, ids: &[Id], scope: Option<Id>) -> Self {
+        let ids: HashSet<Id> = self.with_contents(ids).into_iter().collect();
         let mut doc = self.clone();
-        doc.nodes.retain(|n| ids.contains(&n.id));
-        doc.connectors.retain(|c|ids.contains(&c.id)||matches!((c.start,c.end),(Endpoint::Attached{node:a,..},Endpoint::Attached{node:b,..})if ids.contains(&a)&&ids.contains(&b)));
-        let present: HashSet<_> = doc.nodes.iter().map(|n| n.id).collect();
-        for c in &mut doc.connectors {
-            for e in [&mut c.start, &mut c.end] {
-                if matches!(*e,Endpoint::Attached{node,..}if !present.contains(&node)) {
-                    *e = Endpoint::Free(self.endpoint(*e));
-                }
-            }
+        // 残らない図形・線につないだ端は、その位置の自由な端にする
+        let lines: HashSet<Id> = (self.connectors.iter())
+            .filter(|c| ids.contains(&c.id) || c.between(|id| ids.contains(&id)))
+            .map(|c| c.id)
+            .collect();
+        for (c, ends) in doc.connectors.iter_mut().zip(self.line_ends()) {
+            c.detach(ends, |id| ids.contains(&id) || lines.contains(&id));
         }
+        doc.nodes.retain(|n| ids.contains(&n.id));
+        doc.connectors.retain(|c| lines.contains(&c.id));
         doc.assets
             .retain(|a| doc.nodes.iter().any(|n| n.asset == Some(a.id)));
         let assets: HashSet<_> = doc.assets.iter().map(|a| a.id).collect();
@@ -89,9 +102,25 @@ impl Document {
         doc.pages = vec![Page {
             nodes: vec![],
             connectors: vec![],
+            layers: None,
             ..self.pages[self.active_page].clone()
         }];
         doc.active_page = 0;
+        doc.shared_layers = None;
+        // 容器を残さないなら、中身だけをふつうの図形として残す
+        let missing: HashSet<Id> = (self.groups.iter())
+            .filter(|(_, i)| i.head.is_some_and(|h| !ids.contains(&h)))
+            .map(|(g, _)| *g)
+            .chain(
+                scope
+                    .into_iter()
+                    .flat_map(|g| self.tree().chain(Some(g)).collect::<Vec<_>>()),
+            )
+            .collect();
+        doc.drop_groups(&missing);
+        let groups = doc.live_groups();
+        doc.groups.retain(|g, _| groups.contains(g));
+        doc.links.retain(|g, _| groups.contains(g));
         doc.extra_chunks.clear();
         doc
     }
@@ -131,33 +160,30 @@ impl Document {
             self.nodes.push(n);
         }
         for c in &source.connectors {
+            let id = self.id();
+            map.insert(c.id, id);
+        }
+        for (c, ends) in source.connectors.iter().zip(source.line_ends()) {
             let mut c = c.clone();
-            c.id = self.id();
+            c.id = map[&c.id];
             if self.layer(c.layer).is_none() {
                 c.layer = self.active_layer;
             }
             if let Some(group) = c.group {
                 c.group = Some(*groups.entry(group).or_insert_with(|| self.id()));
             }
-            for e in [&mut c.start, &mut c.end] {
-                *e = match *e {
-                    Endpoint::Attached { node, side } => map.get(&node).map_or_else(
-                        || {
-                            let p = source.endpoint(*e);
-                            Endpoint::Free(Point::new(p.x + offset.x, p.y + offset.y))
-                        },
-                        |node| Endpoint::Attached { node: *node, side },
-                    ),
-                    Endpoint::Free(p) => Endpoint::Free(Point::new(p.x + offset.x, p.y + offset.y)),
-                };
-            }
-            for p in &mut c.waypoints {
-                p.x += offset.x;
-                p.y += offset.y;
-            }
+            c.detach(ends, |id| map.contains_key(&id));
+            c.shift(offset.x, offset.y);
+            c.start.retarget(&map);
+            c.end.retarget(&map);
             selected.push(c.id);
             self.connectors.push(c);
         }
+        // 中のグループだけを持つグループも写す
+        for g in source.live_groups() {
+            groups.entry(g).or_insert_with(|| self.id());
+        }
+        self.copy_groups(&source.groups, &map, &groups);
         self.link_pasted(source, &groups);
         for pack in &source.packs {
             let mut pack = pack.clone();
@@ -180,7 +206,8 @@ impl Document {
                 self.packs.push(pack);
             }
         }
-        selected
+        // 容器の中身は、容器を選んでいれば一緒に動く
+        self.without_contents(&selected)
     }
     pub fn validate(&self) -> Result<()> {
         if self.pages.is_empty() || self.pages.len() > 1000 || self.active_page >= self.pages.len()
@@ -256,6 +283,7 @@ impl Document {
             return Err("グループの ID が他の要素と重複しています".into());
         }
         self.validate_layers(&all)?;
+        self.validate_groups(&all)?;
         let assets: HashSet<_> = self.assets.iter().map(|a| a.id).collect();
         let mut packs = HashSet::new();
         for p in &self.packs {

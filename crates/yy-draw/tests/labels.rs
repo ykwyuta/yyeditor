@@ -271,3 +271,47 @@ fn segment_drag_moves_orthogonal_bends_and_adds_straight_bends() {
     let waypoints = editing::drag_segment(&d, s, 0, p(250., 420.)).unwrap();
     assert_eq!(waypoints, vec![p(250., 420.)]);
 }
+
+/// 折れない線の文字は終点ではなく中点の上に置き、draw.io にも同じ位置で書き出す。
+#[test]
+fn label_of_a_straight_line_is_centered() {
+    let mut d = doc();
+    d.connect(
+        Endpoint::Free(p(0., 100.)),
+        Endpoint::Free(p(400., 100.)),
+        false,
+    );
+    let renderer = Renderer::new(None);
+    let draw = |d: &Document| {
+        let mut o = Export::document(d);
+        o.background = Some(0xffffff);
+        o.bounds = Rect {
+            x: 0.,
+            y: 0.,
+            w: 500.,
+            h: 200.,
+        };
+        let png = renderer.png(d, &o, 1.).unwrap();
+        resvg::tiny_skia::Pixmap::decode_png(&png).unwrap()
+    };
+    let plain = draw(&d);
+    d.connectors[0].label = "中央".into();
+    let labeled = draw(&d);
+    let width = plain.width() as usize;
+    let xs: Vec<usize> = plain
+        .pixels()
+        .iter()
+        .zip(labeled.pixels())
+        .enumerate()
+        .filter(|(_, (a, b))| a != b)
+        .map(|(i, _)| i % width)
+        .collect();
+    let (min, max) = (xs.iter().min().unwrap(), xs.iter().max().unwrap());
+    let center = (min + max) as f64 / 2. * 500. / width as f64;
+    assert!((center - 200.).abs() < 3., "{center}");
+    let xml = drawio::export(&d, None).unwrap();
+    assert!(xml.contains("x=\"0\" y=\"-18\" as=\"offset\""), "{xml}");
+    // 折れる線は、これまでどおり中ほどの頂点に置く
+    let bend = [p(0., 0.), p(50., 0.), p(50., 90.)];
+    assert_eq!(label::connector_anchor(&bend), p(50., 0.));
+}

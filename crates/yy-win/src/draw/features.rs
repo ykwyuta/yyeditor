@@ -107,12 +107,14 @@ pub(super) fn load_library() -> Document {
 }
 impl App {
     pub(super) fn update_menu(&self, menu: HMENU) {
+        self.update_style_menu(menu);
         let doc = &self.tabs[self.tab].doc;
         unsafe {
             for (id, checked) in [
                 (GRID, doc.show_grid),
                 (SNAP, doc.snap),
                 (JUMPS, doc.jumps),
+                (layers::OWN, doc.own_layers()),
                 (
                     ALIGN_SELECTION,
                     self.layout_reference == layout::Reference::Selection,
@@ -131,23 +133,24 @@ impl App {
                     (MF_BYCOMMAND | if checked { MF_CHECKED } else { MF_UNCHECKED }).0,
                 );
             }
+            let scope = self.tabs[self.tab].scope();
             let units = doc
-                .layout_units(&self.tabs[self.tab].selected)
+                .layout_units_in(&self.tabs[self.tab].selected, scope)
                 .iter()
                 .filter(|u| !u.locked)
                 .count();
             let selection = &self.tabs[self.tab].selected;
-            let grouped = doc
-                .nodes
-                .iter()
-                .any(|n| selection.contains(&n.id) && n.group.is_some())
-                || doc
-                    .connectors
-                    .iter()
-                    .any(|c| selection.contains(&c.id) && c.group.is_some());
+            let container = selection.iter().any(|id| doc.container_of(*id).is_some());
+            let tree = doc.tree();
+            let grouped = container
+                || (doc.nodes.iter().map(|n| (n.id, n.group)))
+                    .chain(doc.connectors.iter().map(|c| (c.id, c.group)))
+                    .any(|(id, g)| tree.unit(g, scope).is_some() && selection.contains(&id));
             for (id, enabled) in [
                 (GROUP, selection.len() >= 2),
                 (UNGROUP, grouped),
+                (layers::CONTAIN, selection.len() >= 2),
+                (layers::FOLD, container),
                 (
                     ALIGN_LEFT,
                     units
@@ -262,6 +265,10 @@ impl App {
             );
         }
     }
+    /// 背景色を決めていないページの出力の背景。
+    pub(super) fn export_background(&self) -> Option<u32> {
+        (!self.transparent).then_some(self.export_color)
+    }
     pub(super) fn export_document(&self) -> std::result::Result<(Document, Export), String> {
         let tab = &self.tabs[self.tab];
         let doc = if self.export_scope == 62 {
@@ -279,11 +286,10 @@ impl App {
         };
         let options = Export {
             bounds,
-            background: if self.transparent {
-                None
-            } else {
-                Some(self.export_color)
-            },
+            // ページの背景色を決めていれば、画面と同じくそれを使う
+            background: doc.pages[doc.active_page]
+                .background
+                .or(self.export_background()),
             grid: self.export_grid,
             text: self.export_text,
             selected: vec![],
@@ -292,6 +298,12 @@ impl App {
     }
     pub(super) fn double_click(&mut self, p: Point) {
         let q = self.document_point(p);
+        // 折りたたみのつまみは、続けて押しても 1 回ずつ切り替える
+        let folds = self.tabs[self.tab].folds();
+        if let Some((group, _)) = folds.iter().rev().find(|(_, r)| r.contains(q)) {
+            self.toggle_folds(&[*group]);
+            return;
+        }
         let id = {
             let tab = &self.tabs[self.tab];
             geometry::hit_where(&tab.doc, q, 8. / tab.zoom, tab.allowed())
@@ -303,10 +315,10 @@ impl App {
             self.exit_group();
             return;
         }
-        if tab.editing.is_none()
-            && !key(VK_CONTROL)
+        if !key(VK_CONTROL)
             && let Some(id) = id
-            && tab.doc.node(id).is_some_and(|n| n.group.is_some())
+            && tab.doc.node(id).is_some()
+            && tab.doc.unit_of(id, tab.scope()).is_some()
         {
             let tab = self.current();
             tab.selected = vec![id];

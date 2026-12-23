@@ -126,6 +126,39 @@ pub fn curve_segments(
         })
         .collect()
 }
+/// 両端だけを通り、途中の点へ引かれて曲がるなめらかな線（draw.io の曲線と同じ形）。
+pub fn pulled_segments(controls: &[Point]) -> Vec<[Point; 4]> {
+    let n = controls.len();
+    if n < 2 {
+        return vec![];
+    }
+    let mix = |a: Point, b: Point, t: f64| Point::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t);
+    let mut from = controls[0];
+    (1..n.max(3) - 1)
+        .map(|i| {
+            // 2 次ベジェを 3 次に直す
+            let q = controls[i];
+            let to = if i + 2 < n {
+                mix(q, controls[i + 1], 0.5)
+            } else {
+                controls[n - 1]
+            };
+            let segment = [from, mix(from, q, 2. / 3.), mix(to, q, 2. / 3.), to];
+            from = to;
+            segment
+        })
+        .collect()
+}
+/// `pulled_segments` に渡した点。
+pub fn pulled_controls(segments: &[[Point; 4]]) -> Vec<Point> {
+    let mut out: Vec<Point> = segments.first().map(|s| s[0]).into_iter().collect();
+    for [a, b, _, _] in segments {
+        out.push(Point::new(a.x + (b.x - a.x) * 1.5, a.y + (b.y - a.y) * 1.5));
+    }
+    out.extend(segments.last().map(|s| s[3]));
+    out.dedup_by(|a, b| a.distance(*b) < 1e-6);
+    out
+}
 /// ベジェの列を折れ線にする（当たり判定・交差・矢印の向き・draw.io に使う）。
 pub fn sample_curve(segments: &[[Point; 4]]) -> Vec<Point> {
     let Some(first) = segments.first() else {
@@ -146,6 +179,96 @@ pub fn sample_curve(segments: &[[Point; 4]]) -> Vec<Point> {
     }
     out
 }
+/// 経路のうち `p` にいちばん近い点の、経路に沿った割合と、経路の長さ。
+pub fn nearest_on(points: &[Point], p: Point) -> Option<(f64, f64)> {
+    let mut length = 0.;
+    let mut best = (f64::INFINITY, 0.);
+    for s in points.windows(2) {
+        let (dx, dy) = (s[1].x - s[0].x, s[1].y - s[0].y);
+        let l = dx.hypot(dy);
+        if l > 0. {
+            let t = (((p.x - s[0].x) * dx + (p.y - s[0].y) * dy) / (l * l)).clamp(0., 1.);
+            let d = p.distance(Point::new(s[0].x + dx * t, s[0].y + dy * t));
+            if d < best.0 {
+                best = (d, length + l * t);
+            }
+        }
+        length += l;
+    }
+    (length > 0.).then(|| (best.1 / length, length))
+}
+/// 折れ線の長さの割合 `t` の位置から、線に垂直に `shift` 離れた点。
+pub fn along(points: &[Point], t: f64, shift: f64) -> Point {
+    let total: f64 = points.windows(2).map(|w| w[0].distance(w[1])).sum();
+    let mut rest = total * t.clamp(0., 1.);
+    let last = points.len().saturating_sub(2);
+    for (i, w) in points.windows(2).enumerate() {
+        let l = w[0].distance(w[1]);
+        if l > 0. && (l >= rest || i == last) {
+            let (dx, dy) = ((w[1].x - w[0].x) / l, (w[1].y - w[0].y) / l);
+            return Point::new(
+                w[0].x + dx * rest + dy * shift,
+                w[0].y + dy * rest - dx * shift,
+            );
+        }
+        rest -= l;
+    }
+    points.last().copied().unwrap_or_default()
+}
+/// 折れ線の両端を、線に沿って `start`・`end` だけ縮める。点の数は変えない。
+pub fn trimmed(points: &[Point], start: f64, end: f64) -> Vec<Point> {
+    let cut = |points: &mut [Point], amount: f64| {
+        let total: f64 = points.windows(2).map(|w| w[0].distance(w[1])).sum();
+        // 短い線でも向きが残るだけは残す
+        let mut rest = amount.min(total - 0.1);
+        for i in 0..points.len().saturating_sub(1) {
+            if rest <= 0. {
+                break;
+            }
+            let l = points[i].distance(points[i + 1]);
+            let next = points[i + 1];
+            let p = if l > rest {
+                Point::new(
+                    points[i].x + (next.x - points[i].x) * rest / l,
+                    points[i].y + (next.y - points[i].y) * rest / l,
+                )
+            } else {
+                next
+            };
+            points[..=i].fill(p);
+            rest -= l;
+        }
+    };
+    let mut out = points.to_vec();
+    cut(&mut out, start);
+    out.reverse();
+    cut(&mut out, end);
+    out.reverse();
+    out
+}
+/// 折れ線を横に `d` だけずらした折れ線（進む向きの左が正）。
+pub fn parallel(points: &[Point], d: f64) -> Vec<Point> {
+    let mut points = points.to_vec();
+    points.dedup_by(|a, b| a.distance(*b) < 1e-6);
+    let normal = |a: Point, b: Point| {
+        let l = a.distance(b);
+        Point::new((b.y - a.y) / l, -(b.x - a.x) / l)
+    };
+    (0..points.len())
+        .map(|i| {
+            let before = (i > 0).then(|| normal(points[i - 1], points[i]));
+            let after = (i + 1 < points.len()).then(|| normal(points[i], points[i + 1]));
+            let (a, b) = match (before, after) {
+                (Some(a), Some(b)) => (a, b),
+                (Some(a), None) | (None, Some(a)) => (a, a),
+                (None, None) => return points[i],
+            };
+            // 角は 2 つの辺をずらした線の交点（折り返しに近い角は伸ばしすぎない）
+            let k = d / (1. + a.x * b.x + a.y * b.y).max(0.25);
+            Point::new(points[i].x + (a.x + b.x) * k, points[i].y + (a.y + b.y) * k)
+        })
+        .collect()
+}
 pub fn hit(doc: &Document, p: Point, tolerance: f64) -> Option<Id> {
     hit_where(doc, p, tolerance, |_| true)
 }
@@ -156,6 +279,8 @@ pub fn hit_where(
     tolerance: f64,
     allowed: impl Fn(Id) -> bool,
 ) -> Option<Id> {
+    let shown = doc.shown();
+    let doc = &*shown;
     // 描く順と同じく、手前のレイヤーから選ぶ。同じレイヤーでは線が図形の上にある
     let node = doc
         .node_order()
@@ -164,6 +289,7 @@ pub fn hit_where(
         .map(|i| &doc.nodes[i])
         .filter(|n| allowed(n.id))
         .find(|n| {
+            let p = n.unturned(p);
             // 図形の外に置いた文字も図形の一部として選べる
             let outside = !n.label.is_empty() && label::outside(n);
             if outside && label::node_label_rect(n).expand(tolerance / 2.).contains(p) {
@@ -189,11 +315,13 @@ pub fn hit_where(
         .map(|i| &doc.connectors[i])
         .filter(|c| allowed(c.id) && node_rank.is_none_or(|r| doc.layer_rank(c.layer) >= r))
         .find(|c| {
-            rounded_points(&router.route(c).points, c.corner_radius)
-                .windows(2)
-                .any(|s| {
+            let route = router.route(c).points;
+            let on_label = |r: Rect| r.contains(p);
+            label::placed_rects(c, &route).into_iter().any(on_label)
+                || rounded_points(&route, c.corner_radius).windows(2).any(|s| {
+                    let half = c.style.wide.as_ref().map_or(0., |w| w.width / 2.);
                     distance_to_segment(p, s[0], s[1])
-                        <= tolerance + if doc.jumps { doc.jump_radius } else { 0. }
+                        <= tolerance.max(half) + if doc.jumps { doc.jump_radius } else { 0. }
                 })
         });
     line.map(|c| c.id).or(node.map(|n| n.id))

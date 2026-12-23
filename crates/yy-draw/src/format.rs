@@ -164,7 +164,7 @@ pub fn encode(doc: &Document) -> Result<Vec<u8>> {
         });
     }
     // グループのリンク: 今あるグループで、自分以外へリンクするものだけ
-    let groups: std::collections::HashSet<Id> = doc
+    let groups_in_use: std::collections::HashSet<Id> = doc
         .nodes
         .iter()
         .chain(doc.pages.iter().flat_map(|p| &p.nodes))
@@ -175,11 +175,12 @@ pub fn encode(doc: &Document) -> Result<Vec<u8>> {
                 .chain(doc.pages.iter().flat_map(|p| &p.connectors))
                 .filter_map(|c| c.group),
         )
+        .chain(doc.live_groups())
         .collect();
     let links: Vec<(Id, Id)> = doc
         .links
         .iter()
-        .filter(|(g, l)| g != l && groups.contains(g))
+        .filter(|(g, l)| g != l && groups_in_use.contains(g))
         .map(|(g, l)| (*g, *l))
         .collect();
     if !links.is_empty() {
@@ -189,6 +190,64 @@ pub fn encode(doc: &Document) -> Result<Vec<u8>> {
             id: 0,
             data: postcard::to_allocvec(&links).map_err(|e| e.to_string())?,
         });
+    }
+    let mut push = |kind: &[u8; 4], data: std::result::Result<Vec<u8>, postcard::Error>| {
+        chunks.push(Chunk {
+            kind: *kind,
+            flags: 1,
+            id: 0,
+            data: data.map_err(|e| e.to_string())?,
+        });
+        Ok::<_, String>(())
+    };
+    // 図形・線の追加の書式: (ID, 書式)。既定と違うものだけ
+    let node_styles: Vec<(Id, &NodeStyle)> = doc
+        .nodes
+        .iter()
+        .chain(doc.pages.iter().flat_map(|p| &p.nodes))
+        .filter(|n| n.style != NodeStyle::default())
+        .map(|n| (n.id, &n.style))
+        .collect();
+    if !node_styles.is_empty() {
+        push(b"NSTX", postcard::to_allocvec(&node_styles))?;
+    }
+    let line_styles: Vec<(Id, &LineStyle)> = doc
+        .connectors
+        .iter()
+        .chain(doc.pages.iter().flat_map(|p| &p.connectors))
+        .filter(|c| c.style != LineStyle::default())
+        .map(|c| (c.id, &c.style))
+        .collect();
+    if !line_styles.is_empty() {
+        push(b"LSTX", postcard::to_allocvec(&line_styles))?;
+    }
+    // ページの背景色: (ページの番号, 色)
+    let backgrounds: Vec<(usize, u32)> = doc
+        .pages
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| p.background.map(|c| (i, c)))
+        .collect();
+    if !backgrounds.is_empty() {
+        push(b"PGBG", postcard::to_allocvec(&backgrounds))?;
+    }
+    // グループの親・容器・折りたたみ: (グループ, 情報)。今あるグループだけ
+    let nesting: Vec<(Id, &GroupInfo)> = (doc.groups.iter())
+        .filter(|(g, _)| groups_in_use.contains(g))
+        .map(|(g, i)| (*g, i))
+        .collect();
+    if !nesting.is_empty() {
+        push(b"GTRE", postcard::to_allocvec(&nesting))?;
+    }
+    // ページごとのレイヤー: (共通のレイヤーの控え, (ページの番号, レイヤー))
+    let own_layers: Vec<(usize, &PageLayers)> = (doc.pages.iter().enumerate())
+        .filter_map(|(i, p)| Some((i, p.layers.as_ref()?)))
+        .collect();
+    if !own_layers.is_empty() {
+        push(
+            b"PLYR",
+            postcard::to_allocvec(&(&doc.shared_layers, &own_layers)),
+        )?;
     }
     for chunk in &doc.extra_chunks {
         if chunk.flags & 1 != 0
@@ -205,6 +264,11 @@ pub fn encode(doc: &Document) -> Result<Vec<u8>> {
                         | b"LAYR"
                         | b"CURV"
                         | b"GLNK"
+                        | b"NSTX"
+                        | b"LSTX"
+                        | b"PGBG"
+                        | b"GTRE"
+                        | b"PLYR"
                 ))
         {
             return Err("未知の必須チャンクは保存できません".into());
@@ -251,12 +315,27 @@ pub fn encode(doc: &Document) -> Result<Vec<u8>> {
                 .iter()
                 .any(|e| matches!(e,Endpoint::Attached{side,..} if *side>=4))
         });
+    let on_line = (doc.connectors.iter())
+        .chain(doc.pages.iter().flat_map(|p| &p.connectors))
+        .any(|c| {
+            [c.start, c.end]
+                .iter()
+                .any(|e| matches!(e, Endpoint::OnLine { .. }))
+        });
     let new_shapes = doc
         .nodes
         .iter()
         .chain(doc.pages.iter().flat_map(|p| &p.nodes))
         .any(|n| n.shape.is_extended());
-    let minor: u16 = if has_layers || !curved.is_empty() || !links.is_empty() {
+    let minor: u16 = if !node_styles.is_empty()
+        || !line_styles.is_empty()
+        || !backgrounds.is_empty()
+        || !nesting.is_empty()
+        || !own_layers.is_empty()
+        || on_line
+    {
+        10
+    } else if has_layers || !curved.is_empty() || !links.is_empty() {
         9
     } else if !icon_colors.is_empty() {
         8
@@ -285,7 +364,7 @@ pub fn decode(bytes: &[u8]) -> Result<Document> {
     if bytes.len() < 52 || &bytes[..8] != MAGIC {
         return Err("yydraw 形式ではありません".into());
     }
-    if bytes[8..10] != [1, 0] || u16::from_le_bytes(bytes[10..12].try_into().unwrap()) > 9 {
+    if bytes[8..10] != [1, 0] || u16::from_le_bytes(bytes[10..12].try_into().unwrap()) > 10 {
         return Err("未対応のファイル版です".into());
     }
     let len = u64::from_le_bytes(bytes[12..20].try_into().unwrap());
@@ -323,6 +402,11 @@ fn decode_chunks(body: &[u8]) -> Result<Document> {
     let mut layer_data: Option<LayerEntry> = None;
     let mut curve_data = Vec::<Id>::new();
     let mut link_data = Vec::<(Id, Id)>::new();
+    let mut node_style_data = Vec::<(Id, NodeStyle)>::new();
+    let mut line_style_data = Vec::<(Id, LineStyle)>::new();
+    let mut background_data = Vec::<(usize, u32)>::new();
+    let mut nesting_data = Vec::<(Id, GroupInfo)>::new();
+    let mut page_layer_data: (Option<PageLayers>, Vec<(usize, PageLayers)>) = (None, vec![]);
     let mut extras = vec![];
     let mut ranges = vec![];
     let mut ids = std::collections::HashSet::new();
@@ -371,6 +455,21 @@ fn decode_chunks(body: &[u8]) -> Result<Document> {
             }
             (b"GLNK", 0) => {
                 link_data = postcard::from_bytes(data).map_err(|e| e.to_string())?;
+            }
+            (b"NSTX", 0) => {
+                node_style_data = postcard::from_bytes(data).map_err(|e| e.to_string())?;
+            }
+            (b"LSTX", 0) => {
+                line_style_data = postcard::from_bytes(data).map_err(|e| e.to_string())?;
+            }
+            (b"PGBG", 0) => {
+                background_data = postcard::from_bytes(data).map_err(|e| e.to_string())?;
+            }
+            (b"GTRE", 0) => {
+                nesting_data = postcard::from_bytes(data).map_err(|e| e.to_string())?;
+            }
+            (b"PLYR", 0) => {
+                page_layer_data = postcard::from_bytes(data).map_err(|e| e.to_string())?;
             }
             _ => {
                 if flags & 1 != 0 {
@@ -553,6 +652,55 @@ fn decode_chunks(body: &[u8]) -> Result<Document> {
     for (group, link) in link_data {
         if doc.links.insert(group, link).is_some() {
             return Err("グループのリンクが重複しています".into());
+        }
+    }
+    let mut node_styles = std::collections::HashMap::new();
+    for (id, style) in node_style_data {
+        if node_styles.insert(id, style).is_some() {
+            return Err("図形の書式の保存情報が重複しています".into());
+        }
+    }
+    for n in doc
+        .nodes
+        .iter_mut()
+        .chain(doc.pages.iter_mut().flat_map(|p| &mut p.nodes))
+    {
+        n.style = node_styles.remove(&n.id).unwrap_or_default();
+    }
+    let mut line_styles = std::collections::HashMap::new();
+    for (id, style) in line_style_data {
+        if line_styles.insert(id, style).is_some() {
+            return Err("線の書式の保存情報が重複しています".into());
+        }
+    }
+    for c in doc
+        .connectors
+        .iter_mut()
+        .chain(doc.pages.iter_mut().flat_map(|p| &mut p.connectors))
+    {
+        c.style = line_styles.remove(&c.id).unwrap_or_default();
+    }
+    if !node_styles.is_empty() || !line_styles.is_empty() {
+        return Err("書式に対応する図形・線がありません".into());
+    }
+    for (index, color) in background_data {
+        let page = doc.pages.get_mut(index).filter(|_| color <= 0xffffff);
+        let page = page.ok_or("ページの背景色の保存情報が不正です")?;
+        if page.background.replace(color).is_some() {
+            return Err("ページの背景色が重複しています".into());
+        }
+    }
+    for (group, info) in nesting_data {
+        if doc.groups.insert(group, info).is_some() {
+            return Err("グループの情報が重複しています".into());
+        }
+    }
+    doc.shared_layers = page_layer_data.0;
+    for (index, layers) in page_layer_data.1 {
+        let page = doc.pages.get_mut(index);
+        let page = page.ok_or("ページのレイヤーの保存情報が不正です")?;
+        if page.layers.replace(layers).is_some() {
+            return Err("ページのレイヤーが重複しています".into());
         }
     }
     Ok(doc)
