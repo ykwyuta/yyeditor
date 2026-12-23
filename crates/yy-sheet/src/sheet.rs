@@ -414,6 +414,16 @@ impl Sheet {
         Ok(())
     }
 
+    /// 1 行の値と式を消す（書式は残す）。
+    fn blank_row(&mut self, ctx: &Context, row: u64) -> io::Result<()> {
+        for c in 0..self.source_extent().1 {
+            self.formulas.remove(row, c);
+            self.formulas.split_shared(row, c);
+            self.clear_range(ctx, row, row, c)?;
+        }
+        Ok(())
+    }
+
     /// 格子の範囲（行 `t..=b`・列 `l..=r`）の集計（ステータスバー）。表の列は区間ごとに並列に読む。
     /// 絞り込み・並べ替えの表示中は `None`（呼ぶ側でセルを数える）。
     pub fn totals(
@@ -1018,6 +1028,37 @@ fn collect_refs(e: &yy_formula::Expr, out: &mut Vec<(Option<Arc<str>>, yy_formul
 impl Workbook {
     /// シートの行・列を挿入・削除し、ブックのすべての式の参照を付け替える。
     pub fn edit_rows_cols(
+        &mut self,
+        ctx: &Context,
+        sheet: usize,
+        edit: yy_formula::Edit,
+    ) -> io::Result<()> {
+        if let yy_formula::Edit::DeleteRows(at, n) = edit {
+            // テーブルのデータの行をすべて消すときは、Excel と同じく空の行を 1 行残す
+            let kept = self.sheets[sheet].emptied_tables(at, n);
+            if !kept.is_empty() {
+                let mut end = at + n;
+                for &r in kept.iter().rev() {
+                    self.sheets[sheet].blank_row(ctx, r)?;
+                    if end > r + 1 {
+                        self.shift_rows_cols(
+                            ctx,
+                            sheet,
+                            yy_formula::Edit::DeleteRows(r + 1, end - r - 1),
+                        )?;
+                    }
+                    end = r;
+                }
+                if end > at {
+                    self.shift_rows_cols(ctx, sheet, yy_formula::Edit::DeleteRows(at, end - at))?;
+                }
+                return Ok(());
+            }
+        }
+        self.shift_rows_cols(ctx, sheet, edit)
+    }
+
+    fn shift_rows_cols(
         &mut self,
         ctx: &Context,
         sheet: usize,

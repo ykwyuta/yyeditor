@@ -1,22 +1,18 @@
 //! 債券・利払い・減価償却など、日付や表で計算する財務の関数。
 
 use super::date::{
-    day, days_eu, days_us, month_after, month_clip, month_over, year_fraction, year_length,
+    day, days_eu, days_us, days_us_ends, is_month_end, month_after, month_clip, month_last,
+    year_fraction, year_length,
 };
 use super::finance::{fv_of, ordered, pmt_of, solve};
-use super::{done, matrix, n, n_or};
+use super::{done, matrix, n, n_or, need};
 use crate::eval::{Context, eval, num};
 use crate::func::{opt_num, round_to};
 use crate::parse::{Expr, Rounding};
 use crate::{Error, Val};
-use yy_numfmt::DateSystem;
 
 type R = Result<Val, Error>;
 type N = Result<f64, Error>;
-
-fn need(ok: bool) -> Result<(), Error> {
-    if ok { Ok(()) } else { Err(Error::Num) }
-}
 
 fn out(x: f64) -> R {
     Ok(Val::Num(x))
@@ -43,17 +39,35 @@ fn between(a: f64, b: f64, basis: u8, cx: &Context<'_>) -> N {
 /// 受渡日の前後の利払日。
 struct Coupon {
     settle: f64,
+    maturity: f64,
     freq: f64,
     basis: u8,
     prev: f64,
     next: f64,
-    /// 次の利払日から戻って数えた期間の日数（2 月 30 日などは次の月に繰り越す。`COUPDAYS` 用）
-    actual: f64,
     /// 受渡日の後の利払いの回数（満期を含む）
     count: f64,
 }
 
 impl Coupon {
+    /// `COUPDAYS` の実際の日数。Excel は満期から 1 期ずつ戻った日（短い月で縮んだ日は縮んだまま）で数えるので、
+    /// 月末の証券では利払日の間の日数と合わないことがある。
+    fn counted(&self, cx: &Context<'_>) -> N {
+        let step = 12 / self.freq as i32;
+        let mut end = self.maturity;
+        loop {
+            let clip = month_clip(end, -step, cx.sys)?;
+            if clip > self.settle {
+                end = clip;
+                continue;
+            }
+            let start = shifted(end, -step, is_month_end(end, cx.sys)?, cx)?;
+            if start <= self.settle {
+                return Ok(end - start);
+            }
+            end = start;
+        }
+    }
+
     fn new(
         settle: f64,
         maturity: f64,
@@ -72,12 +86,12 @@ impl Coupon {
         let next = month_after(maturity, -(k - 1) * step, cx.sys)?;
         let prev = month_after(maturity, -k * step, cx.sys)?;
         Ok(Coupon {
+            maturity,
             settle,
             freq,
             basis,
             prev,
             next,
-            actual: next - month_over(next, -step, cx.sys)?,
             count: f64::from(k),
         })
     }
@@ -109,6 +123,14 @@ impl Coupon {
     /// 受渡日から次の利払日までの日数。
     fn left(&self, cx: &Context<'_>) -> N {
         Ok(match self.basis {
+            // 2 月の末日の利払日に受け渡すと、その日を 30 日とみなして数える
+            0 if self.settle == self.prev
+                && !is_month_end(self.maturity, cx.sys)?
+                && is_month_end(self.settle, cx.sys)?
+                && super::date::ymd(self.settle, cx.sys)?.1 == 2 =>
+            {
+                days_us(self.settle, self.next, cx.sys)?
+            }
             0 => self.period() - self.accrued(cx)?,
             4 => days_eu(self.settle, self.next, cx.sys)?,
             _ => self.next - self.settle,
@@ -127,7 +149,7 @@ macro_rules! coupon {
 
 coupon! {
     coupdaybs: |c, cx| c.accrued(cx);
-    coupdays: |c, _| Ok(if c.basis == 1 { c.actual } else { c.period() });
+    coupdays: |c, cx| if c.basis == 1 { c.counted(cx) } else { Ok(c.period()) };
     coupdaysnc: |c, cx| c.left(cx);
     coupncd: |c, _| Ok(c.next);
     couppcd: |c, _| Ok(c.prev);
@@ -172,7 +194,10 @@ pub(super) fn yield_(v: &[Val], cx: &Context<'_>) -> R {
         }
         let e = c.period();
         let a = c.accrued(cx)?;
-        let dsr = e - a;
+        let dsr = match c.basis {
+            0 => days_us(c.settle, c.next, cx.sys)?,
+            _ => e - a,
+        };
         let pay = rate / c.freq;
         let now = pr / 100.0 + a / e * pay;
         return out((red / 100.0 + pay - now) / now * c.freq * e / dsr);
@@ -211,48 +236,23 @@ pub(super) fn mduration(v: &[Val], cx: &Context<'_>) -> R {
     out(d / g)
 }
 
-/// `d` から `step` か月ずつ進めた日付（短い月で縮んだ日は、次もそのまま）。
-fn month_steps(d: f64, step: i32, sys: DateSystem) -> impl Fn(i32) -> N {
-    let seen = std::cell::RefCell::new(vec![d]);
-    move |k| {
-        let mut v = seen.borrow_mut();
-        while v.len() <= k as usize {
-            let x = month_clip(v[v.len() - 1], step, sys)?;
-            v.push(x);
-        }
-        Ok(v[k as usize])
-    }
-}
-
 // ---- 期間が半端な利付債 -------------------------------------------------------------------
+//
+// Excel の数え方をそのまま写す（期間の日付は 1 期ずつ進め、短い月で縮んだ日は縮んだまま）。
 
-/// `at(0)`、`at(1)` … で区切った期間で数えた、`a`〜`b` の期間の数（半端は日数の割合）。`len` は
-/// 期間の日数。
-fn quasi(
-    at: &dyn Fn(i32) -> N,
-    a: f64,
-    b: f64,
-    len: &dyn Fn(f64, f64) -> N,
-    days: &dyn Fn(f64, f64) -> N,
-) -> N {
-    let mut t = 0.0;
-    for k in 0..50_000 {
-        let (x, y) = (at(k)?, at(k + 1)?);
-        let (p, q) = (x.min(y), x.max(y));
-        let (lo, hi) = (a.max(p), b.min(q));
-        if lo < hi {
-            t += days(lo, hi)? / len(p, q)?;
-        }
-        if (y > x && q >= b) || (y < x && p <= a) {
-            break;
-        }
+/// `k` か月後の日（`last` なら月末）。
+fn shifted(d: f64, k: i32, last: bool, cx: &Context<'_>) -> N {
+    if last {
+        month_last(d, k, cx.sys)
+    } else {
+        month_clip(d, k, cx.sys)
     }
-    Ok(t)
 }
 
+/// 初回の利払いまでの期間が半端な証券。
 struct OddFirst {
     freq: f64,
-    /// 初回の利払いまでの期間の数・経過した期間の数・残りの期間の数
+    /// 初回の利払いの期間の数・経過した期間の数・初回までの残りの期間の数
     first: f64,
     accrued: f64,
     left: f64,
@@ -282,32 +282,54 @@ impl OddFirst {
             need(d > c)?;
             count += 1;
         }
-        let back = month_steps(c, -step, cx.sys);
-        let at = |k: i32| back(k);
+        // 初回までがちょうど 1 期なら、半端ではないので #NUM!
+        let grid = Coupon::new(i, c, freq, basis, cx)?;
         let days = |a, b| between(a, b, basis, cx);
-        let fixed = match basis {
-            2 => Some(360.0 / freq),
-            3 => Some(365.0 / freq),
-            _ => None,
-        };
-        let len = |p: f64, q: f64| fixed.map_or_else(|| days(p, q), Ok);
-        // 利息は、丸ごとの期間を 1 と数える
-        let whole = |p: f64, q: f64| {
-            if fixed.is_some() && i <= p {
-                Ok(q - p)
+        need(match basis {
+            2 => days(i, c)? != 360.0 / freq,
+            3 => days(i, c)? != 365.0 / freq,
+            _ => grid.count > 1.0 || grid.prev != i,
+        })?;
+        let now = Coupon::new(s, c, freq, basis, cx)?;
+        let e = now.period();
+        let count = f64::from(count);
+        if days(i, c)? < e {
+            return Ok(OddFirst {
+                freq,
+                first: days(i, c)? / e,
+                accrued: days(i, s)? / e,
+                left: days(s, c)? / e,
+                count,
+            });
+        }
+        let periods = grid.count;
+        let (mut first, mut accrued, mut late) = (0.0, 0.0, c);
+        let mut k = periods;
+        while k >= 1.0 {
+            let early = month_clip(late, -step, cx.sys)?;
+            let len = if basis == 1 { days(early, late)? } else { e };
+            // 発行日が期間の終わりより後ろにずれたら 0 日とする
+            first += if k > 1.0 {
+                1.0
             } else {
-                len(p, q)
+                days(i, late)?.max(0.0) / len
+            };
+            if s > early {
+                accrued += days(i.max(early), s.min(late))?.max(0.0) / len;
             }
+            late = early;
+            k -= 1.0;
+        }
+        let rest = match basis {
+            2 | 3 => now.next - s,
+            _ => e - now.accrued(cx)?,
         };
-        let first = quasi(&at, i, c, &whole, &days)?;
-        let accrued = quasi(&at, i, s, &len, &days)?;
-        let left = quasi(&at, s, c, &len, &days)?;
         Ok(OddFirst {
             freq,
             first,
             accrued,
-            left,
-            count: f64::from(count),
+            left: rest / e + whole_periods(s, c, step, cx)?,
+            count,
         })
     }
 
@@ -320,6 +342,23 @@ impl OddFirst {
         }
         t - pay * self.accrued
     }
+}
+
+/// 受渡日から初回の利払日までに丸ごと入る期間の数。
+fn whole_periods(s: f64, c: f64, step: i32, cx: &Context<'_>) -> N {
+    let mut end = is_month_end(c, cx.sys)?;
+    let (_, month, day) = super::date::ymd(c, cx.sys)?;
+    if !end && month != 2 && day > 28 {
+        end = is_month_end(s, cx.sys)?;
+    }
+    let start = shifted(s, 0, end, cx)?;
+    let mut k = if s < start { 1.0 } else { 0.0 };
+    let mut d = shifted(start, step, end, cx)?;
+    while d < c {
+        d = shifted(d, step, end, cx)?;
+        k += 1.0;
+    }
+    Ok(k)
 }
 
 pub(super) fn oddfprice(v: &[Val], cx: &Context<'_>) -> R {
@@ -342,11 +381,36 @@ fn odd_last(v: &[Val], cx: &Context<'_>) -> Result<([f64; 3], f64), Error> {
     let freq = n(v, 6, cx)?.trunc();
     let basis = basis(v, 7, cx)?;
     need(matches!(freq as i64, 1 | 2 | 4) && m > s && s > l)?;
-    let forward = month_steps(l, 12 / freq as i32, cx.sys);
     let days = |a, b| between(a, b, basis, cx);
-    let q = |a, b| quasi(&|k| forward(k), a, b, &days, &days);
-    let (all, past) = (q(l, m)?, q(l, s)?);
-    Ok(([all, past, all - past], freq))
+    // 期間の長さと満期までの日数は、31 日と 2 月末をどちらの端でも 30 日とする
+    let length = |a, b| match basis {
+        0 => days_us_ends(a, b, cx.sys),
+        _ => days(a, b),
+    };
+    let periods = Coupon::new(l, m, freq, basis, cx)?.count;
+    let (mut all, mut past, mut left) = (0.0, 0.0, 0.0);
+    let (mut early, mut k) = (l, 1.0);
+    while k <= periods {
+        let late = month_clip(early, 12 / freq as i32, cx.sys)?;
+        let len = length(early, late)?;
+        let part = if k < periods {
+            1.0
+        } else {
+            length(early, m)? / len
+        };
+        all += part;
+        if late < s {
+            past += part;
+        } else if early < s {
+            past += days(early, s)? / len;
+        }
+        if s < late {
+            left += days(s.max(early), m.min(late))? / len;
+        }
+        early = late;
+        k += 1.0;
+    }
+    Ok(([all, past, left], freq))
 }
 
 pub(super) fn oddlprice(v: &[Val], cx: &Context<'_>) -> R {
@@ -468,53 +532,42 @@ pub(super) fn accrint(v: &[Val], cx: &Context<'_>) -> R {
     let from_issue = v.len() < 8 || n(v, 7, cx)? != 0.0;
     need(rate > 0.0 && par > 0.0 && matches!(freq as i64, 1 | 2 | 4) && i < s)?;
     let step = 12 / freq as i32;
-    let back = month_steps(first, -step, cx.sys);
-    let forward = month_steps(first, step, cx.sys);
-    // 初回の利払日で終わる期間の日数（その後の半端な期間にも使う）
-    let len = match b {
-        1 => first - back(1)?,
+    let last = is_month_end(first, cx.sys)?;
+    let before = shifted(first, -step, last, cx)?;
+    let fixed = match b {
         3 => 365.0 / freq,
         _ => 360.0 / freq,
     };
-    let days = |a, z| between(a, z, b, cx);
-    let part = |p: f64, q: f64| -> N { Ok(days(p, q)? / if b == 1 { q - p } else { len }) };
-    let until = s.min(first);
-    // 初回までの丸ごとの期間の数と、始めの半端な期間
-    let (mut whole, mut t, mut k) = (0.0, 0.0, 0);
-    let mut kept = 0.0;
-    loop {
-        let (q, p) = (back(k)?, back(k + 1)?);
-        k += 1;
-        let (lo, hi) = (i.max(p), until.min(q));
-        if lo < hi {
-            if lo == p && hi == q {
-                whole += 1.0;
-                if whole == 1.0 {
-                    kept = part(p, q)?;
-                }
-            } else {
-                t += days(lo, hi)? / if b == 1 { q - p } else { len };
+    // 受渡日を含む期間の始め（発行日から数えないときは、初回の利払いの期間の始め）
+    let mut p = before;
+    if s > first && from_issue {
+        p = first;
+        loop {
+            let q = shifted(p, step, last, cx)?;
+            if q >= s {
+                break;
             }
-        }
-        if p <= i {
-            break;
+            p = q;
         }
     }
-    if !from_issue {
-        // 初回の前の丸ごとの期間は 1 つだけ数える（Excel と同じ）
-        t += kept;
-        if s > first {
-            t += days(first, s)? / len;
+    let len = if b == 1 { first - before } else { fixed };
+    // 受渡日がその期間より前なら負になる（Excel と同じ）
+    let mut t = between(i.max(p), s, b, cx)? / len;
+    while p > i {
+        let (late, early) = (p, shifted(p, -step, last, cx)?);
+        p = early;
+        if i <= early {
+            t += f64::from(u8::from(from_issue));
+            continue;
         }
-    } else {
-        t += whole;
-        if s > first {
-            let mut k = 0;
-            while forward(k + 1)? <= s {
-                k += 1;
-            }
-            t += f64::from(k) + days(forward(k)?, s)? / len;
-        }
+        let d = between(i, late, b, cx)?;
+        t += d / match b {
+            0 => days_us_ends(early, late, cx.sys)?,
+            1 => late - early,
+            2 | 3 if d <= fixed => fixed,
+            2 | 3 => late - early,
+            _ => days_eu(early, late, cx.sys)?,
+        };
     }
     out(par * rate / freq * t)
 }
@@ -658,13 +711,20 @@ fn amor(v: &[Val], cx: &Context<'_>) -> Result<[f64; 5], Error> {
             && rate > 0.0
             && bought <= first,
     )?;
-    Ok([
-        cost,
-        salvage,
-        per,
-        rate,
-        year_fraction(bought, first, b, cx.sys)?,
-    ])
+    // 実際の日数の基準では、うるう日を前の日として数え、1 年の日数は買った年で決める
+    let shift = |d: f64| -> N {
+        let (_, month, date) = super::date::ymd(d, cx.sys)?;
+        Ok(if month == 2 && date == 29 { d - 1.0 } else { d })
+    };
+    let days = shift(first)? - shift(bought)?;
+    let (year, ..) = super::date::ymd(bought, cx.sys)?;
+    let t = match b {
+        1 if super::date::is_leap(year) => days / 366.0,
+        1 => days / 365.0,
+        3 => days / 365.0,
+        _ => year_fraction(bought, first, b, cx.sys)?,
+    };
+    Ok([cost, salvage, per, rate, t])
 }
 
 pub(super) fn amorlinc(v: &[Val], cx: &Context<'_>) -> R {
@@ -682,9 +742,9 @@ pub(super) fn amordegrc(v: &[Val], cx: &Context<'_>) -> R {
     let [cost, salvage, per, rate, t] = amor(v, cx)?;
     let life = 1.0 / rate;
     need(life > 2.0)?;
-    let coef = if life < 5.0 {
+    let coef = if life.ceil() <= 4.0 {
         1.5
-    } else if life <= 6.0 {
+    } else if life.ceil() <= 6.0 {
         2.0
     } else {
         2.5
@@ -710,10 +770,12 @@ pub(super) fn amordegrc(v: &[Val], cx: &Context<'_>) -> R {
         } else {
             rate * book
         };
+        // 1 期目だけは、丸めた額を引く
+        let whole = round_to(now, 0, Rounding::HalfUp);
         if k >= per || now == 0.0 {
-            return out(round_to(now, 0, Rounding::HalfUp));
+            return out(whole);
         }
-        book -= now;
+        book -= if k == 0.0 { whole } else { now };
         k += 1.0;
     }
 }
@@ -879,12 +941,62 @@ pub(super) fn xnpv(args: &[Expr], cx: &Context<'_>) -> Val {
     done(go())
 }
 
+/// 内部利益率。Excel と同じ手順（0 と推定値の間から、解を挟むまで倍々に広げて二分法で詰める）で求める。
+/// Excel は途中で打ち切った値を返すので、最後のけたまで合わせるには同じ区間から始める必要がある。
+fn xirr_of(f: &[(f64, f64)], guess: f64) -> N {
+    // 値と、大きさの合計
+    let at = |r: f64| {
+        f.iter().fold((0.0, 0.0), |(s, t), (v, d)| {
+            let x = v / (1.0 + r).powf(d / 365.0);
+            (s + x, t + x.abs())
+        })
+    };
+    let start = at(0.0).0;
+    let width = if guess == 0.0 { 1e-5 } else { guess.abs() };
+    let bracket = |up: bool| {
+        if !up && width >= 1.0 {
+            return None;
+        }
+        let (mut a, mut fa) = (0.0, start);
+        let mut b = if up { width } else { -width };
+        while b < 1e15 && b > -1.0 + 1e-12 {
+            let fb = at(b).0;
+            if fa * fb <= 0.0 {
+                return Some((a, fa, b));
+            }
+            (a, fa) = (b, fb);
+            b = if up { b * 2.0 } else { (b - 1.0) / 2.0 };
+        }
+        None
+    };
+    // 負の推定値からは、0 % のときの合計が初めの額と逆の符号（解が正の側）なら探さない
+    let first = f.iter().map(|x| x.0).find(|v| *v != 0.0).unwrap_or(0.0);
+    need(guess >= 0.0 || start * first >= 0.0)?;
+    let found = if guess >= 0.0 { bracket(true) } else { None };
+    let (mut a, fa, mut b) = found.or_else(|| bracket(false)).ok_or(Error::Num)?;
+    // 解の側の端から挟む（符号の変わらない側は `a`）
+    let mut m = f64::midpoint(a, b);
+    for _ in 0..200 {
+        m = f64::midpoint(a, b);
+        let (fm, size) = at(m);
+        if (b - a).abs() / 2.0 <= 1e-8 * (m.abs() + 0.5) && fm.abs() <= 1e-8 * size {
+            break;
+        }
+        if fm * fa > 0.0 {
+            a = m;
+        } else {
+            b = m;
+        }
+    }
+    Ok(m)
+}
+
 pub(super) fn xirr(args: &[Expr], cx: &Context<'_>) -> Val {
     let go = || {
         let f = flows(&args[0], &args[1], cx)?;
         let guess = opt_num(args, 2, 0.1, cx)?;
         need(f.iter().any(|x| x.0 > 0.0) && f.iter().any(|x| x.0 < 0.0) && guess > -1.0)?;
-        out(solve(&|r| xnpv_of(&f, r), guess)?)
+        out(xirr_of(&f, guess)?)
     };
     done(go())
 }

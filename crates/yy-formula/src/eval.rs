@@ -655,16 +655,124 @@ pub(crate) fn num(v: &Val, sys: DateSystem) -> Result<f64, Error> {
         Cell::Err(e) => Err(e),
         Cell::Text(s) => match yy_numfmt::parse_input(s, sys) {
             Parsed::Number(n, _) => Ok(n),
-            _ => Err(Error::Value),
+            _ => loose_number(s, sys).ok_or(Error::Value),
         },
     }
 }
 
-/// 文字列にする（連結の規則。数値は「標準」の表記）。
+/// セルの入力としては文字列のままでも、計算の中では数値と読むもの
+/// （全角・`+3`・`007`・`(3)`・`\\3`・`1 1/2`）。
+fn loose_number(s: &str, sys: DateSystem) -> Option<f64> {
+    let first = s.trim_start().chars().next()?;
+    if !(first.is_ascii_digit()
+        || matches!(
+            first,
+            '+' | '-' | '.' | '(' | '$' | '¥' | '\\' | '\u{ff01}'..='\u{ff5e}'
+        ))
+    {
+        return None;
+    }
+    let half: String = s
+        .trim()
+        .chars()
+        .map(|c| match c {
+            '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+            '\u{3000}' => ' ',
+            c => c,
+        })
+        .collect();
+    let read = |t: &str| match yy_numfmt::parse_input(t, sys) {
+        Parsed::Number(n, _) => Some(n),
+        _ => None,
+    };
+    // 括弧は負の数（`(3)`・`($3)`・`$(3)`）
+    let (mark, t) = match half.strip_prefix(['$', '¥', '\\']) {
+        Some(t) => ("$", t),
+        None => ("", half.as_str()),
+    };
+    if let Some(t) = t.strip_prefix('(').and_then(|t| t.strip_suffix(')')) {
+        let t = t.trim();
+        let digit = t.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '.' | '$' | '¥'));
+        return if digit {
+            read(&format!("{mark}{t}")).map(|n| -n)
+        } else {
+            None
+        };
+    }
+    let (minus, t) = match half.strip_prefix(['+', '-']) {
+        Some(t) => (half.starts_with('-'), t),
+        None => (false, half.as_str()),
+    };
+    let t = t.trim_start();
+    if t.starts_with(['+', '-']) {
+        return None;
+    }
+    let sign = |n: f64| if minus { -n } else { n };
+    if let Some(t) = t.strip_prefix('\\') {
+        return read(t).map(sign);
+    }
+    // 帯分数
+    if let Some((whole, part)) = t.split_once(' ')
+        && let Some((a, b)) = part.trim_start().split_once('/')
+        && [whole, a, b]
+            .iter()
+            .all(|x| (1..=5).contains(&x.len()) && x.bytes().all(|c| c.is_ascii_digit()))
+    {
+        let [w, a, b] = [whole, a, b].map(|x| x.parse::<f64>().unwrap_or(0.0));
+        return (b > 0.0).then(|| sign(w + a / b));
+    }
+    // 先頭の 0
+    let zeros = t.trim_start_matches('0');
+    let t = if zeros.len() < t.len() && zeros.starts_with(|c: char| c.is_ascii_digit()) {
+        zeros
+    } else {
+        t
+    };
+    read(t).map(sign)
+}
+
+/// 数値を文字列にするときの書き方（Excel と同じ）。セルの「標準」の表示より広く小数で書き（整数部は `width`
+/// けた、小数部は `width - 2` けたまで）、それを超えると指数で書く。連結は 20、複素数の関数は 21。
+pub(crate) fn number_text(x: f64, width: i32) -> String {
+    if x == 0.0 {
+        return "0".to_owned();
+    }
+    // この範囲は「標準」と同じ（速い）
+    if (1e-4..1e15).contains(&x.abs()) || !x.is_finite() {
+        return yy_numfmt::general(x);
+    }
+    let s = format!("{:.14e}", x.abs());
+    let (digits, exp) = s.split_once('e').unwrap_or((&s, "0"));
+    let exp: i32 = exp.parse().unwrap_or(0);
+    let digits = digits.replace('.', "");
+    let digits = digits.trim_end_matches('0');
+    let count = digits.len() as i32;
+    let sign = if x < 0.0 { "-" } else { "" };
+    if exp >= width || count - 1 - exp > width - 2 {
+        let point = if count > 1 { "." } else { "" };
+        let e = if exp < 0 { '-' } else { '+' };
+        return format!(
+            "{sign}{}{point}{}E{e}{:02}",
+            &digits[..1],
+            &digits[1..],
+            exp.abs()
+        );
+    }
+    if exp < 0 {
+        return format!("{sign}0.{}{digits}", "0".repeat((-exp - 1) as usize));
+    }
+    let whole = exp as usize + 1;
+    if digits.len() <= whole {
+        return format!("{sign}{digits}{}", "0".repeat(whole - digits.len()));
+    }
+    format!("{sign}{}.{}", &digits[..whole], &digits[whole..])
+}
+
+/// 文字列にする（連結の規則）。
 pub(crate) fn text(v: Cell<'_>) -> Result<String, Error> {
     Ok(match v {
         Cell::Empty => String::new(),
-        Cell::Num(n) => yy_numfmt::general(n),
+        Cell::Num(n) => number_text(n, 20),
         Cell::Text(s) => s.to_owned(),
         Cell::Bool(b) => (if b { "TRUE" } else { "FALSE" }).into(),
         Cell::Err(e) => return Err(e),

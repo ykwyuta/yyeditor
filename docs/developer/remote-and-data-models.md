@@ -29,6 +29,11 @@ Excelのファイルの中だけの書き方（`_xlfn.`、配列の式、日本�
 そろえます（違うとExcelが修復するため）。[links](../../crates/yy-sheet/src/links.rs)はほかのブックの保存済みの値で、評価では
 このブックのシートの後ろに続く番号のシートとして読みます。3次元の参照は集計の関数だけがシートごとの範囲に分けて受け取ります。
 `yy-formula/src/tests/excel.tsv`は本物のExcelの答えで、財務・分布・複素数・データベースの関数と突き合わせます。
+財務の関数はExcelの日数の数え方の癖（月末の扱い、期間を1つずつ戻るときの日のずれ）まで合わせており、
+[bond](../../crates/yy-formula/src/ext/bond.rs)のコメントに規則を書いてあります。
+ほかのブックを使うブックを書くときは`fullCalcOnLoad`を付けません。`fileVersion`・`calcId`・`calcFeatures`と、計算のたびに
+変わる式の`ca`（配列の式は`aca`も）が1つでも欠けると、Excelは開いたときに全体を計算し直し、閉じているブックの範囲を使う
+`SUMIFS`などがエラーになります。
 関数を足すときは[ext/table](../../crates/yy-formula/src/ext/table.rs)に説明と引数を書き、ヘルプの関数の表にも加えます
 （`help.rs`の試験が照合します）。
 [chart](../../crates/yy-sheet/src/chart/mod.rs)は参照だけを持つグラフのモデル、

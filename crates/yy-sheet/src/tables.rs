@@ -127,6 +127,26 @@ impl TableDef {
 }
 
 impl Sheet {
+    /// `at` 行目から `n` 行を消すと、見出しか集計行を残してデータの行がすべてなくなるテーブルの、
+    /// データの最初の行（上から順に）。
+    pub(crate) fn emptied_tables(&self, at: u64, n: u64) -> Vec<u64> {
+        let end = at + n;
+        let mut rows: Vec<u64> = self
+            .tables
+            .iter()
+            .filter_map(|d| {
+                let t = &d.table;
+                let first = t.r0 + u64::from(t.header);
+                let after = t.r1 + 1 - u64::from(t.totals);
+                let whole = at <= t.r0 && end > t.r1;
+                (first < after && at <= first && end >= after && !whole).then_some(first)
+            })
+            .collect();
+        rows.sort_unstable();
+        rows.dedup();
+        rows
+    }
+
     pub(crate) fn shift_tables(&mut self, edit: Edit) {
         if self.tables.is_empty() {
             return;

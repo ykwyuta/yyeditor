@@ -5,7 +5,7 @@
 
 use std::f64::consts::PI;
 
-use super::{done, matrix, n, n_or};
+use super::{done, matrix, n, n_or, need};
 use crate::eval::{Context, eval, num};
 use crate::func::{numbers, opt_num};
 use crate::parse::Expr;
@@ -280,11 +280,6 @@ fn flag(v: &[Val], i: usize) -> Result<bool, Error> {
     crate::func::truth(v.get(i).unwrap_or(&Val::Empty))
 }
 
-/// `ok` でなければ `#NUM!`。
-fn need(ok: bool) -> Result<(), Error> {
-    if ok { Ok(()) } else { Err(Error::Num) }
-}
-
 fn out(x: f64) -> R {
     Ok(Val::Num(x))
 }
@@ -357,7 +352,8 @@ pub(super) fn lognorm_inv(v: &[Val], cx: &Context<'_>) -> R {
 pub(super) fn confidence(v: &[Val], cx: &Context<'_>) -> R {
     let (a, s, k) = (n(v, 0, cx)?, n(v, 1, cx)?, n(v, 2, cx)?.trunc());
     need(a > 0.0 && a < 1.0 && s > 0.0 && k >= 1.0)?;
-    out(-normal_inv(a / 2.0)? * s / k.sqrt())
+    // Excel は 1 に近い側から求める（ごく小さい α で差が出る）
+    out(normal_inv(1.0 - a / 2.0)? * s / k.sqrt())
 }
 
 pub(super) fn confidence_t(v: &[Val], cx: &Context<'_>) -> R {
@@ -409,7 +405,8 @@ pub(super) fn gamma_inv(v: &[Val], cx: &Context<'_>) -> R {
     if p == 0.0 {
         return out(0.0);
     }
-    out(invert_tail(&|x| gamma_pq(a, x), p, false)? * b)
+    let (p, upper) = if p > 0.5 { (1.0 - p, true) } else { (p, false) };
+    out(invert_tail(&|x| gamma_pq(a, x), p, upper)? * b)
 }
 
 /// 自由度（1 〜 10^10 の整数）。
@@ -437,13 +434,19 @@ pub(super) fn chisq_dist_rt(v: &[Val], cx: &Context<'_>) -> R {
     out(gamma_pq(k / 2.0, x / 2.0).1)
 }
 
+/// 下側の確率が `p` になるカイ 2 乗の値（1 に近い `p` は、桁落ちのない上側から求める）。
+fn chisq_inverse(p: f64, k: f64) -> N {
+    let (p, upper) = if p > 0.5 { (1.0 - p, true) } else { (p, false) };
+    Ok(invert_tail(&|x| gamma_pq(k / 2.0, x), p, upper)? * 2.0)
+}
+
 pub(super) fn chisq_inv(v: &[Val], cx: &Context<'_>) -> R {
     let (p, k) = (n(v, 0, cx)?, df(v, 1, cx)?);
     need((0.0..1.0).contains(&p))?;
     if p == 0.0 {
         return out(0.0);
     }
-    out(invert_tail(&|x| gamma_pq(k / 2.0, x), p, false)? * 2.0)
+    out(chisq_inverse(p, k)?)
 }
 
 pub(super) fn chisq_inv_rt(v: &[Val], cx: &Context<'_>) -> R {
@@ -451,6 +454,11 @@ pub(super) fn chisq_inv_rt(v: &[Val], cx: &Context<'_>) -> R {
     need(p > 0.0 && p <= 1.0)?;
     if p == 1.0 {
         return out(0.0);
+    }
+    if k == 1.0 {
+        // Excel は自由度 1 だけ下側の確率に直して求める（ごく小さい確率で差が出る）
+        need(1.0 - p < 1.0)?;
+        return out(chisq_inverse(1.0 - p, k)?);
     }
     out(invert_tail(&|x| gamma_pq(k / 2.0, x), p, true)? * 2.0)
 }
@@ -490,8 +498,12 @@ fn beta(v: &[Val], cx: &Context<'_>, at: usize, density: bool) -> R {
     if !density {
         return out(beta_pq(a, b, t, u).0);
     }
-    if (t == 0.0 && a <= 1.0) || (u == 0.0 && b <= 1.0) {
+    // Excel は下限・上限を指定しても、もとの x が 0・1 のところで確かめる
+    if (x == 0.0 && a <= 1.0) || (x == 1.0 && b <= 1.0) {
         return Err(Error::Num);
+    }
+    if t == 0.0 || u == 0.0 {
+        return out(0.0);
     }
     let c = (ln_gamma(a + b) - ln_gamma(a) - ln_gamma(b)).exp();
     out(c * t.powf(a - 1.0) * u.powf(b - 1.0) / w)
@@ -552,16 +564,32 @@ fn t_cdf(x: f64, k: f64) -> f64 {
     }
 }
 
-/// 両側の確率が `p` になる t。
+/// 両側の確率が `p` になる t（1 を超える `p` は、Excel と同じく負の側に続く）。
 fn t_inv_2(p: f64, k: f64) -> N {
+    if k == 1.0 {
+        need((0.0..2.0).contains(&p))?;
+        if p == 0.0 {
+            return Err(Error::Div0);
+        }
+        let (s, c) = super::trig::sin_cos_pi(p / 2.0);
+        return Ok(if p == 1.0 { 0.0 } else { c / s });
+    }
+    if p > 1.0 && p < 2.0 {
+        return Ok(-t_inv_2(2.0 - p, k)?);
+    }
     need(p > 0.0 && p <= 1.0)?;
     let (x, y) = beta_inverse(p, false, k / 2.0, 0.5);
     Ok((k * y / x).sqrt())
 }
 
 pub(super) fn t_dist(v: &[Val], cx: &Context<'_>) -> R {
-    let (x, k) = (n(v, 0, cx)?, df(v, 1, cx)?);
-    out(if flag(v, 2)? {
+    let (x, k) = (n(v, 0, cx)?, n(v, 1, cx)?.trunc());
+    let cum = flag(v, 2)?;
+    if !cum && (k == 0.0 || x * x == -k) {
+        return Err(Error::Div0);
+    }
+    let k = df(v, 1, cx)?;
+    out(if cum {
         t_cdf(x, k)
     } else {
         (ln_gamma((k + 1.0) / 2.0)
@@ -591,6 +619,9 @@ pub(super) fn tdist(v: &[Val], cx: &Context<'_>) -> R {
 
 pub(super) fn t_inv(v: &[Val], cx: &Context<'_>) -> R {
     let (p, k) = (n(v, 0, cx)?, df(v, 1, cx)?);
+    if p == 0.0 && k == 1.0 {
+        return Err(Error::Div0);
+    }
     need(p > 0.0 && p < 1.0)?;
     if p == 0.5 {
         return out(0.0);
@@ -682,7 +713,10 @@ fn binom_cdf(k: f64, m: f64, p: f64) -> f64 {
 pub(super) fn binom_dist(v: &[Val], cx: &Context<'_>) -> R {
     let (k, m, p) = (n(v, 0, cx)?.trunc(), n(v, 1, cx)?.trunc(), n(v, 2, cx)?);
     need(k >= 0.0 && k <= m && (0.0..=1.0).contains(&p))?;
-    out(if flag(v, 3)? {
+    let cum = flag(v, 3)?;
+    // 必ず成功するときの 0 回は、Excel では 0 でなく #NUM!
+    need(cum || k > 0.0 || m == 0.0 || p < 1.0)?;
+    out(if cum {
         binom_cdf(k, m, p)
     } else {
         binom_term(k, m, p, 1.0 - p)
@@ -730,8 +764,14 @@ pub(super) fn negbinom_dist(v: &[Val], cx: &Context<'_>) -> R {
 }
 
 pub(super) fn poisson(v: &[Val], cx: &Context<'_>) -> R {
-    let (k, m) = (n(v, 0, cx)?.trunc(), n(v, 1, cx)?);
-    need(k >= 0.0 && m >= 0.0)?;
+    let (k, m) = (n(v, 0, cx)?, n(v, 1, cx)?);
+    need(k >= 0.0)?;
+    let k = k.trunc();
+    if k == 0.0 {
+        // 平均が負でも計算する（Excel と同じ）
+        return out((-m).exp());
+    }
+    need(m >= 0.0)?;
     out(if flag(v, 2)? {
         gamma_pq(k + 1.0, m).1
     } else {
@@ -811,9 +851,9 @@ pub(super) fn chisq_test(args: &[Expr], cx: &Context<'_>) -> Val {
             if e == 0.0 {
                 return Err(Error::Div0);
             }
-            need(e > 0.0)?;
             t += (o - e) * (o - e) / e;
         }
+        need(t >= 0.0)?;
         let k = if r == 1 || c == 1 {
             r * c - 1
         } else {
@@ -892,14 +932,15 @@ pub(super) fn z_test(args: &[Expr], cx: &Context<'_>) -> Val {
         let k = v.len() as f64;
         let m = v.iter().sum::<f64>() / k;
         let s = if args.len() > 2 {
-            opt_num(args, 2, 0.0, cx)?
+            let s = opt_num(args, 2, 0.0, cx)?;
+            need(s > 0.0)?;
+            s
         } else {
             mean_var(&v)?.1.sqrt()
         };
         if s == 0.0 {
             return Err(Error::Div0);
         }
-        need(s > 0.0)?;
         out(normal(-(m - x) / (s / k.sqrt())))
     };
     done(go())

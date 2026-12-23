@@ -18,6 +18,7 @@ mod refs;
 mod stat;
 mod table;
 mod text;
+mod trig;
 
 use std::sync::Arc;
 
@@ -148,6 +149,59 @@ impl LibFn {
         )
     }
 
+    /// 2 セル以上の範囲を渡すと、スピルせずに `#VALUE!` になる関数か（もと「分析ツール」の関数。配列は使える）。
+    fn single_cells(self) -> bool {
+        let name = self.name();
+        name.starts_with("IM")
+            || matches!(
+                name,
+                "ACCRINT"
+                    | "ACCRINTM"
+                    | "AMORDEGRC"
+                    | "AMORLINC"
+                    | "COMPLEX"
+                    | "COUPDAYBS"
+                    | "COUPDAYS"
+                    | "COUPDAYSNC"
+                    | "COUPNCD"
+                    | "COUPNUM"
+                    | "COUPPCD"
+                    | "CUMIPMT"
+                    | "CUMPRINC"
+                    | "DISC"
+                    | "DOLLARDE"
+                    | "DOLLARFR"
+                    | "DURATION"
+                    | "EDATE"
+                    | "EFFECT"
+                    | "EOMONTH"
+                    | "INTRATE"
+                    | "ISEVEN"
+                    | "ISODD"
+                    | "MDURATION"
+                    | "MROUND"
+                    | "NOMINAL"
+                    | "ODDFPRICE"
+                    | "ODDFYIELD"
+                    | "ODDLPRICE"
+                    | "ODDLYIELD"
+                    | "PRICE"
+                    | "PRICEDISC"
+                    | "PRICEMAT"
+                    | "QUOTIENT"
+                    | "RANDBETWEEN"
+                    | "RECEIVED"
+                    | "TBILLEQ"
+                    | "TBILLPRICE"
+                    | "TBILLYIELD"
+                    | "WEEKNUM"
+                    | "YEARFRAC"
+                    | "YIELD"
+                    | "YIELDDISC"
+                    | "YIELDMAT"
+            )
+    }
+
     /// 共有式でまとめて計算できるか（要素ごとの関数で、引数の数が正しい）。
     pub(crate) fn vectorizable(self, args: usize) -> bool {
         !self.is_volatile()
@@ -201,7 +255,14 @@ impl LibFn {
             return self.resolve(args, cx).val(cx);
         }
         // `N`・`T` は参照の配列（`OFFSET(A1,{0;1;2},0)`）も 1 つずつ読む
-        let vals: Vec<Val> = if matches!(self.name(), "N" | "T") {
+        let vals: Vec<Val> = if self.single_cells() {
+            args.iter()
+                .map(|a| match resolve(a, cx) {
+                    RawVal::R(_, r) if r.rows() > 1 || r.cols() > 1 => Val::Err(Error::Value),
+                    r => r.val(cx),
+                })
+                .collect()
+        } else if matches!(self.name(), "N" | "T") {
             args.iter()
                 .map(|a| resolve(a, cx).firsts(cx).val(cx))
                 .collect()
@@ -299,6 +360,11 @@ fn to_matrix(v: Val) -> Result<Arc<Array>, Error> {
         Val::Err(e) => Err(e),
         v => Ok(Arc::new(Array::new(1, 1, vec![v]))),
     }
+}
+
+/// `ok` でなければ `#NUM!`。
+fn need(ok: bool) -> Result<(), Error> {
+    if ok { Ok(()) } else { Err(Error::Num) }
 }
 
 /// `Result` を値に。

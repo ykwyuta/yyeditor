@@ -387,6 +387,21 @@ fn last_row(s: &Sheet) -> u64 {
     n.min(MAX_ROWS)
 }
 
+/// 計算の機能の印。これがないブックは、Excel が古い版のものと見て開いたときに計算し直す。
+const CALC_FEATURES: &str = concat!(
+    "<extLst><ext uri=\"{B58B0392-4F1F-4190-BB64-5DF3571DCE5F}\" ",
+    "xmlns:xcalcf=\"http://schemas.microsoft.com/office/spreadsheetml/2018/calcfeatures\">",
+    "<xcalcf:calcFeatures>",
+    "<xcalcf:feature name=\"microsoft.com:RD\"/>",
+    "<xcalcf:feature name=\"microsoft.com:Single\"/>",
+    "<xcalcf:feature name=\"microsoft.com:FV\"/>",
+    "<xcalcf:feature name=\"microsoft.com:CNMTM\"/>",
+    "<xcalcf:feature name=\"microsoft.com:LET_WF\"/>",
+    "<xcalcf:feature name=\"microsoft.com:LAMBDA_WF\"/>",
+    "<xcalcf:feature name=\"microsoft.com:ARRAYTEXT_WF\"/>",
+    "</xcalcf:calcFeatures></ext></extLst>"
+);
+
 /// 書く式。
 struct FormulaOut {
     /// `<f>` の全体
@@ -656,6 +671,10 @@ impl Saver<'_> {
 
     fn workbook(&mut self, active: usize) -> String {
         let mut o = format!("{HEAD}<workbook xmlns=\"{MAIN}\" xmlns:r=\"{REL}\">");
+        // 版と `calcPr`・`calcFeatures` がそろっていると、Excel は書いた値をそのまま使う
+        o.push_str(
+            "<fileVersion appName=\"xl\" lastEdited=\"7\" lowestEdited=\"7\" rupBuild=\"30625\"/>",
+        );
         o.push_str("<workbookPr");
         if self.book.date_system == DateSystem::D1904 {
             o.push_str(" date1904=\"1\"");
@@ -718,7 +737,15 @@ impl Saver<'_> {
         if !names.is_empty() {
             let _ = write!(o, "<definedNames>{names}</definedNames>");
         }
-        o.push_str("<calcPr calcId=\"191029\" fullCalcOnLoad=\"1\"/></workbook>");
+        // ほかのブックを使うブックは、書いた値のまま開いてもらう。計算し直すと、閉じているブックの範囲を使う
+        // `SUMIFS` などが、リンクを更新するまでエラーになる
+        o.push_str("<calcPr calcId=\"191029\"");
+        if links == 0 {
+            o.push_str(" fullCalcOnLoad=\"1\"");
+        }
+        o.push_str("/>");
+        o.push_str(CALC_FEATURES);
+        o.push_str("</workbook>");
         o
     }
 
@@ -928,11 +955,28 @@ impl Saver<'_> {
         }
     }
 
+    /// 開いたときに計算する印を付ける式か。`TODAY` などのように計算のたびに変わる式（印がないと、Excel は
+    /// 全体を計算し直す）と、書いた値では足りない式（計算できない関数、値として書けない `#SPILL!`・`#CALC!`）。
+    fn recalculated(&self, si: usize, f: &Formula, value: Option<&Value>) -> bool {
+        yy_formula::is_volatile(&f.expr)
+            || f.kept.is_none()
+                && !yy_formula::evaluable(&f.expr, &|n| crate::formula::known(self.book, si, n))
+            || matches!(
+                value,
+                Some(Value::Error(CellError::Spill | CellError::Calc))
+            )
+    }
+
     fn formula(&mut self, si: usize, row: u64, col: u32, f: &Formula) -> Option<FormulaOut> {
         let fs = &self.book.sheets[si].formulas;
         let (h, w) = fs.spills.get(&(row, col)).copied().unwrap_or((1, 1));
         let array =
             self.array(si, f) || h * u64::from(w) > 1 || fs.blocked.contains_key(&(row, col));
+        let ca = if self.recalculated(si, f, fs.result(row, col)) {
+            " ca=\"1\""
+        } else {
+            ""
+        };
         match self.text(f, array) {
             Ok(t) if array => {
                 self.dynamic = true;
@@ -946,13 +990,14 @@ impl Saver<'_> {
                 } else {
                     cell_name(row, col)
                 };
+                let aca = if ca.is_empty() { "" } else { " aca=\"1\"" };
                 Some(FormulaOut {
-                    xml: format!("<f t=\"array\" ref=\"{area}\">{}</f>", esc(&t)),
+                    xml: format!("<f t=\"array\"{aca} ref=\"{area}\"{ca}>{}</f>", esc(&t)),
                     array: true,
                 })
             }
             Ok(t) => Some(FormulaOut {
-                xml: format!("<f>{}</f>", esc(&t)),
+                xml: format!("<f{ca}>{}</f>", esc(&t)),
                 array: false,
             }),
             Err(e) => {
@@ -1013,19 +1058,24 @@ impl Saver<'_> {
                     values[(r + sh.r0 - a) as usize] = v.to_value();
                 })?;
             }
+            let ca = if self.recalculated(si, &sh.formula, None) {
+                " ca=\"1\""
+            } else {
+                ""
+            };
             for (r, v) in (a..b).zip(values) {
                 let f = if shared[k] && r > sh.r0 {
                     Some(FormulaOut {
-                        xml: format!("<f t=\"shared\" si=\"{k}\"/>"),
+                        xml: format!("<f t=\"shared\"{ca} si=\"{k}\"/>"),
                         array: false,
                     })
                 } else if shared[k] {
                     self.formula(si, r, sh.col, &sh.formula)
                         .map(|f| FormulaOut {
                             xml: f.xml.replacen(
-                                "<f>",
+                                "<f",
                                 &format!(
-                                    "<f t=\"shared\" ref=\"{}:{}\" si=\"{k}\">",
+                                    "<f t=\"shared\" ref=\"{}:{}\" si=\"{k}\"",
                                     cell_name(sh.r0, sh.col),
                                     cell_name(sh.r1, sh.col)
                                 ),
@@ -1107,7 +1157,8 @@ impl Saver<'_> {
                     None => t.clone(),
                 };
                 let t = self.fit(t);
-                if f.is_some() {
+                // 式の結果（スピルした先も）は、共有文字列にしない
+                if f.is_some() || c.rank == 0 {
                     let _ = write!(o, " t=\"str\"{cm}>{xml}<v>");
                     escape(&t, true, o);
                     o.push_str("</v></c>");

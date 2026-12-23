@@ -1024,3 +1024,95 @@ fn malformed_tables_and_links_do_not_fail() {
         assert_eq!(l.book.sheets.len(), 2, "{part} {to}");
     }
 }
+
+#[test]
+fn deleting_every_table_row_keeps_a_blank_one() {
+    let (ctx, l) = linked_book().open();
+    let start = l.book;
+    let edit = |at: u64, n: u64| {
+        let mut d = Document::with_book(ctx.clone(), start.clone());
+        d.edit(|b, ctx| {
+            b.sheets[0].set(ctx, 3, 8, "横".into())?;
+            b.sheets[0].set(ctx, 10, 1, "下".into())
+        })
+        .unwrap();
+        d.edit(|b, ctx| b.edit_rows_cols(ctx, 0, Edit::DeleteRows(at, n)))
+            .unwrap();
+        d
+    };
+    let t = |d: &Document| {
+        let t = &d.book.sheets[0].tables[0].table;
+        (t.r0, t.r1, t.header, t.totals)
+    };
+    let before = {
+        let t = &start.sheets[0].tables[0].table;
+        (t.r0, t.r1, t.header, t.totals)
+    };
+    assert_eq!(before, (2, 6, true, true));
+    // データの行だけ: 空の行と集計行が残る（Excel と同じ）
+    let d = edit(3, 3);
+    assert_eq!(t(&d), (2, 4, true, true));
+    assert_eq!(at(&ctx, &d.book, 1, 0, 1), 0.0.into());
+    assert_eq!(at(&ctx, &d.book, 0, 3, 8), Value::Empty);
+    assert_eq!(at(&ctx, &d.book, 0, 3, 1), Value::Empty);
+    assert_eq!(at(&ctx, &d.book, 0, 8, 1), "下".into());
+    // 集計行も: 空の行だけが残る
+    let d = edit(3, 4);
+    assert_eq!(t(&d), (2, 3, true, false));
+    assert_eq!(at(&ctx, &d.book, 0, 7, 1), "下".into());
+    // 一部だけなら、ふつうに消える
+    let d = edit(4, 6);
+    assert_eq!(t(&d), (2, 3, true, false));
+    assert_eq!(at(&ctx, &d.book, 0, 4, 1), "下".into());
+    let mut d = edit(3, 3);
+    assert!(d.undo());
+    assert_eq!(t(&d), before);
+}
+
+#[test]
+fn linked_books_keep_their_values_in_excel() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("l.xlsx");
+    let write = |b: &Workbook, ctx: &Context| {
+        save(ctx, b, 0, &p, &mut |_, _| true).unwrap();
+        (
+            part(&p, "xl/workbook.xml"),
+            part(&p, "xl/worksheets/sheet1.xml"),
+        )
+    };
+    // ほかのブックを使うときは、全体の計算し直しを頼まない
+    let (ctx, l) = linked_book().open();
+    let mut book = l.book;
+    let (w, _) = write(&book, &ctx);
+    assert!(w.contains("calcFeatures") && !w.contains("fullCalcOnLoad"));
+    // 計算できない関数・値として書けないエラーは、その式だけ計算してもらう
+    for (r, f) in [(20, "=FOO(1)"), (21, "=FILTER(A1:A2,A1:A2>1E9)")] {
+        book.sheets[0].set_formula(&ctx, r, 0, f).unwrap();
+    }
+    book.sheets[0]
+        .set_formula(&ctx, 22, 0, "=INDIRECT(\"A1:A2\")&\"x\"")
+        .unwrap();
+    crate::formula::recalc(&mut book, &ctx);
+    let (w, x) = write(&book, &ctx);
+    assert!(!w.contains("fullCalcOnLoad"));
+    assert!(x.contains("ref=\"A21\" ca=\"1\">FOO(1)</f>"), "{x}");
+    assert!(x.contains("aca=\"1\" ref=\"A22\" ca=\"1\">"), "{x}");
+    assert!(x.contains("aca=\"1\" ref=\"A23:A24\" ca=\"1\">"), "{x}");
+    // スピルした先の文字列は、共有文字列にしない
+    assert!(x.contains("<c r=\"A24\" t=\"str\">"), "{x}");
+    // 計算のたびに変わる式には印を付ける（共有式にも）
+    let mut s = crate::Sheet::new("S");
+    s.set_formula(&ctx, 0, 1, "=TODAY()+1").unwrap();
+    s.set_formula(&ctx, 0, 2, "=ABS(A1)").unwrap();
+    s.set_formula(&ctx, 0, 3, "=OFFSET(A1,0,0)").unwrap();
+    s.fill_down(&ctx, 0, 40, 3, 3).unwrap();
+    let mut book = Workbook {
+        sheets: vec![s],
+        ..Workbook::default()
+    };
+    crate::formula::recalc(&mut book, &ctx);
+    let (w, x) = write(&book, &ctx);
+    assert!(w.contains("fullCalcOnLoad"));
+    assert!(x.contains("<f ca=\"1\">TODAY()+1</f>") && x.contains("<f>ABS(A1)</f>"));
+    assert_eq!(x.matches(" ca=\"1\"").count(), 42, "{x}");
+}

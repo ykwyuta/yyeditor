@@ -26,7 +26,7 @@ pub(super) fn day(v: &[Val], i: usize, cx: &Context<'_>) -> Result<f64, Error> {
     }
 }
 
-fn ymd(serial: f64, sys: DateSystem) -> Result<(i32, u32, u32), Error> {
+pub(super) fn ymd(serial: f64, sys: DateSystem) -> Result<(i32, u32, u32), Error> {
     datetime_from_serial(sys, serial)
         .map(|d| (d.year, d.month, d.day))
         .ok_or(Error::Num)
@@ -293,7 +293,7 @@ pub(super) fn days360(v: &[Val], cx: &Context<'_>) -> R {
     Ok(Val::Num(diff360(a, b, n_or(v, 2, 0.0, cx)? != 0.0)))
 }
 
-fn is_leap(y: i32) -> bool {
+pub(super) fn is_leap(y: i32) -> bool {
     valid_date(y, 2, 29)
 }
 
@@ -310,6 +310,21 @@ pub(super) fn days_us(a: f64, b: f64, sys: DateSystem) -> Result<f64, Error> {
     p.2 = p.2.min(30);
     Ok(f64::from(
         (q.0 - p.0) * 360 + (q.1 as i32 - p.1 as i32) * 30 + q.2 as i32 - p.2 as i32,
+    ))
+}
+
+/// 米国の 360 日の日数で、終わりの 31 日・2 月の末日も始めにかかわらず 30 日とするもの。
+pub(super) fn days_us_ends(a: f64, b: f64, sys: DateSystem) -> Result<f64, Error> {
+    let (p, q) = (ymd(a, sys)?, ymd(b, sys)?);
+    let day = |(y, m, d): (i32, u32, u32)| {
+        if m == 2 && d == last_day(y, 2) {
+            30
+        } else {
+            d.min(30) as i32
+        }
+    };
+    Ok(f64::from(
+        (q.0 - p.0) * 360 + (q.1 as i32 - p.1 as i32) * 30 + day(q) - day(p),
     ))
 }
 
@@ -340,15 +355,18 @@ pub(super) fn month_clip(d: f64, k: i32, sys: DateSystem) -> Result<f64, Error> 
     serial_from_date(sys, y, m, day.min(last_day(y, m))).ok_or(Error::Num)
 }
 
-/// `k` か月後の同じ日（その月になければ次の月に繰り越す）。
-pub(super) fn month_over(d: f64, k: i32, sys: DateSystem) -> Result<f64, Error> {
+/// `k` か月後の月の末日。
+pub(super) fn month_last(d: f64, k: i32, sys: DateSystem) -> Result<f64, Error> {
+    let (y, m, _) = ymd(d, sys)?;
+    let t = y * 12 + m as i32 - 1 + k;
+    let (y, m) = (t.div_euclid(12), t.rem_euclid(12) as u32 + 1);
+    serial_from_date(sys, y, m, last_day(y, m)).ok_or(Error::Num)
+}
+
+/// 月末の日か。
+pub(super) fn is_month_end(d: f64, sys: DateSystem) -> Result<bool, Error> {
     let (y, m, day) = ymd(d, sys)?;
-    from_parts(
-        f64::from(y),
-        f64::from(m) + f64::from(k),
-        f64::from(day),
-        sys,
-    )
+    Ok(day == last_day(y, m))
 }
 
 /// 基準 1（実際の日数）の 1 年の日数。

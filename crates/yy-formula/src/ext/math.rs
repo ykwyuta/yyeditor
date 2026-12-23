@@ -32,9 +32,9 @@ unary! {
     ln => |x| positive(x).map(f64::ln);
     log10 => |x| positive(x).map(f64::log10);
     sign => |x| Ok(if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 });
-    sin => |x| Ok(x.sin());
-    cos => |x| Ok(x.cos());
-    tan => |x| Ok(x.tan());
+    sin => super::trig::sin;
+    cos => super::trig::cos;
+    tan => super::trig::tan;
     asin => |x| Ok(x.asin());
     acos => |x| Ok(x.acos());
     atan => |x| Ok(x.atan());

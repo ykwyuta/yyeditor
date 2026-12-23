@@ -418,6 +418,26 @@ struct Parser<'a> {
     locals: Vec<Arc<str>>,
 }
 
+/// 数値の 16 けた目からを 0 にする（Excel は式の中の数値を 15 けたで切り捨てる）。
+fn first_15(t: &str) -> std::borrow::Cow<'_, str> {
+    let mut count = 0;
+    let mut mantissa = true;
+    if t.len() <= 15 {
+        return t.into();
+    }
+    t.chars()
+        .map(|c| {
+            mantissa &= !matches!(c, 'e' | 'E');
+            if !mantissa || !c.is_ascii_digit() || (count == 0 && c == '0') {
+                return c;
+            }
+            count += 1;
+            if count > 15 { '0' } else { c }
+        })
+        .collect::<String>()
+        .into()
+}
+
 impl Parser<'_> {
     fn err(&self, msg: &str) -> ParseError {
         ParseError {
@@ -791,10 +811,13 @@ impl Parser<'_> {
             }
         }
         let t: String = self.s[start..self.i].iter().collect();
-        t.parse::<f64>().map(Expr::Num).map_err(|_| ParseError {
-            pos: start,
-            msg: format!("数値「{t}」が正しくありません"),
-        })
+        first_15(&t)
+            .parse::<f64>()
+            .map(Expr::Num)
+            .map_err(|_| ParseError {
+                pos: start,
+                msg: format!("数値「{t}」が正しくありません"),
+            })
     }
 
     fn array(&mut self) -> Result<Expr, ParseError> {
