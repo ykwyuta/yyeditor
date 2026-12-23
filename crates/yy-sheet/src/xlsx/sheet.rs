@@ -1,0 +1,1176 @@
+//! シートの XML（`sheetN.xml`）を順に読む。
+//!
+//! * 値: 少なければ自由なセル、[`FREE_MAX`] を超えたら表（列ごとのチャンク）に移す。
+//! * 式: 列に続く同じ式は共有式（1 つの式と、結果の列）にまとめる。
+//! * 書式: 行ごとに同じ書式の並びを見つけ、上の行と同じなら縦につなげて長方形にする。
+
+use std::collections::{BTreeMap, HashMap};
+use std::io;
+use std::sync::Arc;
+
+use yy_formula::{Area, Expr};
+
+use super::read::{Meter, Strings, rich_text};
+use super::styles::Xfs;
+use super::xml::{Event, Xml, decode_x};
+use super::zip::{EntryReader, invalid};
+use super::{Lost, MAX_COLS, MAX_ROWS};
+use crate::chunk::{self, Builder, CellRef, Chunk, Data};
+use crate::column::{Column, Piece};
+use crate::formula::{Formula, Kept, find_name, refs};
+use crate::shared::Shared;
+use crate::sheet::Table;
+use crate::style::{Layer, Rect, Styles};
+use crate::{CellError, Context, Sheet, Value, Workbook};
+
+/// 自由なセルに置く数の上限（超えたら表にする）。
+const FREE_MAX: usize = 50_000;
+/// 表の右に離れたセルを自由なセルに置く数の上限。
+const FAR_MAX: usize = 200_000;
+/// 表にするとき、列の数がこれまでなら離れていても表に入れる。
+const NEAR_COLS: u32 = 256;
+/// 同じ式がこれだけ続いたら共有式にする。
+const RUN_MIN: usize = 16;
+/// シートの共有式の数の上限（多いと、セルから探すのが遅くなる）。
+const RUNS_MAX: usize = 2000;
+/// 書式の長方形の数の上限。
+const RECTS_MAX: usize = 100_000;
+/// 複数のセルにまたがる配列の式の、1 つの大きさと、同時に開ける数の上限。
+const ARRAY_MAX: u64 = 1 << 20;
+const ARRAYS_OPEN: usize = 2000;
+/// 高さを持つ行の数の上限。
+const HEIGHTS_MAX: usize = 200_000;
+
+pub(super) struct Input<'a> {
+    pub ctx: &'a Context,
+    /// シートの名前と定義された名前（中身はまだ途中）
+    pub book: &'a Workbook,
+    pub index: usize,
+    pub strings: &'a Strings,
+    pub xfs: &'a Xfs,
+    pub used: &'a mut [bool],
+    pub lost: &'a mut Lost,
+}
+
+pub(super) struct Output {
+    pub sheet: Sheet,
+    /// 図の関連の番号
+    pub drawing: Option<String>,
+    /// 計算できず、保存されていた値のままの式の数
+    pub kept: u64,
+    /// 値が保存されていない式がある
+    pub stale: bool,
+}
+
+// ---- 値 --------------------------------------------------------------------------------
+
+/// 列に順に足していく。
+#[derive(Default)]
+struct ColBuild {
+    pieces: Vec<Piece>,
+    b: Builder,
+    rows: u64,
+}
+
+impl ColBuild {
+    fn flush(&mut self, ctx: &Context) -> io::Result<()> {
+        if !self.b.is_empty() {
+            let c = Chunk::create(ctx, std::mem::take(&mut self.b).finish())?;
+            self.pieces.push(Piece {
+                len: c.rows,
+                chunk: c,
+                start: 0,
+            });
+        }
+        Ok(())
+    }
+
+    /// `row` 行まで空で埋める。
+    fn pad(&mut self, ctx: &Context, empty: &Arc<Chunk>, row: u64) -> io::Result<()> {
+        let mut gap = row.saturating_sub(self.rows);
+        self.rows += gap;
+        if gap > 512 {
+            self.flush(ctx)?;
+            while gap > 0 {
+                let n = gap.min(u64::from(empty.rows)) as u32;
+                self.pieces.push(Piece {
+                    chunk: empty.clone(),
+                    start: 0,
+                    len: n,
+                });
+                gap -= u64::from(n);
+            }
+            return Ok(());
+        }
+        for _ in 0..gap {
+            self.push(ctx, CellRef::Empty, chunk::MAX_ROWS)?;
+        }
+        Ok(())
+    }
+
+    fn push(&mut self, ctx: &Context, v: CellRef<'_>, limit: usize) -> io::Result<()> {
+        self.b.push(v);
+        if self.b.len() >= limit.min(chunk::MAX_ROWS) {
+            self.flush(ctx)?;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self, ctx: &Context, name: &str) -> io::Result<Column> {
+        self.flush(ctx)?;
+        Ok(Column::from_pieces(name, self.pieces))
+    }
+}
+
+/// シートの値。
+struct Cells<'a> {
+    ctx: &'a Context,
+    free: BTreeMap<(u64, u32), Value>,
+    /// 表（見出しの行を除く）。始めるまでは `None`
+    cols: Option<Vec<ColBuild>>,
+    header: Option<Vec<Arc<str>>>,
+    /// 表に入れる列の上限
+    limit: u32,
+    empty: Option<Arc<Chunk>>,
+    /// 1 行目にある式の列
+    head_formula: bool,
+    rows: u64,
+}
+
+impl Cells<'_> {
+    fn put(&mut self, row: u64, col: u32, v: Value) -> io::Result<()> {
+        if v.is_empty() {
+            return Ok(());
+        }
+        if self.cols.is_some() && col < self.limit {
+            return self.push(row, col, &v);
+        }
+        self.free.insert((row, col), v);
+        if self.cols.is_none() {
+            if self.free.len() > FREE_MAX {
+                self.start()?;
+            }
+        } else if self.free.len() > FAR_MAX && self.limit < MAX_COLS {
+            self.limit = MAX_COLS;
+            self.drain()?;
+        }
+        Ok(())
+    }
+
+    fn push(&mut self, row: u64, col: u32, v: &Value) -> io::Result<()> {
+        let Some(cols) = &mut self.cols else {
+            return Ok(());
+        };
+        let row = row - u64::from(self.header.is_some());
+        if cols.len() <= col as usize {
+            cols.resize_with(col as usize + 1, ColBuild::default);
+        }
+        // 列が多いときは、まだ書いていない分のメモリを抑える
+        let limit = match cols.len() {
+            0..=256 => chunk::MAX_ROWS,
+            257..=1024 => 16_384,
+            _ => 2048,
+        };
+        let empty = match &self.empty {
+            Some(e) => e.clone(),
+            None => {
+                let e = Chunk::create(self.ctx, Data::Empty(chunk::MAX_ROWS))?;
+                self.empty = Some(e.clone());
+                e
+            }
+        };
+        let c = &mut cols[col as usize];
+        c.pad(self.ctx, &empty, row)?;
+        c.push(self.ctx, CellRef::of(v), limit)?;
+        c.rows += 1;
+        self.rows = self.rows.max(row + 1);
+        Ok(())
+    }
+
+    /// 表にする。1 行目がすべて文字列なら見出しにする。
+    fn start(&mut self) -> io::Result<()> {
+        let mut used: Vec<u32> = self.free.keys().map(|k| k.1).collect();
+        used.sort_unstable();
+        used.dedup();
+        let wide = (used.len() as u32).saturating_mul(2).max(NEAR_COLS);
+        self.limit = wide.min(MAX_COLS);
+        let last = used.iter().rev().find(|&&c| c < self.limit).copied();
+        self.cols = Some(Vec::new());
+        let Some(last) = last else { return Ok(()) };
+        let head: Vec<Arc<str>> = (0..=last)
+            .map_while(|c| match self.free.get(&(0, c)) {
+                Some(Value::Text(t)) if !t.is_empty() => Some(t.clone()),
+                _ => None,
+            })
+            .collect();
+        // 2 行目より下に数値などがあるか（文字だけの表でも、見出しとみなす）
+        if head.len() == last as usize + 1 && !self.head_formula {
+            for c in 0..=last {
+                self.free.remove(&(0, c));
+            }
+            self.header = Some(head);
+        }
+        self.drain()
+    }
+
+    /// 自由なセルのうち、表に入れる列のものを移す（行の順なので、列に順に足せる）。
+    fn drain(&mut self) -> io::Result<()> {
+        let all = std::mem::take(&mut self.free);
+        for ((r, c), v) in all {
+            let head = self.header.is_some() && r == 0;
+            if c < self.limit && !head {
+                self.push(r, c, &v)?;
+            } else {
+                self.free.insert((r, c), v);
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(mut self, sheet: &mut Sheet) -> io::Result<()> {
+        if let Some(cols) = self.cols.take() {
+            let mut out = Vec::with_capacity(cols.len());
+            let empty = self.empty.clone();
+            let mut names = self.header.clone().unwrap_or_default();
+            // 見出しより右に列が増えた（見出しの行のセルは空）
+            names.resize(cols.len(), Arc::from(""));
+            for (mut c, n) in cols.into_iter().zip(names) {
+                if let Some(e) = &empty {
+                    c.pad(self.ctx, e, self.rows)?;
+                }
+                out.push(c.finish(self.ctx, &n)?);
+            }
+            sheet.table = Table {
+                columns: Arc::new(out),
+                rows: self.rows,
+                header: self.header.is_some(),
+            };
+            // 見出しの行にあった、表の列のセル
+            let grid = sheet.table.cols();
+            if let Some(columns) = self.header.as_ref().map(|_| &mut sheet.table.columns) {
+                let head: Vec<(u64, u32)> = self
+                    .free
+                    .range((0, 0)..(1, 0))
+                    .map(|(k, _)| *k)
+                    .filter(|k| k.1 < grid)
+                    .collect();
+                for k in head {
+                    if let Some(v) = self.free.remove(&k) {
+                        Arc::make_mut(columns)[k.1 as usize].name = v.general_text().into();
+                    }
+                }
+            }
+        }
+        sheet.cells = Arc::new(self.free);
+        Ok(())
+    }
+}
+
+// ---- 式 --------------------------------------------------------------------------------
+
+/// 列に続く同じ式。
+struct Run {
+    r0: u64,
+    n: u64,
+    base: Arc<Expr>,
+    /// ファイルの共有式の番号
+    si: Option<u32>,
+    /// 共有式にできる（自分の列を参照しない・計算できる）
+    ok: bool,
+    /// 初めのうちは値で、長くなったら列で持つ
+    first: Vec<Value>,
+    col: ColBuild,
+    missing: bool,
+}
+
+struct Runs<'a> {
+    ctx: &'a Context,
+    book: &'a Workbook,
+    index: usize,
+    open: HashMap<u32, Run>,
+    cells: BTreeMap<(u64, u32), Formula>,
+    results: BTreeMap<(u32, u64), Value>,
+    spills: BTreeMap<(u64, u32), (u64, u32)>,
+    shared: Vec<Shared>,
+    kept: u64,
+    stale: bool,
+}
+
+impl Runs<'_> {
+    fn evaluable(&self, e: &Expr) -> bool {
+        yy_formula::evaluable(e, &|n| {
+            find_name(self.book, self.index, n).is_some_and(|n| n.usable())
+        })
+    }
+
+    /// 計算できなければ、保存されていた値を持たせる。
+    fn single(&mut self, row: u64, col: u32, expr: Expr, v: Option<Value>) {
+        let ok = self.evaluable(&expr);
+        let mut f = Formula::from_expr(expr);
+        match v {
+            Some(v) => {
+                if !ok {
+                    f.kept = Some(Arc::new(Kept::one(v.clone())));
+                    self.kept += 1;
+                }
+                self.results.insert((col, row), v);
+            }
+            None => self.stale = true,
+        }
+        self.cells.insert((row, col), f);
+    }
+
+    /// 1 つのセルの配列の式。
+    fn array(&mut self, row: u64, col: u32, expr: Expr, v: Option<Value>) -> io::Result<()> {
+        if self.evaluable(&expr) {
+            return self.add(row, col, expr, None, v);
+        }
+        self.close(col)?;
+        self.single(row, col, expr, v);
+        if let Some(k) = self
+            .cells
+            .get_mut(&(row, col))
+            .and_then(|f| f.kept.as_mut())
+        {
+            Arc::make_mut(k).array = true;
+        }
+        Ok(())
+    }
+
+    fn add(
+        &mut self,
+        row: u64,
+        col: u32,
+        expr: Expr,
+        si: Option<u32>,
+        v: Option<Value>,
+    ) -> io::Result<()> {
+        let next = self.open.get(&col).is_some_and(|r| {
+            r.r0 + r.n == row
+                && ((si.is_some() && r.si == si) || yy_formula::shift(&r.base, r.n as i64) == expr)
+        });
+        if !next {
+            self.close(col)?;
+            self.open.insert(
+                col,
+                Run {
+                    r0: row,
+                    n: 0,
+                    base: Arc::new(expr),
+                    si,
+                    ok: true,
+                    first: Vec::new(),
+                    col: ColBuild::default(),
+                    missing: false,
+                },
+            );
+        }
+        let Some(run) = self.open.get_mut(&col) else {
+            return Ok(());
+        };
+        run.n += 1;
+        run.missing |= v.is_none();
+        let v = v.unwrap_or_default();
+        if run.first.len() + 1 < RUN_MIN && run.n < RUN_MIN as u64 {
+            run.first.push(v);
+            return Ok(());
+        }
+        if run.n == RUN_MIN as u64 {
+            // ここで共有式にできるかを決める
+            let base = run.base.clone();
+            let ok = self.shared.len() + self.open.len() < RUNS_MAX
+                && self.evaluable(&base)
+                && !self.uses_col(&base, col)
+                && !crate::formula::contains_move(&base);
+            let Some(run) = self.open.get_mut(&col) else {
+                return Ok(());
+            };
+            run.ok = ok;
+            if ok {
+                for x in std::mem::take(&mut run.first) {
+                    run.col.push(self.ctx, CellRef::of(&x), chunk::MAX_ROWS)?;
+                }
+            } else {
+                let mut all = std::mem::take(&mut run.first);
+                all.push(v);
+                let (r0, missing) = (run.r0, run.missing);
+                for (i, x) in all.into_iter().enumerate() {
+                    let e = yy_formula::shift(&base, i as i64);
+                    self.single(r0 + i as u64, col, e, (!missing).then_some(x));
+                }
+                return Ok(());
+            }
+        }
+        let Some(run) = self.open.get_mut(&col) else {
+            return Ok(());
+        };
+        if run.ok {
+            run.col.push(self.ctx, CellRef::of(&v), chunk::MAX_ROWS)?;
+        } else {
+            let e = yy_formula::shift(&run.base, run.n as i64 - 1);
+            let missing = run.missing;
+            self.single(row, col, e, (!missing).then_some(v));
+        }
+        Ok(())
+    }
+
+    fn uses_col(&self, e: &Expr, col: u32) -> bool {
+        let mut rs = Vec::new();
+        refs(e, self.index, self.book, &mut rs);
+        rs.iter()
+            .any(|(s, a)| *s == self.index && (a.c0..=a.c1).contains(&col))
+    }
+
+    fn close(&mut self, col: u32) -> io::Result<()> {
+        let Some(run) = self.open.remove(&col) else {
+            return Ok(());
+        };
+        if run.n < RUN_MIN as u64 {
+            for (i, v) in run.first.into_iter().enumerate() {
+                let e = yy_formula::shift(&run.base, i as i64);
+                self.single(run.r0 + i as u64, col, e, (!run.missing).then_some(v));
+            }
+        } else if run.ok {
+            self.stale |= run.missing;
+            let results = if run.missing {
+                None
+            } else {
+                Some(run.col.finish(self.ctx, "")?)
+            };
+            self.shared.push(Shared {
+                col,
+                r0: run.r0,
+                r1: run.r0 + run.n - 1,
+                formula: Formula::from_expr((*run.base).clone()),
+                results,
+            });
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> io::Result<()> {
+        let mut cols: Vec<u32> = self.open.keys().copied().collect();
+        cols.sort_unstable();
+        cols.into_iter().try_for_each(|c| self.close(c))
+    }
+}
+
+/// 複数のセルにまたがる配列の式（読んでいる途中）。
+struct ArrayRun {
+    area: Area,
+    expr: Expr,
+    values: Vec<Value>,
+}
+
+// ---- 書式 ------------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct Open {
+    c0: u32,
+    c1: u32,
+    id: u32,
+    r0: u64,
+}
+
+struct StyleRuns {
+    /// 列の既定の書式（始め・終わり・番号）
+    cols: Vec<(u32, u32, u32)>,
+    /// 今の行の書式
+    row_style: Option<u32>,
+    row: u64,
+    cur: Vec<Open>,
+    open: Vec<Open>,
+    /// 行全体の書式
+    rows: Vec<(u64, u64, u32)>,
+    rects: Vec<(Rect, u32)>,
+    full: bool,
+}
+
+impl StyleRuns {
+    fn base(&self, c: u32) -> u32 {
+        self.row_style.unwrap_or_else(|| {
+            let i = self.cols.partition_point(|x| x.1 < c);
+            self.cols.get(i).filter(|x| x.0 <= c).map_or(0, |x| x.2)
+        })
+    }
+
+    fn cell(&mut self, c: u32, id: u32) {
+        if id == self.base(c) {
+            return;
+        }
+        match self.cur.last_mut() {
+            Some(o) if o.id == id && o.c1 + 1 == c => o.c1 = c,
+            _ => self.cur.push(Open {
+                c0: c,
+                c1: c,
+                id,
+                r0: self.row,
+            }),
+        }
+    }
+
+    fn emit(&mut self, o: Open, r1: u64) {
+        if self.rects.len() >= RECTS_MAX {
+            self.full = true;
+            return;
+        }
+        self.rects.push((Rect::new(o.r0, o.c0, r1, o.c1), o.id));
+    }
+
+    /// 次の行に進む（`row` は次の行）。
+    fn next_row(&mut self, row: u64) {
+        // 上の行と同じ並びならつなげる
+        let mut old = std::mem::take(&mut self.open);
+        let mut cur = std::mem::take(&mut self.cur);
+        let done = self.row;
+        let mut k = 0;
+        for o in &mut cur {
+            while k < old.len() && old[k].c0 < o.c0 {
+                k += 1;
+            }
+            if k < old.len() && old[k].c0 == o.c0 && old[k].c1 == o.c1 && old[k].id == o.id {
+                o.r0 = old[k].r0;
+                old[k].id = u32::MAX;
+            }
+        }
+        for o in old.into_iter().filter(|o| o.id != u32::MAX) {
+            self.emit(o, done.saturating_sub(1));
+        }
+        if row == done + 1 {
+            self.open = cur;
+        } else {
+            for o in cur {
+                self.emit(o, done);
+            }
+        }
+        self.row = row;
+        self.row_style = None;
+    }
+
+    fn set_row(&mut self, id: u32) {
+        if self.rows.len() >= RECTS_MAX {
+            self.full = true;
+            return;
+        }
+        self.row_style = Some(id);
+        match self.rows.last_mut() {
+            Some(x) if x.2 == id && x.1 + 1 == self.row => x.1 = self.row,
+            _ => self.rows.push((self.row, self.row, id)),
+        }
+    }
+
+    fn finish(mut self, xfs: &Xfs, lost: &mut Lost) -> Styles {
+        self.next_row(u64::MAX);
+        if self.full {
+            lost.add("書式の一部（種類の違う書式が多すぎます）");
+        }
+        let mut by_id = HashMap::new();
+        for x in &xfs.list {
+            by_id.entry(x.id).or_insert_with(|| x.style.clone());
+        }
+        let style = |id: u32| by_id.get(&id).cloned().unwrap_or_default();
+        let mut out = Vec::new();
+        for (a, b, id) in &self.cols {
+            if *id != 0 {
+                out.push(Layer {
+                    rect: Rect::new(0, *a, u64::MAX, *b),
+                    clear: false,
+                    style: style(*id),
+                });
+            }
+        }
+        let has_cols = !out.is_empty();
+        for (a, b, id) in self.rows {
+            if id != 0 || has_cols {
+                out.push(Layer {
+                    rect: Rect::new(a, 0, b, u32::MAX),
+                    clear: true,
+                    style: style(id),
+                });
+            }
+        }
+        // 上から順に並べる（保存したときの大きさと、索引の作りやすさのため）
+        self.rects.sort_by_key(|(r, _)| (r.top, r.left));
+        out.extend(self.rects.into_iter().map(|(rect, id)| Layer {
+            rect,
+            clear: true,
+            style: style(id),
+        }));
+        Styles::from_layers(out)
+    }
+}
+
+// ---- 読む ------------------------------------------------------------------------------
+
+/// `B12` → （行, 列）。
+pub(super) fn cell_ref(s: &str) -> Option<(u64, u32)> {
+    let b = s.as_bytes();
+    let mut i = 0;
+    let mut col = 0u32;
+    while i < b.len() && b[i].is_ascii_alphabetic() {
+        col = col * 26 + u32::from(b[i].to_ascii_uppercase() - b'A') + 1;
+        i += 1;
+        if i > 3 {
+            return None;
+        }
+    }
+    if i == 0 || i == b.len() || b.len() - i > 7 {
+        return None;
+    }
+    let mut row = 0u64;
+    for &c in &b[i..] {
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        row = row * 10 + u64::from(c - b'0');
+    }
+    ((1..=MAX_ROWS).contains(&row) && col <= MAX_COLS).then(|| (row - 1, col - 1))
+}
+
+/// `A1:B3` → 範囲。
+pub(super) fn area_ref(s: &str) -> Option<Area> {
+    let (a, b) = s.split_once(':').unwrap_or((s, s));
+    let ((r0, c0), (r1, c1)) = (cell_ref(a)?, cell_ref(b)?);
+    Some(Area {
+        r0: r0.min(r1),
+        c0: c0.min(c1),
+        r1: r0.max(r1),
+        c1: c0.max(c1),
+        ..Area::cell(r0, c0)
+    })
+}
+
+/// 行・列の固定の数の上限（画面に収まらない固定で動けなくならないように）。
+const FROZEN_MAX: u32 = 1000;
+
+#[derive(Default)]
+struct Cell {
+    row: u64,
+    col: u32,
+    kind: CellKind,
+    value: String,
+    has_value: bool,
+    formula: Option<FormulaXml>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum CellKind {
+    #[default]
+    Number,
+    Shared,
+    Text,
+    Inline,
+    Bool,
+    Error,
+    Date,
+}
+
+#[derive(Default)]
+struct FormulaXml {
+    text: String,
+    kind: FormulaKind,
+    area: Option<Area>,
+    si: Option<u32>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum FormulaKind {
+    #[default]
+    Normal,
+    Shared,
+    Array,
+    DataTable,
+}
+
+struct Reader<'a> {
+    cells: Cells<'a>,
+    runs: Runs<'a>,
+    arrays: Vec<ArrayRun>,
+    masters: HashMap<u32, (u64, u32, Expr)>,
+    strings: &'a Strings,
+    rich: u64,
+    tables: u64,
+}
+
+impl Reader<'_> {
+    /// セルの値（空なら `None`）。
+    fn value(&mut self, c: &Cell, sys: yy_numfmt::DateSystem) -> io::Result<Option<Value>> {
+        if !c.has_value {
+            return Ok(None);
+        }
+        let v = c.value.trim();
+        Ok(Some(match c.kind {
+            CellKind::Shared => {
+                let (s, rich) = v
+                    .parse()
+                    .ok()
+                    .and_then(|i| self.strings.get(i))
+                    .ok_or_else(|| invalid("ファイルが壊れています（共有文字列の番号）"))?;
+                self.rich += u64::from(rich);
+                Value::text(s)
+            }
+            CellKind::Text | CellKind::Inline => Value::text(&decode_x(&c.value)),
+            CellKind::Bool => Value::Bool(v == "1" || v.eq_ignore_ascii_case("true")),
+            CellKind::Error => Value::Error(CellError::parse(v).unwrap_or(CellError::Value)),
+            CellKind::Date => match yy_numfmt::parse_input(v, sys) {
+                yy_numfmt::Parsed::Number(n, _) => Value::Number(n),
+                _ => iso(v, sys).map_or_else(|| Value::text(v), Value::Number),
+            },
+            CellKind::Number if v.is_empty() => return Ok(None),
+            CellKind::Number => match v.parse::<f64>() {
+                Ok(n) if n.is_finite() => Value::Number(n),
+                _ => Value::text(v),
+            },
+        }))
+    }
+
+    fn cell(&mut self, c: Cell, sys: yy_numfmt::DateSystem) -> io::Result<()> {
+        let v = self.value(&c, sys)?;
+        let (row, col) = (c.row, c.col);
+        let Some(f) = c.formula else {
+            // 配列の式の結果
+            if let Some(a) = self.arrays.iter_mut().find(|a| a.area.contains(row, col)) {
+                let i = (row - a.area.r0) as usize * a.area.cols() as usize
+                    + (col - a.area.c0) as usize;
+                a.values[i] = v.unwrap_or_default();
+                return Ok(());
+            }
+            return match v {
+                Some(v) => self.cells.put(row, col, v),
+                None => Ok(()),
+            };
+        };
+        self.cells.head_formula |= row == 0;
+        let legacy = |r: &Runs<'_>, e: Expr| {
+            yy_formula::from_legacy(e, &|n| {
+                find_name(r.book, r.index, n).is_some_and(|n| {
+                    matches!(&*n.formula.expr, Expr::Ref(r) if r.area.r0 != r.area.r1 || r.area.c0 != r.area.c1)
+                })
+            })
+        };
+        let parse = |t: &str| yy_formula::parse_file(t);
+        match f.kind {
+            FormulaKind::DataTable => {
+                self.tables += 1;
+                match v {
+                    Some(v) => self.cells.put(row, col, v),
+                    None => Ok(()),
+                }
+            }
+            FormulaKind::Array => {
+                let expr = parse(&f.text);
+                match f.area.filter(|a| (a.r0, a.c0) == (row, col)) {
+                    Some(area)
+                        if area.rows() * u64::from(area.cols()) > 1
+                            && area.rows() * u64::from(area.cols()) <= ARRAY_MAX
+                            && self.arrays.len() < ARRAYS_OPEN =>
+                    {
+                        let n = area.rows() as usize * area.cols() as usize;
+                        let mut values = vec![Value::Empty; n];
+                        self.runs.stale |= v.is_none();
+                        values[0] = v.unwrap_or_default();
+                        self.arrays.push(ArrayRun { area, expr, values });
+                    }
+                    _ => self.runs.array(row, col, expr, v)?,
+                }
+                Ok(())
+            }
+            FormulaKind::Shared => {
+                let Some(si) = f.si else {
+                    return self.runs.add(row, col, parse(&f.text), None, v);
+                };
+                if !f.text.trim().is_empty() {
+                    let e = legacy(&self.runs, parse(&f.text));
+                    self.masters.insert(si, (row, col, e.clone()));
+                    // 新しい共有式の始まり。番号の使い回しでつながらないように、式も比べる
+                    return self.runs.add(row, col, e, None, v);
+                }
+                let Some((r, c, e)) = self.masters.get(&si) else {
+                    // 元の式がない: 値だけを残す
+                    return match v {
+                        Some(v) => self.cells.put(row, col, v),
+                        None => Ok(()),
+                    };
+                };
+                let e =
+                    yy_formula::shift_by(e, row as i64 - *r as i64, i64::from(col) - i64::from(*c));
+                self.runs.add(row, col, e, Some(si), v)
+            }
+            FormulaKind::Normal => {
+                if f.text.trim().is_empty() {
+                    return match v {
+                        Some(v) => self.cells.put(row, col, v),
+                        None => Ok(()),
+                    };
+                }
+                let e = legacy(&self.runs, parse(&f.text));
+                self.runs.add(row, col, e, None, v)
+            }
+        }
+    }
+
+    /// 終わった配列の式を片付ける（`row` より上で終わるもの）。
+    fn close_arrays(&mut self, row: u64) {
+        let mut i = 0;
+        while i < self.arrays.len() {
+            if self.arrays[i].area.r1 >= row {
+                i += 1;
+                continue;
+            }
+            let a = self.arrays.swap_remove(i);
+            let (r0, c0) = (a.area.r0, a.area.c0);
+            let (h, w) = (a.area.rows(), a.area.cols());
+            let ok = self.runs.evaluable(&a.expr);
+            let mut f = Formula::from_expr(a.expr);
+            for (k, v) in a.values.iter().enumerate() {
+                let (r, c) = (r0 + k as u64 / u64::from(w), c0 + k as u32 % w);
+                self.runs.results.insert((c, r), v.clone());
+            }
+            if !ok {
+                f.kept = Some(Arc::new(Kept {
+                    rows: h as u32,
+                    cols: w,
+                    values: a.values,
+                    array: true,
+                }));
+                self.runs.kept += 1;
+            }
+            self.runs.spills.insert((r0, c0), (h, w));
+            self.runs.cells.insert((r0, c0), f);
+        }
+    }
+}
+
+/// `2026-10-07T12:30:00Z` → 日付の通し番号。
+fn iso(s: &str, sys: yy_numfmt::DateSystem) -> Option<f64> {
+    let s = s.trim_end_matches('Z');
+    let (d, t) = s.split_once('T').unwrap_or((s, "0:0:0"));
+    let mut d = d.splitn(3, '-');
+    let y = d.next()?.parse().ok()?;
+    let m = d.next()?.parse().ok()?;
+    let day = d.next()?.parse().ok()?;
+    let mut t = t.splitn(3, ':');
+    let h: u32 = t.next()?.parse().ok()?;
+    let mi: u32 = t.next().unwrap_or("0").parse().ok()?;
+    let sec: f64 = t.next().unwrap_or("0").parse().ok()?;
+    if h > 24 || mi > 59 || !(0.0..60.0).contains(&sec) {
+        return None;
+    }
+    Some(
+        yy_numfmt::date::serial_from_date(sys, y, m, day)?
+            + yy_numfmt::date::time_fraction(h, mi, sec as u32, ((sec % 1.0) * 1000.0) as u32),
+    )
+}
+
+pub(super) fn read(input: Input<'_>, r: EntryReader, meter: &mut Meter<'_>) -> io::Result<Output> {
+    let Input {
+        ctx,
+        book,
+        index,
+        strings,
+        xfs,
+        used,
+        lost,
+    } = input;
+    let sys = book.date_system;
+    let mut sheet = Sheet::new(&book.sheets[index].name);
+    let mut rd = Reader {
+        cells: Cells {
+            ctx,
+            free: BTreeMap::new(),
+            cols: None,
+            header: None,
+            limit: 0,
+            empty: None,
+            head_formula: false,
+            rows: 0,
+        },
+        runs: Runs {
+            ctx,
+            book,
+            index,
+            open: HashMap::new(),
+            cells: BTreeMap::new(),
+            results: BTreeMap::new(),
+            spills: BTreeMap::new(),
+            shared: Vec::new(),
+            kept: 0,
+            stale: false,
+        },
+        arrays: Vec::new(),
+        masters: HashMap::new(),
+        strings,
+        rich: 0,
+        tables: 0,
+    };
+    let mut styles = StyleRuns {
+        cols: Vec::new(),
+        row_style: None,
+        row: 0,
+        cur: Vec::new(),
+        open: Vec::new(),
+        rows: Vec::new(),
+        rects: Vec::new(),
+        full: false,
+    };
+    let mut drawing = None;
+    let mut default_pt = 0f32;
+    let mut heights: BTreeMap<u64, f32> = BTreeMap::new();
+    let mut next_row = 0u64;
+    let mut next_col = 0u32;
+    let mut started = false;
+    let mut cell: Option<Cell> = None;
+    let mut text = String::new();
+    let mut take: Option<bool> = None; // Some(true): 式、Some(false): 値
+    let mut count = 0u32;
+    let mut style_of = |s: usize| -> u32 {
+        if let Some(u) = used.get_mut(s) {
+            *u = true;
+        }
+        xfs.get(s).map_or(0, |x| x.id)
+    };
+    let mut x = Xml::new(r);
+    let mut root = false;
+    let mut last = None::<(u64, u32)>;
+    let mut inline = false;
+    loop {
+        if inline {
+            // `<is>` の中身
+            inline = false;
+            rd.rich += u64::from(rich_text(&mut x, &mut text)?);
+            if let Some(c) = &mut cell {
+                std::mem::swap(&mut c.value, &mut text);
+                c.has_value = true;
+            }
+            continue;
+        }
+        match x.next()? {
+            Event::Eof => break,
+            Event::Text(t) => {
+                if let (Some(f), Some(c)) = (take, &mut cell) {
+                    let t = super::xml::unescape(t);
+                    match (f, &mut c.formula) {
+                        (true, Some(f)) => f.text.push_str(&t),
+                        _ => c.value.push_str(&t),
+                    }
+                }
+            }
+            Event::Raw(t) => {
+                if let (Some(f), Some(c)) = (take, &mut cell) {
+                    match (f, &mut c.formula) {
+                        (true, Some(f)) => f.text.push_str(t),
+                        _ => c.value.push_str(t),
+                    }
+                }
+            }
+            Event::End(n) => match n {
+                "v" | "f" => take = None,
+                "c" => {
+                    if let Some(c) = cell.take() {
+                        rd.cell(c, sys)?;
+                    }
+                }
+                "sheetData" => rd.close_arrays(u64::MAX),
+                _ => {}
+            },
+            Event::Start(t) => match t.name {
+                "c" => {
+                    let pos = match t.raw("r") {
+                        Some(r) => cell_ref(r).ok_or_else(|| {
+                            invalid(format!("ファイルが壊れています（セルの位置「{r}」）"))
+                        })?,
+                        None => (next_row.saturating_sub(1), next_col),
+                    };
+                    // 列は順に並んでいるはず。戻っていたら壊れている
+                    if pos.0 + 1 != next_row
+                        || pos.1 >= MAX_COLS
+                        || last.is_some_and(|l| l.0 == pos.0 && l.1 >= pos.1)
+                    {
+                        return Err(invalid("ファイルが壊れています（セルの並び）"));
+                    }
+                    last = Some(pos);
+                    next_col = pos.1 + 1;
+                    // `s` のないセルは番号 0 の書式
+                    let id = style_of(t.num("s").unwrap_or(0));
+                    styles.cell(pos.1, id);
+                    cell = Some(Cell {
+                        row: pos.0,
+                        col: pos.1,
+                        kind: match t.raw("t").unwrap_or("n") {
+                            "s" => CellKind::Shared,
+                            "str" => CellKind::Text,
+                            "inlineStr" => CellKind::Inline,
+                            "b" => CellKind::Bool,
+                            "e" => CellKind::Error,
+                            "d" => CellKind::Date,
+                            _ => CellKind::Number,
+                        },
+                        ..Cell::default()
+                    });
+                }
+                "v" => {
+                    if let Some(c) = &mut cell {
+                        c.has_value = true;
+                        c.value.clear();
+                        take = Some(false);
+                    }
+                }
+                "is" if cell.is_some() => inline = true,
+                "f" => {
+                    if let Some(c) = &mut cell {
+                        c.formula = Some(FormulaXml {
+                            text: String::new(),
+                            kind: match t.raw("t").unwrap_or("normal") {
+                                "shared" => FormulaKind::Shared,
+                                "array" => FormulaKind::Array,
+                                "dataTable" => FormulaKind::DataTable,
+                                _ => FormulaKind::Normal,
+                            },
+                            area: t.raw("ref").and_then(area_ref),
+                            si: t.num("si"),
+                        });
+                        take = Some(true);
+                    }
+                }
+                "row" => {
+                    let r = match t.num::<u64>("r") {
+                        Some(r) => r,
+                        None => next_row + 1,
+                    };
+                    if r == 0 || r > MAX_ROWS || (started && r <= next_row) {
+                        return Err(invalid("ファイルが壊れています（行の並び）"));
+                    }
+                    started = true;
+                    next_row = r;
+                    next_col = 0;
+                    let row = r - 1;
+                    rd.close_arrays(row);
+                    if row != styles.row {
+                        styles.next_row(row);
+                    }
+                    if t.flag("customFormat") == Some(true) {
+                        let id = style_of(t.num("s").unwrap_or(0));
+                        styles.set_row(id);
+                    }
+                    if let Some(h) = t.num::<f32>("ht")
+                        && heights.len() < HEIGHTS_MAX
+                    {
+                        heights.insert(row, h);
+                    }
+                    if t.flag("hidden") == Some(true) {
+                        lost.add("非表示の行・列（表示されます）");
+                    }
+                    if t.num::<u32>("outlineLevel").is_some_and(|l| l > 0) {
+                        lost.add("行・列のグループ化");
+                    }
+                    count += 1;
+                    if count % 1024 == 0 {
+                        meter.at(x.inner().consumed())?;
+                    }
+                }
+                "col" => {
+                    let (a, b) = (
+                        t.num::<u32>("min").unwrap_or(1).max(1) - 1,
+                        t.num::<u32>("max").unwrap_or(1).clamp(1, MAX_COLS) - 1,
+                    );
+                    if a > b {
+                        continue;
+                    }
+                    if t.flag("hidden") == Some(true) {
+                        lost.add("非表示の行・列（表示されます）");
+                    } else if let Some(w) = t.num::<f32>("width")
+                        && w.is_finite()
+                        // 右端まで続く指定は、既定の幅として書かれたもの
+                        && (b - a < 1000 || t.flag("customWidth") == Some(true))
+                    {
+                        let map = Arc::make_mut(&mut sheet.col_widths);
+                        for c in a..=b {
+                            map.insert(c, w.clamp(1.0, 255.0));
+                        }
+                    }
+                    if t.num::<u32>("outlineLevel").is_some_and(|l| l > 0) {
+                        lost.add("行・列のグループ化");
+                    }
+                    let id = style_of(t.num("style").unwrap_or(0));
+                    if styles.cols.last().is_none_or(|l| l.1 < a) {
+                        styles.cols.push((a, b, id));
+                    }
+                }
+                "sheetFormatPr" => {
+                    default_pt = t.num("defaultRowHeight").unwrap_or(0.0);
+                }
+                "pane" if t.raw("state").is_some_and(|s| s.starts_with("frozen")) => {
+                    let n = |k| {
+                        t.num::<f64>(k)
+                            .map_or(0, |v| v.clamp(0.0, f64::from(FROZEN_MAX)) as u32)
+                    };
+                    sheet.frozen = (n("ySplit"), n("xSplit"));
+                }
+                "worksheet" => root = true,
+                "mergeCell" => lost.add("結合セル（左上のセルだけに値が残ります）"),
+                "conditionalFormatting" => lost.add("条件付き書式"),
+                "dataValidation" => lost.add("入力規則"),
+                "hyperlink" => lost.add("ハイパーリンク（文字は残ります）"),
+                "autoFilter" => {
+                    lost.add("オートフィルター");
+                    x.skip()?;
+                }
+                "sheetProtection" => lost.add("シートの保護"),
+                "drawing" => drawing = t.rel("id").map(|s| s.into_owned()),
+                "picture" => lost.add("シートの背景の画像"),
+                "oleObject" | "control" => lost.add("埋め込みのオブジェクト・コントロール"),
+                "pageSetup" | "headerFooter" | "rowBreaks" | "colBreaks" => {
+                    lost.add("印刷の設定");
+                    x.skip()?;
+                }
+                "scenarios" => lost.add("シナリオ"),
+                "sparklineGroup" => {
+                    lost.add("スパークライン");
+                    x.skip()?;
+                }
+                _ => {}
+            },
+        }
+    }
+    if !root {
+        return Err(invalid("ファイルが壊れています（シートではありません）"));
+    }
+    rd.runs.finish()?;
+    lost.add_n(
+        "文字ごとの書式（1 つのセルの中の一部だけの色など）",
+        rd.rich,
+    );
+    lost.add_n("データテーブル（値は残ります）", rd.tables);
+    sheet.styles = styles.finish(xfs, lost);
+    rd.cells.finish(&mut sheet)?;
+    let runs = rd.runs;
+    // 見出しの行にかかる共有式はない（1 行目に式があれば見出しにしない）
+    sheet.formulas.cells = Arc::new(runs.cells);
+    sheet.formulas.results = Arc::new(runs.results);
+    sheet.formulas.spills = Arc::new(runs.spills);
+    sheet.formulas.shared = Arc::new(runs.shared);
+    // 行の高さ: 既定の高さの何倍か
+    let base = if default_pt.is_finite() && default_pt > 1.0 {
+        default_pt
+    } else {
+        super::ROW_PT
+    };
+    let map: BTreeMap<u64, f32> = heights
+        .into_iter()
+        .map(|(r, h)| (r, h / base))
+        .filter(|(_, l)| l.is_finite() && (l - 1.0).abs() >= 0.02)
+        .map(|(r, l)| {
+            (
+                r,
+                l.clamp(crate::sheet::ROW_LINES_MIN, crate::sheet::ROW_LINES_MAX),
+            )
+        })
+        .collect();
+    sheet.row_heights = Arc::new(map);
+    Ok(Output {
+        sheet,
+        drawing,
+        kept: runs.kept,
+        stale: runs.stale,
+    })
+}

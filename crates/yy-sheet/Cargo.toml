@@ -16,6 +16,9 @@ yy-formula.workspace = true
 regex-automata.workspace = true
 regex-syntax.workspace = true
 memchr.workspace = true
+# `.xlsx` の ZIP（yy-files が使っているものと同じ）
+flate2 = "1"
+crc32fast = "1"
 rayon.workspace = true
 serde = { workspace = true, features = ["rc"] }
 postcard.workspace = true

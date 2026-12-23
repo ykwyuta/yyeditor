@@ -10,6 +10,7 @@
 
 mod bulkui;
 mod catalogui;
+mod chartui;
 mod delimui;
 mod entry;
 mod fillhandle;
@@ -163,6 +164,13 @@ enum Origin {
     Csv(CsvOptions),
     /// 固定長ファイル（設定はシートが持つ）
     Fixed,
+    /// Excel のファイル
+    Xlsx {
+        /// 開いたときに引き継げなかったもの（上書きすると失われる）
+        lost: Vec<String>,
+        /// 書いたときに入らなかったもの（知らせたら、同じ間は繰り返さない）
+        told: Vec<String>,
+    },
 }
 
 /// セルの編集。
@@ -186,6 +194,8 @@ enum Drag {
     ColWidth(u32, f32, f32),
     /// 行の高さ（変える格子の行の始め・終わり〔含む〕・始めの y〔DIP〕・始めの高さ〔DIP〕）
     RowHeight(u64, u64, f32, f32),
+    /// グラフの移動・大きさの変更
+    Chart(chartui::Moving),
 }
 
 struct App {
@@ -228,6 +238,8 @@ struct App {
     home: Option<entry::Home>,
     /// 直前のフィル（オートフィル オプションのボタン）
     last_fill: Option<fillhandle::LastFill>,
+    /// グラフの選択・表示
+    charts: chartui::Charts,
     /// 最後に使った固定長ファイルの設定（ダイアログの文字コード・区切りの初期値）
     fixed_last: Option<yy_sheet::fixed::FixedSpec>,
     /// シート → 取り込んだ固定長ファイル（固定長のまま上書きする先。レイアウトはシートごと）
@@ -412,6 +424,13 @@ fn create_menu() -> Result<HMENU> {
         add(insert, ID_INSERT_COLS, "列を挿入(&C)");
         add(insert, ID_DELETE_ROWS, "行を削除(&D)\tCtrl+-");
         add(insert, ID_DELETE_COLS, "列を削除(&L)");
+        sep(insert);
+        AppendMenuW(
+            insert,
+            MF_POPUP,
+            chartui::insert_menu()?.0 as usize,
+            &HSTRING::from("グラフ(&G)"),
+        )?;
         sep(insert);
         add(insert, ID_ADD_SHEET, "シートを追加(&S)");
         let view = CreatePopupMenu()?;
@@ -654,6 +673,7 @@ fn create(ssh: Option<yy_remote::ConnectorFactory>) -> Result<HWND> {
             PathBuf::from(config.sheet.work_dir.trim())
         };
         let ctx = SheetCtx::new(limit, work_dir);
+        ctx.set_clock(now);
         catalogui::set_root(&config);
         let painter = GridPainter::new(&config.sheet.font_family, config.sheet.font_size, dpi)?;
         crate::remote::install(
@@ -709,6 +729,7 @@ fn create(ssh: Option<yy_remote::ConnectorFactory>) -> Result<HWND> {
             marks: Vec::new(),
             home: None,
             last_fill: None,
+            charts: Default::default(),
             fixed_last: None,
             fixed_paths: Default::default(),
             sidebar,
@@ -733,6 +754,20 @@ fn create(ssh: Option<yy_remote::ConnectorFactory>) -> Result<HWND> {
             );
         }
         Ok(frame)
+    }
+}
+
+/// 手元の日時（`TODAY`・`NOW`）。
+fn now() -> yy_numfmt::DateTime {
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    yy_numfmt::DateTime {
+        year: i32::from(t.wYear),
+        month: u32::from(t.wMonth),
+        day: u32::from(t.wDay),
+        hour: u32::from(t.wHour),
+        minute: u32::from(t.wMinute),
+        second: u32::from(t.wSecond),
+        milli: u32::from(t.wMilliseconds),
     }
 }
 
@@ -1085,6 +1120,7 @@ impl App {
     fn paint(&mut self) {
         self.sync_grid_size();
         self.compute_layout();
+        self.place_charts();
         let sys = self.sys();
         // マルチレイアウト: レイアウト未確定の行（背景を赤く、レイアウトの列にエラーを出す）
         let multi_lc = yy_sheet::fixed::layout_column(self.sheet());
@@ -1259,7 +1295,11 @@ impl App {
     }
 
     fn update_scrollbars(&self) {
-        let (rows, cols) = self.sheet().extent();
+        let (mut rows, mut cols) = self.sheet().extent();
+        for c in self.sheet().charts.iter() {
+            rows = rows.max(c.to.row + 1);
+            cols = cols.max(c.to.col + 1);
+        }
         let vmax = (rows.max(self.top + self.visible_rows()) + 1000).min(i32::MAX as u64) as i32;
         let hmax = (cols.max(self.left + self.visible_cols()) + 30).min(16_384) as i32;
         unsafe {
@@ -2075,6 +2115,7 @@ impl App {
                 Workbook {
                     sheets: vec![sheet],
                     date_system: DateSystem::D1900,
+                    ..Workbook::default()
                 },
             );
             doc.path = Some(path.to_owned());
@@ -2112,6 +2153,7 @@ impl App {
         self.commit_formula_bar();
         self.end_edit(true);
         self.sheet = i;
+        self.charts.selected = None;
         self.top = 0;
         self.left = 0;
         self.cur = (0, 0);
@@ -2126,6 +2168,7 @@ impl App {
         if let (Origin::Fixed, Some(p)) = (&origin, &doc.path) {
             self.fixed_paths.insert(0, p.clone());
         }
+        self.charts = Default::default();
         self.doc = doc;
         self.doc.defer_recalc = true;
         self.origin = origin;
@@ -2330,8 +2373,12 @@ fn show_open(owner: HWND) -> Option<PathBuf> {
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
         let filters = [
             COMDLG_FILTERSPEC {
-                pszName: w!("yysheet・CSV・TSV (*.yys;*.csv;*.tsv;*.txt)"),
-                pszSpec: w!("*.yys;*.csv;*.tsv;*.txt"),
+                pszName: w!("yysheet・Excel・CSV・TSV (*.yys;*.xlsx;*.xlsm;*.csv;*.tsv;*.txt)"),
+                pszSpec: w!("*.yys;*.xlsx;*.xlsm;*.csv;*.tsv;*.txt"),
+            },
+            COMDLG_FILTERSPEC {
+                pszName: w!("Excel ブック (*.xlsx;*.xlsm)"),
+                pszSpec: w!("*.xlsx;*.xlsm"),
             },
             COMDLG_FILTERSPEC {
                 pszName: w!("固定長ファイル (*.dat;*.bin)"),
@@ -2348,7 +2395,7 @@ fn show_open(owner: HWND) -> Option<PathBuf> {
     }
 }
 
-/// 保存先（`csv_only` なら CSV だけ）。
+/// 保存先（`csv_only` なら CSV だけ。Excel のファイルを開いているときは `.xlsx` を初めに選ぶ）。
 fn show_save(owner: HWND, current: Option<&Path>, csv_only: bool) -> Option<PathBuf> {
     unsafe {
         let dialog: IFileSaveDialog =
@@ -2356,6 +2403,10 @@ fn show_save(owner: HWND, current: Option<&Path>, csv_only: bool) -> Option<Path
         let yys = COMDLG_FILTERSPEC {
             pszName: w!("yysheet (*.yys)"),
             pszSpec: w!("*.yys"),
+        };
+        let xlsx = COMDLG_FILTERSPEC {
+            pszName: w!("Excel ブック (*.xlsx)"),
+            pszSpec: w!("*.xlsx"),
         };
         let csv = COMDLG_FILTERSPEC {
             pszName: w!("CSV（カンマ区切り）(*.csv)"),
@@ -2372,10 +2423,18 @@ fn show_save(owner: HWND, current: Option<&Path>, csv_only: bool) -> Option<Path
         let filters: Vec<COMDLG_FILTERSPEC> = if csv_only {
             vec![csv, tsv, any]
         } else {
-            vec![yys, csv, tsv]
+            vec![yys, xlsx, csv, tsv]
         };
         let _ = dialog.SetFileTypes(&filters);
-        let _ = dialog.SetDefaultExtension(if csv_only { w!("csv") } else { w!("yys") });
+        let excel = !csv_only && current.is_some_and(is_excel_path);
+        let _ = dialog.SetDefaultExtension(match (csv_only, excel) {
+            (true, _) => w!("csv"),
+            (false, true) => w!("xlsx"),
+            (false, false) => w!("yys"),
+        });
+        if excel {
+            let _ = dialog.SetFileTypeIndex(2);
+        }
         let stem = current
             .and_then(|p| p.file_stem())
             .map(|n| n.to_string_lossy().into_owned())
@@ -2400,6 +2459,22 @@ fn is_csv_path(p: &Path) -> bool {
     p.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "csv" | "tsv" | "txt"))
+}
+
+/// 拡張子（小文字）。
+fn extension(p: &Path) -> String {
+    p.extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default()
+}
+
+/// Excel のファイル（`.xls`・`.xlsb` は、開けないことを知らせるために含める）。
+fn is_excel_path(p: &Path) -> bool {
+    matches!(
+        extension(p).as_str(),
+        "xlsx" | "xlsm" | "xltx" | "xltm" | "xls" | "xlsb"
+    )
 }
 
 /// 変更を捨ててよいか（保存するかを尋ねる）。
@@ -2458,7 +2533,7 @@ fn open_dialog() {
     }
 }
 
-/// ファイルを開く（`.yys` か CSV、それ以外は固定長として）。
+/// ファイルを開く（`.yys`・Excel・CSV、それ以外は固定長として）。
 fn open_path(path: &Path) {
     if remotefile::remote_uri(path).is_some() {
         remotefile::open_item(path, remotefile::How::Open, false);
@@ -2479,6 +2554,10 @@ fn open_path(path: &Path) {
             }
         };
         import_csv(path, pv.options);
+        return;
+    }
+    if is_excel_path(path) && !looks_like_yys(path) {
+        open_xlsx(path);
         return;
     }
     // .yys・CSV でなければ固定長ファイルとして開く（レイアウトを尋ねる）
@@ -2504,6 +2583,138 @@ fn open_path(path: &Path) {
             &format!("{} を開けませんでした。\n{e}", path.display()),
         ),
     }
+}
+
+/// Excel のファイルを開く。引き継げないものはステータスバーに出し、上書きの前にも確かめる。
+fn open_xlsx(path: &Path) {
+    let Some((frame, ctx)) = with(|a| (a.frame, a.ctx.clone())) else {
+        return;
+    };
+    let p = path.to_owned();
+    let ctx2 = ctx.clone();
+    set_status(&format!("{} を開いています…（Esc で中止）", path.display()));
+    let r = crate::remote::wait(&set_status, move |w| {
+        yy_sheet::xlsx::open(&ctx2, &p, &mut |done, total| {
+            w.report(format!(
+                "開いています… {}%（Esc で中止）",
+                done.min(total) * 100 / total.max(1)
+            ));
+            !w.cancelled()
+        })
+    });
+    match r {
+        Ok(l) => {
+            let mut msg = "開きました".to_string();
+            if l.kept > 0 {
+                msg.push_str(&format!(
+                    "。計算できない式 {} 個は、ファイルにあった値のままです",
+                    crate::util::group_digits(l.kept)
+                ));
+            }
+            if !l.lost.is_empty() {
+                msg.push_str(&format!("。引き継がないもの: {}", l.lost.join("・")));
+            }
+            with(|a| {
+                let mut doc = Document::with_book(ctx, l.book);
+                doc.path = Some(path.to_owned());
+                a.set_document(
+                    doc,
+                    Origin::Xlsx {
+                        lost: l.lost,
+                        told: Vec::new(),
+                    },
+                );
+            });
+            set_status(&msg);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+            set_status("開くのを中止しました");
+        }
+        Err(e) => {
+            set_status("");
+            error_box(
+                frame,
+                &format!("{} を開けませんでした。\n{e}", path.display()),
+            );
+        }
+    }
+}
+
+/// `.xlsx` に保存する。入らないものがあれば知らせる。
+fn save_xlsx(target: &Path) -> bool {
+    let Some((frame, ctx, book, active)) =
+        with(|a| (a.frame, a.ctx.clone(), a.doc.book.clone(), a.sheet))
+    else {
+        return false;
+    };
+    if extension(target) != "xlsx" {
+        error_box(
+            frame,
+            "マクロ付き（.xlsm）や古い形式（.xls）には保存できません。.xlsx で保存してください。",
+        );
+        return false;
+    }
+    let t = target.to_owned();
+    let r = crate::remote::wait(&set_status, move |w| {
+        yy_sheet::xlsx::save(&ctx, &book, active, &t, &mut |done, total| {
+            w.report(format!(
+                "保存中… {}%（Esc で中止）",
+                done.min(total) * 100 / total.max(1)
+            ));
+            !w.cancelled()
+        })
+    });
+    let report = match r {
+        Ok(r) => r,
+        Err(e) => {
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                set_status("保存を中止しました（前のファイルはそのままです）");
+            } else {
+                set_status("");
+                error_box(
+                    frame,
+                    &format!("{} に保存できませんでした。\n{e}", target.display()),
+                );
+            }
+            return false;
+        }
+    };
+    // 前に知らせたものと同じなら繰り返さない
+    let news = with(|a| {
+        let known = match &a.origin {
+            Origin::Xlsx { told, .. } => *told == report.lost,
+            _ => false,
+        };
+        a.doc.path = Some(target.to_owned());
+        a.doc.dirty = false;
+        a.origin = Origin::Xlsx {
+            lost: Vec::new(),
+            told: report.lost.clone(),
+        };
+        a.update_title();
+        !known && !report.lost.is_empty()
+    }) == Some(true);
+    if !remotefile::push(frame, target) {
+        with(|a| {
+            a.doc.dirty = true;
+            a.update_title();
+        });
+        return false;
+    }
+    let remote = remotefile::uri_of(target)
+        .map(|u| format!("（{u}）"))
+        .unwrap_or_default();
+    set_status(&format!("保存しました{remote}"));
+    if news {
+        info_box(
+            frame,
+            &format!(
+                "保存しました。次のものは .xlsx には入りません（.yys で保存すると残ります）。\n\n・{}",
+                report.lost.join("\n・")
+            ),
+        );
+    }
+    true
 }
 
 /// 区切り文字形式（CSV・TSV など）のファイルを、設定 `opts` で取り込んで文書にする。
@@ -2532,6 +2743,7 @@ fn import_csv(path: &Path, opts: CsvOptions) {
                 Workbook {
                     sheets: vec![sheet],
                     date_system: DateSystem::D1900,
+                    ..Workbook::default()
                 },
             );
             doc.path = Some(path.to_owned());
@@ -2615,6 +2827,41 @@ fn save(ask: bool) -> bool {
                 _ => return false,
             }
         }
+        (Some(p), false, Origin::Xlsx { lost, .. }) => {
+            if extension(p) != "xlsx" {
+                // マクロ付きなどは、別の名前の .xlsx にする
+                match show_save(frame, Some(p), false) {
+                    Some(t) => t,
+                    None => return false,
+                }
+            } else if lost.is_empty() {
+                p.clone()
+            } else {
+                let r = unsafe {
+                    MessageBoxW(
+                        Some(frame),
+                        &HSTRING::from(format!(
+                            "{} には、yysheet で扱わないものが入っています。上書きすると失われます。\n\n・{}\n\n\
+                             別の名前で保存しますか？\n\n\
+                             はい: 別の名前で保存する（元のファイルは残ります）\n\
+                             いいえ: 上書きする（上のものは失われます）",
+                            remotefile::shown(p),
+                            lost.join("\n・")
+                        )),
+                        w!("yysheet"),
+                        MB_YESNOCANCEL | MB_ICONWARNING,
+                    )
+                };
+                match r {
+                    IDYES => match show_save(frame, Some(p), false) {
+                        Some(t) => t,
+                        None => return false,
+                    },
+                    IDNO => p.clone(),
+                    _ => return false,
+                }
+            }
+        }
         (Some(p), false, Origin::Csv(_)) => {
             let r = unsafe {
                 MessageBoxW(
@@ -2645,6 +2892,9 @@ fn save(ask: bool) -> bool {
     };
     if is_csv_path(&target) {
         return export_csv(Some(target));
+    }
+    if is_excel_path(&target) {
+        return save_xlsx(&target);
     }
     // 文書は借りたままにしない: ブックを複製（O(1)）して保存し、結果だけ戻す
     let Some((book, state)) = with(|a| (a.doc.book.clone(), a.doc.save_state())) else {
@@ -2847,6 +3097,7 @@ fn recalc_in_background() {
     });
     with(|a| {
         a.doc.put_recalc(book);
+        a.charts.forget();
         a.update_scrollbars();
         a.sync_formula();
         a.invalidate();
@@ -2896,7 +3147,7 @@ fn command(id: u16) {
         }
     }
 
-    if workspace::command(id) || delimui::command(id) {
+    if workspace::command(id) || delimui::command(id) || chartui::command(id) {
         return;
     }
     match id {
@@ -3119,7 +3370,7 @@ fn command(id: u16) {
                     f,
                     &format!(
                         "yysheet {}\n\n大量のデータ（50 億セル）を扱うスプレッドシート。\n\
-                         独自形式（.yys）と RFC 4180 の CSV に対応します。",
+                         独自形式（.yys）・Excel（.xlsx）・RFC 4180 の CSV に対応します。",
                         env!("CARGO_PKG_VERSION")
                     ),
                 );
@@ -3488,6 +3739,9 @@ extern "system" fn grid_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 let _ = SetFocus(Some(hwnd));
                 SetCapture(hwnd);
             }
+            if with(|a| a.chart_down(x, y)) == Some(true) {
+                return LRESULT(0);
+            }
             // フィルハンドル
             if with(|a| a.handle_down(x, y, msg == WM_LBUTTONDBLCLK, ctrl, false)) == Some(true) {
                 if msg == WM_LBUTTONDBLCLK {
@@ -3590,6 +3844,7 @@ extern "system" fn grid_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             let (x, y) = mouse_pos(lparam);
             with(|a| match a.drag {
                 Some(Drag::Point) => a.point_drag(x, y),
+                Some(Drag::Chart(_)) => a.chart_drag(x, y),
                 Some(Drag::Fill(..)) => {
                     unsafe {
                         if let Ok(c) = LoadCursorW(None, IDC_CROSS) {
@@ -3626,7 +3881,9 @@ extern "system" fn grid_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                     a.set_row_lines(&rows, |_, _| lines);
                 }
                 None => {
-                    let cursor = if a.col_border(x, y).is_some() {
+                    let cursor = if let Some(c) = a.chart_cursor(x, y) {
+                        Some(c)
+                    } else if a.col_border(x, y).is_some() {
                         Some(IDC_SIZEWE)
                     } else if a.row_border(x, y).is_some() {
                         Some(IDC_SIZENS)
@@ -3652,6 +3909,7 @@ extern "system" fn grid_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             }
             let ctrl = wparam.0 & MK_CONTROL != 0;
             with(|a| {
+                a.chart_drop();
                 if matches!(a.drag, Some(Drag::ColWidth(..) | Drag::RowHeight(..))) {
                     a.update_title();
                     a.update_scrollbars();
@@ -3726,6 +3984,9 @@ extern "system" fn grid_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             let vk = VIRTUAL_KEY(wparam.0 as u16);
             let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
             let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+            if with(|a| a.chart_key(vk)) == Some(true) {
+                return LRESULT(0);
+            }
             with(|a| {
                 let (r, c) = a.cur;
                 let step = |a: &mut App, dr: i64, dc: i64| {
@@ -3795,6 +4056,9 @@ extern "system" fn grid_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
         }
         WM_CONTEXTMENU => {
             let (x, y) = mouse_pos(lparam);
+            if chartui::context_menu(hwnd, x, y) {
+                return LRESULT(0);
+            }
             unsafe {
                 if let Ok(menu) = CreatePopupMenu() {
                     for (id, t) in [
@@ -3858,6 +4122,12 @@ extern "system" fn grid_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
         }
         WM_RBUTTONDOWN => {
             let (x, y) = mouse_pos(lparam);
+            if with(|a| a.chart_right_down(x, y)) == Some(true) {
+                unsafe {
+                    let _ = SetFocus(Some(hwnd));
+                }
+                return LRESULT(0);
+            }
             // 右ボタンでフィルハンドルをドラッグ（離すと仕方のメニュー）
             if with(|a| a.handle_down(x, y, false, false, true)) == Some(true) {
                 unsafe {

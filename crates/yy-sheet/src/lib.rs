@@ -7,6 +7,8 @@
 //! * [`store`] … チャンクを置くファイルと、展開したチャンクのキャッシュ
 //! * [`budget`] … メモリの予算（既定 8 GB）
 //! * [`yys`] … 独自形式のファイル（`.yys`）
+//! * [`xlsx`] … Excel のファイル（`.xlsx`）の読み書き
+//! * [`chart`] … グラフ
 //! * [`csv`] … CSV（RFC 4180）の並列の取り込みと書き出し
 //! * [`query`] … 絞り込み（複数段階）・値の一覧・並べ替え（複数のキー）
 
@@ -18,6 +20,7 @@ pub mod autofill;
 pub mod budget;
 pub mod bulk;
 pub mod catalog;
+pub mod chart;
 pub mod chunk;
 pub mod column;
 pub mod csv;
@@ -29,6 +32,7 @@ pub mod sheet;
 pub mod store;
 pub mod style;
 pub mod value;
+pub mod xlsx;
 pub mod yys;
 
 pub use budget::Budget;
@@ -47,6 +51,7 @@ pub struct Context {
     work: Mutex<Option<Arc<Store>>>,
     /// `XLOOKUP` の完全一致の索引（列のデータ・行の範囲ごと。新しいものが後ろ）
     pub(crate) lookups: Mutex<Vec<formula::LookupEntry>>,
+    clock: std::sync::OnceLock<fn() -> yy_numfmt::DateTime>,
 }
 
 impl Context {
@@ -58,7 +63,18 @@ impl Context {
             work_dir,
             work: Mutex::new(None),
             lookups: Mutex::new(Vec::new()),
+            clock: std::sync::OnceLock::new(),
         })
+    }
+
+    /// 現地の日時の読み方を決める（`TODAY`・`NOW` 用。決めなければ `#VALUE!` になる）。
+    pub fn set_clock(&self, now: fn() -> yy_numfmt::DateTime) {
+        let _ = self.clock.set(now);
+    }
+
+    /// 今の日時。
+    pub fn now(&self) -> Option<yy_numfmt::DateTime> {
+        self.clock.get().map(|f| f())
     }
 
     /// 既定（8 GB・OS の一時フォルダ）。

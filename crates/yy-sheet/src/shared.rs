@@ -53,6 +53,7 @@ impl Shared {
         Formula {
             text: Arc::from(yy_formula::formula_text(&e).as_str()),
             expr: Arc::new(e),
+            kept: None,
         }
     }
 

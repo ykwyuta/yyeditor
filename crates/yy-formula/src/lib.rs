@@ -1,6 +1,5 @@
-//! 数式（15 章 7）: Excel と同じ文法の解析・評価と、`XLOOKUP`・`SUMIFS`・`COUNTIFS`・`SUM`・`COUNT`・
-//! `AVERAGE`・`MAX`・`MIN`・`MEDIAN`・`PERCENTILE`・`ROUND`・`ROUNDUP`・`ROUNDDOWN`・`IF`・`MOD`・`PI`・`TRUE`・`FALSE`・`PRODUCT`・`ABS`・`CONCAT`・
-//! `TEXTJOIN`・`TEXTSPLIT`・`IFERROR`・`CBL.LOW-VALUE`・`CBL.HIGH-VALUE`・四則演算・文字列の連結。
+//! 数式（15 章 7）: Excel と同じ文法の解析・評価と関数（一覧は [`functions`]）。よく使う関数は
+//! `Func` の項目として、そのほかは `ext` の表で持つ。
 //!
 //! セルの保管には依存しない: 評価はセルの読み方（[`Grid`]）を受け取って行う。列をまとめて読む
 //! [`Grid::scan`] を使うので、5000 万行の列に対する `SUMIFS` も列を 1 回読むだけで済む。
@@ -13,8 +12,11 @@ mod adjust;
 mod assist;
 mod criteria;
 mod eval;
+mod ext;
+mod file;
 mod func;
 mod index;
+mod opaque;
 mod parse;
 mod print;
 mod rows;
@@ -23,9 +25,13 @@ mod tests;
 
 pub use adjust::{Edit, adjust};
 pub use assist::{
-    FUNCTIONS, FuncInfo, RefSpan, Typing, area_text, refs_in, sheet_prefix, toggle_abs, typing,
+    FuncInfo, RefSpan, Typing, area_text, functions, refs_in, sheet_prefix, toggle_abs, typing,
 };
 pub use eval::{Context, eval};
+pub use file::{
+    FileError, evaluable, for_file, from_legacy, has_subtotal, is_volatile, needs_array,
+    parse_file, parse_kept, rename_sheets,
+};
 pub use index::{Cache, ExactIndex};
 pub use parse::{Area, AreaKind, BinOp, Expr, Func, ParseError, Ref, Rounding, parse};
 pub use print::formula_text;
@@ -205,6 +211,16 @@ pub trait Grid {
     /// 範囲の値が、1 回の再計算の間に変わらないか（式・式の結果を含まない）。`true` なら同じ範囲の
     /// `SUMIFS` をまとめて計算する。
     fn stable(&self, _sheet: usize, _area: &Area) -> bool {
+        false
+    }
+
+    /// 定義された名前の中身（`sheet` は式のあるシート）。
+    fn name(&self, _sheet: usize, _name: &str) -> Option<Arc<Expr>> {
+        None
+    }
+
+    /// セルの式が `SUBTOTAL` か（`SUBTOTAL` の範囲の中の `SUBTOTAL` は数えない）。
+    fn is_subtotal(&self, _sheet: usize, _row: u64, _col: u32) -> bool {
         false
     }
 

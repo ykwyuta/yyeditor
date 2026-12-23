@@ -162,9 +162,65 @@ pub struct Layer {
 const COMPACT_AT: usize = 4096;
 
 /// シートの書式（層の並び）。
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct Styles {
     layers: Arc<Vec<Layer>>,
+    /// 行から層を引く索引（層が多いとき、初めて引くときに作る）
+    index: Arc<std::sync::OnceLock<RowIndex>>,
+    /// 層の数がこれを超えたら、覆われた層を捨てる（0 なら [`COMPACT_AT`]）
+    compact_at: usize,
+}
+
+impl PartialEq for Styles {
+    fn eq(&self, o: &Styles) -> bool {
+        self.layers == o.layers
+    }
+}
+
+/// 層の数がこれを超えたら索引を使う。
+const INDEX_AT: usize = 64;
+/// 索引の 1 区画の行数（2 の何乗か）。
+const BUCKET: u32 = 6;
+
+/// 行の区画ごとの、かかる層の番号。
+#[derive(Debug, Default)]
+struct RowIndex {
+    buckets: std::collections::HashMap<u64, Vec<u32>>,
+    /// 多くの区画にかかる層
+    tall: Vec<u32>,
+}
+
+impl RowIndex {
+    fn new(layers: &[Layer]) -> RowIndex {
+        let mut ix = RowIndex::default();
+        for (i, l) in layers.iter().enumerate() {
+            let (a, b) = (l.rect.top >> BUCKET, l.rect.bottom >> BUCKET);
+            if b - a > 16 {
+                ix.tall.push(i as u32);
+            } else {
+                for k in a..=b {
+                    ix.buckets.entry(k).or_default().push(i as u32);
+                }
+            }
+        }
+        ix
+    }
+
+    /// `row` にかかりうる層の番号を、付けた順に渡す。
+    fn each(&self, row: u64, mut f: impl FnMut(usize)) {
+        let near = self.buckets.get(&(row >> BUCKET)).map_or(&[][..], |v| v);
+        let (mut i, mut j) = (0, 0);
+        while i < near.len() || j < self.tall.len() {
+            let a = near.get(i).copied().unwrap_or(u32::MAX);
+            let b = self.tall.get(j).copied().unwrap_or(u32::MAX);
+            if a < b {
+                i += 1;
+            } else {
+                j += 1;
+            }
+            f(a.min(b) as usize);
+        }
+    }
 }
 
 impl Styles {
@@ -175,6 +231,7 @@ impl Styles {
     pub fn from_layers(layers: Vec<Layer>) -> Styles {
         Styles {
             layers: Arc::new(layers),
+            ..Styles::default()
         }
     }
 
@@ -185,13 +242,20 @@ impl Styles {
     /// セルの書式（すべての層を重ねたもの）。
     pub fn at(&self, row: u64, col: u32) -> Style {
         let mut s = Style::default();
-        for l in self.layers.iter() {
+        let mut add = |l: &Layer| {
             if l.rect.contains(row, col) {
                 if l.clear {
                     s = Style::default();
                 }
                 s.apply(&l.style);
             }
+        };
+        if self.layers.len() <= INDEX_AT {
+            self.layers.iter().for_each(add);
+        } else {
+            self.index
+                .get_or_init(|| RowIndex::new(&self.layers))
+                .each(row, |i| add(&self.layers[i]));
         }
         s
     }
@@ -217,7 +281,7 @@ impl Styles {
                 && r.left >= rect.left
                 && r.right <= rect.right
         };
-        let layers = Arc::make_mut(&mut self.layers);
+        let layers = self.change();
         layers.retain(|l| !inside(&l.rect));
         if layers.iter().any(|l| overlaps(&l.rect, &rect)) {
             layers.push(Layer {
@@ -228,8 +292,15 @@ impl Styles {
         }
     }
 
+    /// 層を変える（索引は作り直す）。
+    fn change(&mut self) -> &mut Vec<Layer> {
+        self.index = Arc::default();
+        Arc::make_mut(&mut self.layers)
+    }
+
     fn push(&mut self, layer: Layer) {
-        let layers = Arc::make_mut(&mut self.layers);
+        let compact_at = self.compact_at.max(COMPACT_AT);
+        let layers = self.change();
         // 同じ範囲への続けての書式は 1 つにまとめる
         if let Some(last) = layers.last_mut()
             && last.rect == layer.rect
@@ -238,8 +309,10 @@ impl Styles {
             return;
         }
         layers.push(layer);
-        if layers.len() > COMPACT_AT {
+        if layers.len() > compact_at {
             compact(layers);
+            // 減らなければ、次は倍になるまで調べない
+            self.compact_at = self.layers.len() * 2;
         }
     }
 
@@ -331,7 +404,7 @@ impl Styles {
         if self.layers.is_empty() {
             return;
         }
-        let layers = Arc::make_mut(&mut self.layers);
+        let layers = self.change();
         layers.retain_mut(|l| match f(&l.rect) {
             Some(r) => {
                 l.rect = r;
@@ -408,6 +481,11 @@ fn overlaps(a: &Rect, b: &Rect) -> bool {
 
 /// あとの「クリア」の層にすっぽり覆われた層を捨てる。
 fn compact(layers: &mut Vec<Layer>) {
+    // 総当たりなので、多すぎるときはしない
+    let clears = layers.iter().filter(|l| l.clear).count();
+    if clears.saturating_mul(layers.len()) > 100_000_000 {
+        return;
+    }
     let mut keep = vec![true; layers.len()];
     for (i, l) in layers.iter().enumerate() {
         if l.clear {
@@ -520,5 +598,42 @@ mod tests {
         s.set(Rect::new(0, 2, 0, 6), fill(3));
         s.delete_cols(4, 5);
         assert_eq!(s.layers()[0].rect, Rect::new(0, 2, 0, 3));
+    }
+
+    #[test]
+    fn indexed_lookup_matches_the_layers() {
+        let mut layers = Vec::new();
+        for i in 0..3000u64 {
+            let top = i * 37 % 5000;
+            layers.push(Layer {
+                rect: Rect::new(
+                    top,
+                    (i % 9) as u32,
+                    if i % 50 == 0 { u64::MAX } else { top + i % 200 },
+                    (i % 9) as u32 + 3,
+                ),
+                clear: i % 11 == 0,
+                style: Style {
+                    fill: Some(i as u32),
+                    ..Style::default()
+                },
+            });
+        }
+        let all = Styles::from_layers(layers.clone());
+        for (r, c) in (0..5200)
+            .step_by(13)
+            .flat_map(|r| (0..12).map(move |c| (r, c)))
+        {
+            let mut want = Style::default();
+            for l in &layers {
+                if l.rect.contains(r, c) {
+                    if l.clear {
+                        want = Style::default();
+                    }
+                    want.apply(&l.style);
+                }
+            }
+            assert_eq!(all.at(r, c), want, "{r},{c}");
+        }
     }
 }

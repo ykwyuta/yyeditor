@@ -20,8 +20,10 @@ use serde::{Deserialize, Serialize};
 use yy_numfmt::DateSystem;
 
 use crate::Context;
+use crate::chart::{Chart, ChartKind, Corner, Legend, RawChart, Series, SeriesName, Stacking};
 use crate::chunk::{Chunk, Stats};
 use crate::column::{Column, Piece};
+use crate::formula::{Formula, Name};
 use crate::query::{ColFilter, SortKey};
 use crate::sheet::{Document, Sheet, Table, Workbook};
 use crate::store::{Region, Store};
@@ -112,6 +114,173 @@ struct Ext7 {
 #[derive(Serialize, Deserialize, Default)]
 struct Ext3 {
     formulas: Vec<SheetFormulas>,
+}
+
+/// 9 つ目の追加の記録: 定義された名前・計算できない式の値・グラフ。
+#[derive(Serialize, Deserialize, Default)]
+struct Ext9 {
+    names: Vec<NameDir>,
+    /// （シートの番号, 行, 列, 保存されていた値）
+    kept: Vec<(u32, u64, u32, crate::formula::Kept)>,
+    /// （シートの番号, グラフ）
+    charts: Vec<(u32, ChartDir)>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct NameDir {
+    /// このシートだけの名前なら、シートの番号
+    sheet: Option<u32>,
+    name: String,
+    text: String,
+    hidden: bool,
+}
+
+/// 式と、計算できない式の値。
+type RefDir = (String, Option<crate::formula::Kept>);
+
+#[derive(Serialize, Deserialize)]
+struct ChartDir {
+    name: String,
+    kind: ChartKind,
+    stacking: Stacking,
+    title: String,
+    auto_title: bool,
+    x_title: String,
+    y_title: String,
+    legend: Legend,
+    from: Corner,
+    to: Corner,
+    /// 元の XML と、その中の参照
+    raw: Option<(String, Vec<String>)>,
+    series: Vec<SeriesDir>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SeriesDir {
+    text: Option<String>,
+    name: Option<RefDir>,
+    cats: Option<RefDir>,
+    vals: RefDir,
+    kind: Option<ChartKind>,
+    secondary: bool,
+    color: Option<u32>,
+    markers: bool,
+    lines: bool,
+}
+
+fn ref_dir(f: &Formula) -> RefDir {
+    (f.text.to_string(), f.kept.as_deref().cloned())
+}
+
+fn dir_ref(d: RefDir) -> Formula {
+    let mut f = Formula::parse_kept(&d.0);
+    f.kept = d.1.map(Arc::new);
+    f
+}
+
+impl ChartDir {
+    fn of(c: &Chart) -> ChartDir {
+        ChartDir {
+            name: c.name.to_string(),
+            kind: c.kind,
+            stacking: c.stacking,
+            title: c.title.to_string(),
+            auto_title: c.auto_title,
+            x_title: c.x_title.to_string(),
+            y_title: c.y_title.to_string(),
+            legend: c.legend,
+            from: c.from,
+            to: c.to,
+            raw: c.raw.as_ref().map(|r| {
+                let refs = r.refs.iter().map(|f| f.text.to_string()).collect();
+                (r.xml.to_string(), refs)
+            }),
+            series: c
+                .series
+                .iter()
+                .map(|s| SeriesDir {
+                    text: match &s.name {
+                        SeriesName::Text(t) => Some(t.to_string()),
+                        _ => None,
+                    },
+                    name: match &s.name {
+                        SeriesName::Ref(f) => Some(ref_dir(f)),
+                        _ => None,
+                    },
+                    cats: s.cats.as_ref().map(ref_dir),
+                    vals: ref_dir(&s.vals),
+                    kind: s.kind,
+                    secondary: s.secondary,
+                    color: s.color,
+                    markers: s.markers,
+                    lines: s.lines,
+                })
+                .collect(),
+        }
+    }
+
+    fn chart(self) -> Chart {
+        Chart {
+            name: self.name.into(),
+            kind: self.kind,
+            stacking: self.stacking,
+            title: self.title.into(),
+            auto_title: self.auto_title,
+            x_title: self.x_title.into(),
+            y_title: self.y_title.into(),
+            legend: self.legend,
+            from: self.from,
+            to: self.to,
+            raw: self.raw.map(|(xml, refs)| RawChart {
+                xml: xml.into(),
+                refs: refs.iter().map(|t| Formula::parse_kept(t)).collect(),
+            }),
+            series: self
+                .series
+                .into_iter()
+                .map(|s| Series {
+                    name: match (s.name, s.text) {
+                        (Some(f), _) => SeriesName::Ref(dir_ref(f)),
+                        (None, Some(t)) => SeriesName::Text(t.into()),
+                        _ => SeriesName::None,
+                    },
+                    cats: s.cats.map(dir_ref),
+                    vals: dir_ref(s.vals),
+                    kind: s.kind,
+                    secondary: s.secondary,
+                    color: s.color,
+                    markers: s.markers,
+                    lines: s.lines,
+                })
+                .collect(),
+        }
+    }
+}
+
+fn ext9(book: &Workbook) -> Ext9 {
+    let mut out = Ext9::default();
+    let mut names = |sheet: Option<u32>, list: &[Name]| {
+        out.names.extend(list.iter().map(|n| NameDir {
+            sheet,
+            name: n.name.to_string(),
+            text: n.formula.text.to_string(),
+            hidden: n.hidden,
+        }));
+    };
+    names(None, &book.names);
+    for (i, s) in book.sheets.iter().enumerate() {
+        names(Some(i as u32), &s.names);
+    }
+    for (i, s) in book.sheets.iter().enumerate() {
+        for (&(r, c), f) in s.formulas.cells.iter() {
+            if let Some(k) = &f.kept {
+                out.kept.push((i as u32, r, c, (**k).clone()));
+            }
+        }
+        out.charts
+            .extend(s.charts.iter().map(|c| (i as u32, ChartDir::of(c))));
+    }
+    out
 }
 
 #[derive(Serialize, Deserialize)]
@@ -524,6 +693,7 @@ fn write_into(
             .collect(),
     };
     bytes.extend(postcard::to_allocvec(&ext8).map_err(|e| invalid(&e.to_string()))?);
+    bytes.extend(postcard::to_allocvec(&ext9(book)).map_err(|e| invalid(&e.to_string()))?);
     let dir_off = store.append(&bytes)?;
     let mut trailer = Vec::with_capacity(TRAILER as usize);
     trailer.extend_from_slice(&dir_off.to_le_bytes());
@@ -541,7 +711,7 @@ fn write_into(
 }
 
 /// 末尾を探して目次を読む（末尾が壊れていれば、前の末尾を後ろから探す）。
-type Exts = (Ext, Ext2, Ext3, Ext4, Ext5, Ext6, Ext7, Ext8);
+type Exts = (Ext, Ext2, Ext3, Ext4, Ext5, Ext6, Ext7, Ext8, Ext9);
 
 fn read_dir(store: &Store) -> io::Result<(Dir, Exts, u64)> {
     let len = store.len();
@@ -581,8 +751,13 @@ fn read_dir(store: &Store) -> io::Result<(Dir, Exts, u64)> {
         let (ext5, rest): (Ext5, &[u8]) = postcard::take_from_bytes(rest).unwrap_or_default();
         let (ext6, rest): (Ext6, &[u8]) = postcard::take_from_bytes(rest).unwrap_or_default();
         let (ext7, rest): (Ext7, &[u8]) = postcard::take_from_bytes(rest).unwrap_or_default();
-        let (ext8, _): (Ext8, &[u8]) = postcard::take_from_bytes(rest).unwrap_or_default();
-        Some((d, (ext, ext2, ext3, ext4, ext5, ext6, ext7, ext8), off))
+        let (ext8, rest): (Ext8, &[u8]) = postcard::take_from_bytes(rest).unwrap_or_default();
+        let (ext9, _): (Ext9, &[u8]) = postcard::take_from_bytes(rest).unwrap_or_default();
+        Some((
+            d,
+            (ext, ext2, ext3, ext4, ext5, ext6, ext7, ext8, ext9),
+            off,
+        ))
     };
     if let Some(r) = try_at(len) {
         return Ok(r);
@@ -620,7 +795,7 @@ fn read_dir(store: &Store) -> io::Result<(Dir, Exts, u64)> {
 /// 開く。
 pub fn open(ctx: Arc<Context>, path: &Path) -> io::Result<Document> {
     let store = Store::open(path)?;
-    let (dir, (ext, ext2, ext3, ext4, ext5, ext6, ext7, ext8), dir_off) = read_dir(&store)?;
+    let (dir, (ext, ext2, ext3, ext4, ext5, ext6, ext7, ext8, ext9), dir_off) = read_dir(&store)?;
     let chunks: Vec<Arc<Chunk>> = dir
         .chunks
         .iter()
@@ -695,15 +870,8 @@ pub fn open(ctx: Arc<Context>, path: &Path) -> io::Result<Document> {
         if let Some(s) = sheets.get_mut(i as usize) {
             let cells = std::sync::Arc::make_mut(&mut s.formulas.cells);
             for (r, c, text) in list {
-                // 読めない式は文字列として残す
-                match crate::formula::Formula::parse(&text) {
-                    Ok(f) => {
-                        cells.insert((r, c), f);
-                    }
-                    Err(_) => {
-                        std::sync::Arc::make_mut(&mut s.cells).insert((r, c), Value::text(&text));
-                    }
-                }
+                // 解釈できない式（`.xlsx` にあった構造化参照など）も、式の文字列のまま残す
+                cells.insert((r, c), Formula::parse_kept(&text));
             }
         }
     }
@@ -711,9 +879,8 @@ pub fn open(ctx: Arc<Context>, path: &Path) -> io::Result<Document> {
         if let Some(s) = sheets.get_mut(i as usize) {
             let shared = std::sync::Arc::make_mut(&mut s.formulas.shared);
             for (col, r0, r1, text) in list {
-                if let Ok(formula) = crate::formula::Formula::parse(&text)
-                    && r0 <= r1
-                {
+                if r0 <= r1 {
+                    let formula = Formula::parse_kept(&text);
                     shared.push(crate::shared::Shared {
                         col,
                         r0,
@@ -763,8 +930,34 @@ pub fn open(ctx: Arc<Context>, path: &Path) -> io::Result<Document> {
             s.fixed = Some(std::sync::Arc::new(spec));
         }
     }
+    for (i, r, c, k) in ext9.kept {
+        if let Some(s) = sheets.get_mut(i as usize)
+            && let Some(f) = Arc::make_mut(&mut s.formulas.cells).get_mut(&(r, c))
+        {
+            f.kept = Some(Arc::new(k));
+        }
+    }
+    for (i, c) in ext9.charts {
+        if let Some(s) = sheets.get_mut(i as usize) {
+            Arc::make_mut(&mut s.charts).push(c.chart());
+        }
+    }
+    let mut names = Vec::new();
+    for n in ext9.names {
+        let name = Name {
+            name: n.name.into(),
+            formula: Formula::parse_kept(&n.text),
+            hidden: n.hidden,
+        };
+        match n.sheet.map(|i| sheets.get_mut(i as usize)) {
+            None => names.push(name),
+            Some(Some(s)) => Arc::make_mut(&mut s.names).push(name),
+            Some(None) => {}
+        }
+    }
     let book = Workbook {
         sheets,
+        names: Arc::new(names),
         date_system: if dir.date1904 {
             DateSystem::D1904
         } else {
@@ -817,6 +1010,7 @@ mod tests {
         Workbook {
             sheets: vec![s, Sheet::new("空")],
             date_system: DateSystem::D1900,
+            names: Default::default(),
         }
     }
 
@@ -991,5 +1185,53 @@ mod tests {
         let p = dir.path().join("x.yys");
         std::fs::write(&p, b"hello, this is not a sheet at all......").unwrap();
         assert!(open(ctx, &p).is_err());
+    }
+
+    #[test]
+    fn keeps_names_values_and_charts() {
+        use crate::formula::Kept;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.yys");
+        let ctx = Context::for_tests();
+        let mut b = Workbook {
+            names: Arc::new(vec![Name {
+                name: "率".into(),
+                formula: Formula::parse_kept("=Sheet1!$A$1"),
+                hidden: true,
+            }]),
+            ..Workbook::default()
+        };
+        let s = &mut b.sheets[0];
+        s.set(&ctx, 0, 0, 3.0.into()).unwrap();
+        s.set_formula(&ctx, 0, 1, "=率*2").unwrap();
+        let mut f = Formula::parse_kept("=表1[金額]");
+        f.kept = Some(Arc::new(Kept::one("前の値".into())));
+        Arc::make_mut(&mut s.formulas.cells).insert((0, 2), f);
+        let mut chart = crate::chart::from_selection(
+            &b,
+            &ctx,
+            0,
+            yy_formula::Area::cell(0, 0),
+            ChartKind::Line,
+        )
+        .unwrap();
+        chart.title = "題名".into();
+        chart.raw = Some(RawChart {
+            xml: "<c:chart/>".into(),
+            refs: vec![Formula::parse_kept("=Sheet1!A1")],
+        });
+        b.sheets[0].charts = Arc::new(vec![chart]);
+        let mut d = Document::with_book(ctx.clone(), b);
+        save(&mut d, &path, &mut |_, _| true).unwrap();
+        let d = open(ctx, &path).unwrap();
+        let s = &d.book.sheets[0];
+        assert_eq!(s.get(&d.ctx, 0, 1).unwrap(), 6.0.into());
+        assert_eq!(s.get(&d.ctx, 0, 2).unwrap(), "前の値".into());
+        assert_eq!(&*s.formula_at(0, 2).unwrap().text, "=表1[金額]");
+        assert!(d.book.names[0].hidden);
+        let c = &s.charts[0];
+        assert_eq!((c.kind, &*c.title), (ChartKind::Line, "題名"));
+        assert_eq!(&*c.series[0].vals.text, "=Sheet1!$A$1");
+        assert_eq!(&*c.raw.as_ref().unwrap().xml, "<c:chart/>");
     }
 }

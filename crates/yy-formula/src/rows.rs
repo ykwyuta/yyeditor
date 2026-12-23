@@ -27,6 +27,8 @@ pub fn shift(e: &Expr, dr: i64) -> Expr {
         Expr::Plus(x) => Expr::Plus(Box::new(shift(x, dr))),
         Expr::Percent(x) => Expr::Percent(Box::new(shift(x, dr))),
         Expr::Paren(x) => Expr::Paren(Box::new(shift(x, dr))),
+        Expr::At(x) => Expr::At(Box::new(shift(x, dr))),
+        Expr::Opaque(t) => Expr::Opaque(crate::opaque::shift(t, dr, 0).into()),
         Expr::Bin(op, l, r) => Expr::Bin(*op, Box::new(shift(l, dr)), Box::new(shift(r, dr))),
         Expr::Call(f, args) => Expr::Call(f.clone(), args.iter().map(|a| shift(a, dr)).collect()),
         e => e.clone(),
@@ -48,6 +50,8 @@ pub fn shift_by(e: &Expr, dr: i64, dc: i64) -> Expr {
         Expr::Plus(x) => Expr::Plus(Box::new(f(x))),
         Expr::Percent(x) => Expr::Percent(Box::new(f(x))),
         Expr::Paren(x) => Expr::Paren(Box::new(f(x))),
+        Expr::At(x) => Expr::At(Box::new(f(x))),
+        Expr::Opaque(t) => Expr::Opaque(crate::opaque::shift(t, dr, dc).into()),
         Expr::Bin(op, l, r) => Expr::Bin(*op, Box::new(f(l)), Box::new(f(r))),
         Expr::Call(func, args) => Expr::Call(func.clone(), args.iter().map(f).collect()),
         e => e.clone(),
@@ -80,6 +84,8 @@ enum Node {
     Bin(BinOp, Box<Node>, Box<Node>),
     Abs(Box<Node>),
     Concat(Vec<Node>),
+    /// 値ごとに計算する関数（[`crate::ext`]）
+    Each(crate::ext::LibFn, Vec<Node>),
     /// 完全一致の `XLOOKUP`（検索範囲の索引で引き、戻り範囲の 1 列から読む）
     Lookup {
         key: Box<Node>,
@@ -173,6 +179,15 @@ fn compile(e: &Expr, cx: &Context<'_>, slots: &mut Vec<SlotRef>) -> Option<Node>
                 last,
             }
         }
+        Expr::Call(Func::Lib(f), args) if f.vectorizable(args.len()) => Node::Each(
+            *f,
+            args.iter()
+                .map(|a| match a {
+                    Expr::Missing => Some(Node::Const(Val::Empty)),
+                    a => compile(a, cx, slots),
+                })
+                .collect::<Option<_>>()?,
+        ),
         Expr::Call(Func::Concat, args) => Node::Concat(
             args.iter()
                 .map(|a| compile(a, cx, slots))
@@ -217,6 +232,10 @@ fn run(n: &Node, vals: &[Val], cx: &Context<'_>) -> Val {
                     None => Val::Err(Error::NA),
                 },
             }
+        }
+        Node::Each(f, args) => {
+            let v: Vec<Val> = args.iter().map(|a| run(a, vals, cx)).collect();
+            f.call_each(&v, cx)
         }
         Node::Concat(args) => {
             let mut out = String::new();

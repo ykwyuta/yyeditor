@@ -28,6 +28,12 @@ pub struct Context<'a> {
     pub offset: i64,
     /// 式のあるセルの行（0 始まり。共有式は 1 行目で、各行は `offset` を足す。`ROW()` 用）
     pub row: u64,
+    /// 式のあるセルの列（0 始まり。`COLUMN()`・`@` 用）
+    pub col: u32,
+    /// 今の日時（1 回の再計算の間は同じ。`TODAY`・`NOW` 用。なければ `#VALUE!`）
+    pub now: Option<yy_numfmt::DateTime>,
+    /// 定義された名前の中身を評価しているか（名前の中の名前は使えない）
+    pub in_name: bool,
 }
 
 /// 引数（参照は値にせずに渡す。`SUMIFS` などは列を直接読む）。
@@ -63,21 +69,83 @@ pub(crate) fn clamp(cx: &Context<'_>, sheet: usize, a: &Area) -> Option<Area> {
 
 pub(crate) fn arg(e: &Expr, cx: &Context<'_>) -> Arg {
     match e {
+        Expr::Ref(_) => match reference(e, cx) {
+            Some(Ok((sheet, area))) => Arg::R(sheet, clamp(cx, sheet, &area)),
+            Some(Err(e)) => Arg::V(Val::Err(e)),
+            None => Arg::V(Val::Err(Error::Ref)),
+        },
+        Expr::Paren(inner) => arg(inner, cx),
+        Expr::Name(n) => match cx.named(n) {
+            Some((x, c)) => arg(&x, &c),
+            None => Arg::V(Val::Err(Error::Name)),
+        },
+        e => Arg::V(eval_expr(e, cx)),
+    }
+}
+
+impl<'a> Context<'a> {
+    /// 定義された名前の中身と、それを評価する環境（名前の中の参照は動かない）。
+    pub(crate) fn named(&self, name: &str) -> Option<(Arc<Expr>, Context<'a>)> {
+        if self.in_name {
+            return None;
+        }
+        let e = self.grid.name(self.sheet, name)?;
+        Some((
+            e,
+            Context {
+                in_name: true,
+                offset: 0,
+                ..*self
+            },
+        ))
+    }
+}
+
+/// 式が参照（かっこ・定義された名前を通しても）なら、シートと範囲（使っている範囲に縮める前）。
+pub(crate) fn reference(e: &Expr, cx: &Context<'_>) -> Option<Result<(usize, Area), Error>> {
+    match e {
         Expr::Ref(r) => {
             let sheet = match &r.sheet {
                 None => cx.sheet,
                 Some(name) => match cx.grid.sheet(name) {
                     Some(s) => s,
-                    None => return Arg::V(Val::Err(Error::Ref)),
+                    None => return Some(Err(Error::Ref)),
                 },
             };
-            let Some(area) = crate::offset_area(&r.area, cx.offset) else {
-                return Arg::V(Val::Err(Error::Ref));
-            };
-            Arg::R(sheet, clamp(cx, sheet, &area))
+            Some(
+                crate::offset_area(&r.area, cx.offset)
+                    .map(|a| (sheet, a))
+                    .ok_or(Error::Ref),
+            )
         }
-        Expr::Paren(inner) => arg(inner, cx),
-        e => Arg::V(eval_expr(e, cx)),
+        Expr::Paren(x) => reference(x, cx),
+        Expr::Name(n) => {
+            let (x, c) = cx.named(n)?;
+            reference(&x, &c)
+        }
+        _ => None,
+    }
+}
+
+/// 暗黙の共通部分（`@`）: 1 列の範囲なら式と同じ行、1 行の範囲なら同じ列の値。配列は左上。
+fn intersect(e: &Expr, cx: &Context<'_>) -> Val {
+    match reference(e, cx) {
+        Some(Ok((sheet, a))) => {
+            let row = (cx.row as i64 + cx.offset).max(0) as u64;
+            let (r, c) = match (a.r0 == a.r1, a.c0 == a.c1) {
+                (true, true) => (a.r0, a.c0),
+                (false, true) if (a.r0..=a.r1).contains(&row) => (row, a.c0),
+                (true, false) if (a.c0..=a.c1).contains(&cx.col) => (a.r0, cx.col),
+                (false, false) if a.contains(row, cx.col) => (row, cx.col),
+                _ => return Val::Err(Error::Value),
+            };
+            cx.grid.get(sheet, r, c)
+        }
+        Some(Err(e)) => Val::Err(e),
+        None => match eval(e, cx) {
+            Val::Array(a) => a.data.first().cloned().unwrap_or_default(),
+            v => v,
+        },
     }
 }
 
@@ -112,7 +180,9 @@ fn eval_expr(e: &Expr, cx: &Context<'_>) -> Val {
         Expr::Text(s) => Val::Text(s.clone()),
         Expr::Bool(b) => Val::Bool(*b),
         Expr::Err(x) => Val::Err(*x),
-        Expr::Ref(_) | Expr::Paren(_) => value(arg(e, cx), cx),
+        Expr::Ref(_) | Expr::Paren(_) | Expr::Name(_) => value(arg(e, cx), cx),
+        Expr::At(x) => intersect(x, cx),
+        Expr::Opaque(_) => Val::Err(Error::Name),
         Expr::Array(rows) => {
             let cols = rows[0].len();
             let data = rows
@@ -214,7 +284,7 @@ pub(crate) fn text(v: Cell<'_>) -> Result<String, Error> {
 }
 
 /// 計算の結果の数値（無限大・NaN は `#NUM!`）。
-fn finite(n: f64) -> Val {
+pub(crate) fn finite(n: f64) -> Val {
     if n.is_finite() {
         Val::Num(n)
     } else {

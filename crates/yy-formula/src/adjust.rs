@@ -85,7 +85,9 @@ pub fn adjust(e: &mut Expr, edit: Edit, hits: &dyn Fn(Option<&str>) -> bool) -> 
                 true
             }
         }
-        Expr::Neg(x) | Expr::Plus(x) | Expr::Percent(x) | Expr::Paren(x) => adjust(x, edit, hits),
+        Expr::Neg(x) | Expr::Plus(x) | Expr::Percent(x) | Expr::Paren(x) | Expr::At(x) => {
+            adjust(x, edit, hits)
+        }
         Expr::Bin(_, l, r) => {
             let a = adjust(l, edit, hits);
             adjust(r, edit, hits) || a
@@ -96,6 +98,18 @@ pub fn adjust(e: &mut Expr, edit: Edit, hits: &dyn Fn(Option<&str>) -> bool) -> 
                 any |= adjust(a, edit, hits);
             }
             any
+        }
+        Expr::Opaque(t) => {
+            let new = crate::opaque::map_refs(t, false, &|sheet, a| {
+                if !hits(sheet) {
+                    return Some(*a);
+                }
+                let mut a = *a;
+                area(&mut a, edit).then_some(a)
+            });
+            let changed = *new != **t;
+            *t = new.into();
+            changed
         }
         _ => false,
     }

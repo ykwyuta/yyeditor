@@ -1,0 +1,260 @@
+//! 表で持つ関数（Excel の関数のうち、[`crate::parse::Func`] の項目にないもの）。
+//!
+//! 関数は [`TABLE`] に名前の順に並べる。1 つの値を受け取って 1 つの値を返す関数（[`Kind::Each`]）は、引数の
+//! 評価・エラーの伝播・配列の要素ごとの計算をここでまとめて行う。範囲を受け取る関数（[`Kind::Raw`]）は
+//! 引数の式をそのまま受け取る。
+
+mod date;
+mod finance;
+mod info;
+mod lookup;
+mod math;
+mod stat;
+mod table;
+mod text;
+
+use std::sync::Arc;
+
+use crate::eval::{Context, MAX_ARRAY, eval, num};
+use crate::parse::Expr;
+use crate::{Array, Error, FuncInfo, Val};
+
+pub(crate) type EachFn = fn(&[Val], &Context<'_>) -> Result<Val, Error>;
+pub(crate) type RawFn = fn(&[Expr], &Context<'_>) -> Val;
+
+/// 引数の場所（`.xlsx` の式の変換で使う）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ArgPlace {
+    /// 1 つの値
+    Scalar,
+    /// 範囲
+    Range,
+    /// 要素ごとに計算する
+    Array,
+    /// 関数のある場所と同じ（`CHOOSE` の値など）
+    Outer,
+}
+
+pub(crate) enum Kind {
+    /// 要素ごと（引数のエラーは伝える）
+    Each(EachFn),
+    /// 要素ごと（エラーも受け取る）
+    EachErr(EachFn),
+    /// 引数の式を受け取る（引数の場所。足りない分は最後のもの）
+    Raw(RawFn, &'static [ArgPlace]),
+}
+
+/// 関数が入った時期（ファイルでの接頭辞）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Since {
+    Old,
+    /// `_xlfn.`
+    Xlfn,
+    /// `_xlfn._xlws.`
+    Xlws,
+}
+
+pub(crate) struct Def {
+    pub info: FuncInfo,
+    pub kind: Kind,
+    pub since: Since,
+}
+
+/// 表の関数（番号）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LibFn(u16);
+
+impl LibFn {
+    pub(crate) fn find(up: &str) -> Option<LibFn> {
+        let up = if up == "DBCS" { "JIS" } else { up };
+        table::TABLE
+            .binary_search_by(|d| d.info.name.cmp(up))
+            .ok()
+            .map(|i| LibFn(i as u16))
+    }
+
+    fn def(self) -> &'static Def {
+        &table::TABLE[self.0 as usize]
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        self.def().info.name
+    }
+
+    pub(crate) fn since(self) -> Since {
+        self.def().since
+    }
+
+    pub(crate) fn arg_place(self, i: usize) -> ArgPlace {
+        let d = self.def();
+        match &d.kind {
+            Kind::Each(_) | Kind::EachErr(_) => ArgPlace::Scalar,
+            Kind::Raw(_, places) => {
+                let i = d.info.param_index(i).unwrap_or(i);
+                *places.get(i).or(places.last()).unwrap_or(&ArgPlace::Range)
+            }
+        }
+    }
+
+    pub(crate) fn is_volatile(self) -> bool {
+        matches!(self.name(), "NOW" | "RAND" | "RANDBETWEEN" | "TODAY")
+    }
+
+    /// 配列を返す（スピルする）関数か。
+    pub(crate) fn returns_array(self) -> bool {
+        matches!(
+            self.name(),
+            "CHOOSECOLS"
+                | "CHOOSEROWS"
+                | "DROP"
+                | "EXPAND"
+                | "FILTER"
+                | "FREQUENCY"
+                | "HSTACK"
+                | "MMULT"
+                | "SEQUENCE"
+                | "SORT"
+                | "SORTBY"
+                | "TAKE"
+                | "TOCOL"
+                | "TOROW"
+                | "TRANSPOSE"
+                | "UNIQUE"
+                | "VSTACK"
+                | "WRAPCOLS"
+                | "WRAPROWS"
+        )
+    }
+
+    /// 共有式でまとめて計算できるか（要素ごとの関数で、引数の数が正しい）。
+    pub(crate) fn vectorizable(self, args: usize) -> bool {
+        !self.is_volatile()
+            && !matches!(self.def().kind, Kind::Raw(..))
+            && self.info().accepts(args)
+    }
+
+    pub(crate) fn info(self) -> &'static FuncInfo {
+        &self.def().info
+    }
+
+    /// 1 つの値どうしで計算する。
+    pub(crate) fn call_each(self, v: &[Val], cx: &Context<'_>) -> Val {
+        let (f, errors) = match self.def().kind {
+            Kind::Each(f) => (f, false),
+            Kind::EachErr(f) => (f, true),
+            Kind::Raw(..) => return Val::Err(Error::Value),
+        };
+        if !errors && let Some(Val::Err(e)) = v.iter().find(|x| matches!(x, Val::Err(_))) {
+            return Val::Err(*e);
+        }
+        match f(v, cx) {
+            Ok(Val::Num(n)) => crate::eval::finite(n),
+            Ok(v) => v,
+            Err(e) => Val::Err(e),
+        }
+    }
+
+    pub(crate) fn call(self, args: &[Expr], cx: &Context<'_>) -> Val {
+        if !self.info().accepts(args.len()) {
+            return Val::Err(Error::Value);
+        }
+        if let Kind::Raw(f, _) = self.def().kind {
+            return match f(args, cx) {
+                Val::Num(n) => crate::eval::finite(n),
+                v => v,
+            };
+        }
+        let vals: Vec<Val> = args.iter().map(|a| eval(a, cx)).collect();
+        lift(&vals, &|v| self.call_each(v, cx))
+    }
+}
+
+/// 表の関数の説明。
+pub(crate) fn infos() -> impl Iterator<Item = &'static FuncInfo> {
+    table::TABLE.iter().map(|d| &d.info)
+}
+
+/// 配列の引数があれば要素ごとに `f` を呼ぶ（1 行・1 列は広げ、はみ出た部分は `#N/A`）。
+pub(crate) fn lift(vals: &[Val], f: &dyn Fn(&[Val]) -> Val) -> Val {
+    let mut dims = None;
+    for v in vals {
+        if let Val::Array(a) = v {
+            let (r, c) = dims.unwrap_or((1, 1));
+            dims = Some((a.rows.max(r), a.cols.max(c)));
+        }
+    }
+    let Some((rows, cols)) = dims else {
+        return f(vals);
+    };
+    if rows as u64 * cols as u64 > MAX_ARRAY {
+        return Val::Err(Error::Num);
+    }
+    let mut data = Vec::with_capacity(rows * cols);
+    let mut one = vec![Val::Empty; vals.len()];
+    for r in 0..rows {
+        for c in 0..cols {
+            for (o, v) in one.iter_mut().zip(vals) {
+                *o = match v {
+                    Val::Array(a) => {
+                        let rr = if a.rows == 1 { 0 } else { r };
+                        let cc = if a.cols == 1 { 0 } else { c };
+                        if rr < a.rows && cc < a.cols {
+                            a.get(rr, cc).clone()
+                        } else {
+                            Val::Err(Error::NA)
+                        }
+                    }
+                    v => v.clone(),
+                };
+            }
+            data.push(match f(&one) {
+                Val::Array(a) => a.data.first().cloned().unwrap_or_default(),
+                v => v,
+            });
+        }
+    }
+    Val::Array(Arc::new(Array::new(rows, cols, data)))
+}
+
+/// `i` 番目の引数の数値。
+fn n(v: &[Val], i: usize, cx: &Context<'_>) -> Result<f64, Error> {
+    num(v.get(i).unwrap_or(&Val::Empty), cx.sys)
+}
+
+/// `i` 番目の引数の数値（なければ `default`。`F(1,)` のように空なら 0）。
+fn n_or(v: &[Val], i: usize, default: f64, cx: &Context<'_>) -> Result<f64, Error> {
+    if i < v.len() {
+        n(v, i, cx)
+    } else {
+        Ok(default)
+    }
+}
+
+/// `i` 番目の引数の文字列。
+fn s(v: &[Val], i: usize) -> Result<String, Error> {
+    crate::eval::text(v.get(i).unwrap_or(&Val::Empty).cell())
+}
+
+fn array(rows: usize, cols: usize, mut data: Vec<Val>) -> Val {
+    if rows == 0 || cols == 0 {
+        return Val::Err(Error::Calc);
+    }
+    if data.len() == 1 {
+        return data.pop().unwrap_or_default();
+    }
+    Val::Array(Arc::new(Array::new(rows, cols, data)))
+}
+
+/// 引数を配列として読む（1 つの値は 1×1）。
+fn matrix(e: &Expr, cx: &Context<'_>) -> Result<Arc<Array>, Error> {
+    match eval(e, cx) {
+        Val::Array(a) => Ok(a),
+        Val::Err(e) => Err(e),
+        v => Ok(Arc::new(Array::new(1, 1, vec![v]))),
+    }
+}
+
+/// `Result` を値に。
+fn done(r: Result<Val, Error>) -> Val {
+    r.unwrap_or_else(Val::Err)
+}

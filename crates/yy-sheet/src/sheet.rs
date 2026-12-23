@@ -121,6 +121,10 @@ pub struct Sheet {
     pub formulas: Formulas,
     /// 固定長ファイルの設定（コピーブックのレイアウト・文字コード）
     pub fixed: Option<Arc<crate::fixed::FixedSpec>>,
+    /// このシートだけの定義された名前
+    pub names: Arc<Vec<crate::formula::Name>>,
+    /// グラフ（後ろのものが手前）
+    pub charts: Arc<Vec<crate::chart::Chart>>,
 }
 
 impl Sheet {
@@ -193,6 +197,26 @@ impl Sheet {
         match self.place(row, col) {
             Place::Data(_, c) => self.table.columns[c as usize].format.clone(),
             _ => None,
+        }
+    }
+
+    /// 絞り込みをしないときの格子の位置の表示形式。
+    pub fn format_source(&self, row: u64, col: u32) -> Option<Arc<str>> {
+        if !self.styles.is_empty()
+            && let Some(f) = self.styles.at(row, col).num_fmt
+        {
+            return Some(f);
+        }
+        match self.place_source(row, col) {
+            Place::Data(_, c) => self.table.columns[c as usize].format.clone(),
+            _ => None,
+        }
+    }
+
+    /// 行・列の挿入と削除に、グラフの置き場所を合わせる。
+    fn shift_charts(&mut self, edit: yy_formula::Edit) {
+        if !self.charts.is_empty() {
+            Arc::make_mut(&mut self.charts).retain_mut(|c| c.shift(edit));
         }
     }
 
@@ -299,10 +323,11 @@ impl Sheet {
         let count = bottom - top + 1;
         for col in c0..=c1 {
             match self.formula_at(top, col) {
-                Some(f) => {
+                Some(mut f) => {
                     if matches!(self.place_source(top, col), Place::Header(_)) {
                         continue;
                     }
+                    f.kept = None;
                     // 自分の範囲を参照する式（前の行を足していくなど）は共有式にしない
                     let own = yy_formula::Area {
                         r0: top,
@@ -689,6 +714,7 @@ impl Sheet {
         self.shift_heights(at, n, true);
         self.styles.insert_rows(at, n);
         self.formulas.shift(yy_formula::Edit::InsertRows(at, n));
+        self.shift_charts(yy_formula::Edit::InsertRows(at, n));
         Ok(())
     }
 
@@ -714,6 +740,7 @@ impl Sheet {
         self.shift_heights(at, n, false);
         self.styles.delete_rows(at, n);
         self.formulas.shift(yy_formula::Edit::DeleteRows(at, n));
+        self.shift_charts(yy_formula::Edit::DeleteRows(at, n));
         Ok(())
     }
 
@@ -734,6 +761,7 @@ impl Sheet {
             .remap_cols(|c| Some(if c >= at { c + n } else { c }));
         self.styles.insert_cols(at, n);
         self.formulas.shift(yy_formula::Edit::InsertCols(at, n));
+        self.shift_charts(yy_formula::Edit::InsertCols(at, n));
         let w = std::mem::take(Arc::make_mut(&mut self.col_widths));
         self.col_widths = Arc::new(
             w.into_iter()
@@ -773,6 +801,7 @@ impl Sheet {
         }
         self.styles.delete_cols(at, n);
         self.formulas.shift(yy_formula::Edit::DeleteCols(at, n));
+        self.shift_charts(yy_formula::Edit::DeleteCols(at, n));
         let w = std::mem::take(Arc::make_mut(&mut self.col_widths));
         self.col_widths = Arc::new(
             w.into_iter()
@@ -943,6 +972,8 @@ impl Sheet {
 pub struct Workbook {
     pub sheets: Vec<Sheet>,
     pub date_system: DateSystem,
+    /// ブック全体の定義された名前
+    pub names: Arc<Vec<crate::formula::Name>>,
 }
 
 /// 行の高さの下限・上限（既定の行の高さの何倍か）
@@ -959,7 +990,9 @@ fn collect_refs(e: &yy_formula::Expr, out: &mut Vec<(Option<Arc<str>>, yy_formul
     use yy_formula::Expr;
     match e {
         Expr::Ref(r) => out.push((r.sheet.clone(), r.area)),
-        Expr::Neg(x) | Expr::Plus(x) | Expr::Percent(x) | Expr::Paren(x) => collect_refs(x, out),
+        Expr::Neg(x) | Expr::Plus(x) | Expr::Percent(x) | Expr::Paren(x) | Expr::At(x) => {
+            collect_refs(x, out)
+        }
         Expr::Bin(_, l, r) => {
             collect_refs(l, out);
             collect_refs(r, out);
@@ -994,6 +1027,7 @@ impl Default for Workbook {
         Workbook {
             sheets: vec![Sheet::new("Sheet1")],
             date_system: DateSystem::D1900,
+            names: Arc::default(),
         }
     }
 }
@@ -1242,6 +1276,7 @@ mod tests {
         let mut book = Workbook {
             sheets: vec![s],
             date_system: DateSystem::D1900,
+            names: Arc::default(),
         };
         crate::formula::recalc(&mut book, &ctx);
         let s = &book.sheets[0];
@@ -1282,6 +1317,7 @@ mod tests {
             Workbook {
                 sheets: vec![sheet(&ctx)],
                 date_system: DateSystem::D1900,
+                names: Arc::default(),
             },
         );
         let s = &doc.book.sheets[0];

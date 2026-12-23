@@ -141,14 +141,16 @@ pub enum Func {
     CblMove,
     /// `CBL.HIGH-VALUE()`（COBOL の HIGH-VALUE。項目をすべて X'FF' にする）
     HighValue,
+    /// 表で持つ関数（[`crate::ext`]）
+    Lib(crate::ext::LibFn),
     /// 未登録（`#NAME?`）
     Unknown(Arc<str>),
 }
 
 impl Func {
-    fn from_name(name: &str) -> Func {
+    pub(crate) fn from_name(name: &str) -> Func {
         let up = name.to_ascii_uppercase();
-        let up = up.strip_prefix("_XLFN.").unwrap_or(&up);
+        let up = plain_name(&up);
         match up {
             "ABS" => Func::Abs,
             "PRODUCT" => Func::Product,
@@ -193,7 +195,10 @@ impl Func {
             "CBL.HIGH-VALUE" | "CBL.HIGH-VALUES" => Func::HighValue,
             "IFERROR" => Func::Iferror,
             "CBL.MOVE" => Func::CblMove,
-            _ => Func::Unknown(Arc::from(name)),
+            _ => match crate::ext::LibFn::find(up) {
+                Some(f) => Func::Lib(f),
+                None => Func::Unknown(Arc::from(name)),
+            },
         }
     }
 
@@ -231,9 +236,16 @@ impl Func {
             Func::HighValue => "CBL.HIGH-VALUE",
             Func::Iferror => "IFERROR",
             Func::CblMove => "CBL.MOVE",
+            Func::Lib(f) => f.name(),
             Func::Unknown(n) => n,
         }
     }
+}
+
+/// `_XLFN.`・`_XLFN._XLWS.`（`.xlsx` の中で新しい関数に付く接頭辞）を外した名前。
+pub(crate) fn plain_name(up: &str) -> &str {
+    let s = up.strip_prefix("_XLFN.").unwrap_or(up);
+    s.strip_prefix("_XLWS.").unwrap_or(s)
 }
 
 /// 式。
@@ -256,6 +268,12 @@ pub enum Expr {
     Paren(Box<Expr>),
     /// 省略した引数（`XLOOKUP(a,b,c,,1)` の 4 つ目）
     Missing,
+    /// 暗黙の共通部分（`@A1:A10`。式のあるセルと同じ行・列の 1 つの値）
+    At(Box<Expr>),
+    /// 定義された名前（なければ `#NAME?`）
+    Name(Arc<str>),
+    /// 解釈できない式（`.xlsx` の構造化参照・外部参照など。`=` を除いた書いたままの文字列）
+    Opaque(Arc<str>),
 }
 
 /// 解析の誤り。
@@ -276,7 +294,12 @@ impl std::error::Error for ParseError {}
 /// 数式を解析する（先頭の `=` はあってもなくてもよい）。
 pub fn parse(src: &str) -> Result<Expr, ParseError> {
     let s: Vec<char> = src.chars().collect();
-    let mut p = Parser { s: &s, i: 0 };
+    let mut p = Parser {
+        s: &s,
+        i: 0,
+        nest: 0,
+        height: 0,
+    };
     p.skip_ws();
     if p.peek() == Some('=') {
         p.i += 1;
@@ -289,9 +312,17 @@ pub fn parse(src: &str) -> Result<Expr, ParseError> {
     Ok(e)
 }
 
+/// 入れ子（かっこ・関数・単項の演算子）の深さの上限（Excel の関数の入れ子は 64 まで）。
+const MAX_NEST: usize = 128;
+/// 式の木の高さの上限（`1+1+1+…` の長い連なりも、再帰で処理できる深さに抑える）。
+const MAX_HEIGHT: usize = 600;
+
 struct Parser<'a> {
     s: &'a [char],
     i: usize,
+    nest: usize,
+    /// 最後に読んだ部分の木の高さ
+    height: usize,
 }
 
 impl Parser<'_> {
@@ -327,7 +358,30 @@ impl Parser<'_> {
     }
 
     fn expr(&mut self) -> Result<Expr, ParseError> {
-        self.comparison()
+        self.nested(Self::comparison)
+    }
+
+    /// 入れ子を 1 段深くして読む。
+    fn nested(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<Expr, ParseError>,
+    ) -> Result<Expr, ParseError> {
+        if self.nest >= MAX_NEST {
+            return Err(self.err("式の入れ子が深すぎます"));
+        }
+        self.nest += 1;
+        let r = f(self);
+        self.nest -= 1;
+        r
+    }
+
+    /// 高さ `a` の部分と最後に読んだ部分を子に持つ節の高さを記録する。
+    fn grow(&mut self, a: usize) -> Result<(), ParseError> {
+        self.height = self.height.max(a) + 1;
+        if self.height > MAX_HEIGHT {
+            return Err(self.err("式が長すぎます"));
+        }
+        Ok(())
     }
 
     fn comparison(&mut self) -> Result<Expr, ParseError> {
@@ -344,7 +398,9 @@ impl Parser<'_> {
                 _ => return Ok(l),
             };
             self.i += op.1;
+            let h = self.height;
             let r = self.concat()?;
+            self.grow(h)?;
             l = Expr::Bin(op.0, Box::new(l), Box::new(r));
         }
     }
@@ -352,7 +408,9 @@ impl Parser<'_> {
     fn concat(&mut self) -> Result<Expr, ParseError> {
         let mut l = self.additive()?;
         while self.eat('&') {
+            let h = self.height;
             let r = self.additive()?;
+            self.grow(h)?;
             l = Expr::Bin(BinOp::Concat, Box::new(l), Box::new(r));
         }
         Ok(l)
@@ -368,7 +426,9 @@ impl Parser<'_> {
             } else {
                 return Ok(l);
             };
+            let h = self.height;
             let r = self.multiplicative()?;
+            self.grow(h)?;
             l = Expr::Bin(op, Box::new(l), Box::new(r));
         }
     }
@@ -383,7 +443,9 @@ impl Parser<'_> {
             } else {
                 return Ok(l);
             };
+            let h = self.height;
             let r = self.power()?;
+            self.grow(h)?;
             l = Expr::Bin(op, Box::new(l), Box::new(r));
         }
     }
@@ -391,7 +453,9 @@ impl Parser<'_> {
     fn power(&mut self) -> Result<Expr, ParseError> {
         let mut l = self.percent()?;
         while self.eat('^') {
+            let h = self.height;
             let r = self.percent()?;
+            self.grow(h)?;
             l = Expr::Bin(BinOp::Pow, Box::new(l), Box::new(r));
         }
         Ok(l)
@@ -400,6 +464,7 @@ impl Parser<'_> {
     fn percent(&mut self) -> Result<Expr, ParseError> {
         let mut e = self.unary()?;
         while self.eat('%') {
+            self.grow(0)?;
             e = Expr::Percent(Box::new(e));
         }
         Ok(e)
@@ -407,11 +472,21 @@ impl Parser<'_> {
 
     fn unary(&mut self) -> Result<Expr, ParseError> {
         if self.eat('-') {
-            return Ok(Expr::Neg(Box::new(self.unary()?)));
+            let e = self.nested(Self::unary)?;
+            self.grow(0)?;
+            return Ok(Expr::Neg(Box::new(e)));
         }
         if self.eat('+') {
-            return Ok(Expr::Plus(Box::new(self.unary()?)));
+            let e = self.nested(Self::unary)?;
+            self.grow(0)?;
+            return Ok(Expr::Plus(Box::new(e)));
         }
+        if self.eat('@') {
+            let e = self.nested(Self::unary)?;
+            self.grow(0)?;
+            return Ok(Expr::At(Box::new(e)));
+        }
+        self.height = 1;
         self.primary()
     }
 
@@ -427,6 +502,7 @@ impl Parser<'_> {
                 if !self.eat(')') {
                     return Err(self.err("かっこが閉じていません"));
                 }
+                self.grow(0)?;
                 Ok(Expr::Paren(Box::new(e)))
             }
             '"' => self.string().map(Expr::Text),
@@ -563,6 +639,7 @@ impl Parser<'_> {
         }
         if self.eat('(') {
             let mut args = Vec::new();
+            let mut tallest = 1;
             if !self.eat(')') {
                 loop {
                     self.skip_ws();
@@ -570,6 +647,7 @@ impl Parser<'_> {
                         args.push(Expr::Missing);
                     } else {
                         args.push(self.expr()?);
+                        tallest = tallest.max(self.height);
                     }
                     if self.eat(',') {
                         continue;
@@ -580,12 +658,24 @@ impl Parser<'_> {
                     return Err(self.err("関数のかっこが閉じていません"));
                 }
             }
+            self.height = 0;
+            self.grow(tallest)?;
+            // `.xlsx` の中での `@x` の書き方
+            if name.eq_ignore_ascii_case("_xlfn.SINGLE") && args.len() == 1 {
+                let x = args.remove(0);
+                return Ok(Expr::At(Box::new(match x {
+                    Expr::Bin(..) | Expr::Neg(_) | Expr::Plus(_) | Expr::Percent(_) => {
+                        Expr::Paren(Box::new(x))
+                    }
+                    x => x,
+                })));
+            }
             return Ok(Expr::Call(Func::from_name(&name), args));
         }
         match name.to_ascii_uppercase().as_str() {
             "TRUE" => Ok(Expr::Bool(true)),
             "FALSE" => Ok(Expr::Bool(false)),
-            _ => Ok(Expr::Err(Error::Name)),
+            _ => Ok(Expr::Name(Arc::from(name))),
         }
     }
 

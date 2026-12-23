@@ -17,8 +17,8 @@ pub struct FuncInfo {
     pub repeat: Option<(usize, usize)>,
 }
 
-/// 使える関数（名前の順）。
-pub const FUNCTIONS: &[FuncInfo] = &[
+/// `Func` の項目として持つ関数（名前の順。そのほかは [`crate::ext`]。すべては [`functions`]）。
+pub(crate) const FUNCTIONS: &[FuncInfo] = &[
     FuncInfo {
         name: "ABS",
         desc: "数値の絶対値を返します。",
@@ -239,13 +239,43 @@ pub const FUNCTIONS: &[FuncInfo] = &[
     },
 ];
 
+/// 使える関数のすべて（名前の順）。
+pub fn functions() -> &'static [&'static FuncInfo] {
+    static ALL: std::sync::OnceLock<Vec<&'static FuncInfo>> = std::sync::OnceLock::new();
+    ALL.get_or_init(|| {
+        let mut v: Vec<&'static FuncInfo> = FUNCTIONS.iter().chain(crate::ext::infos()).collect();
+        v.sort_by_key(|f| f.name);
+        v
+    })
+}
+
 impl FuncInfo {
+    /// 省けない引数の数。
+    pub fn min_args(&self) -> usize {
+        self.params
+            .iter()
+            .position(|p| p.starts_with('['))
+            .unwrap_or(self.params.len())
+    }
+
+    /// 引数の数が正しいか。
+    pub fn accepts(&self, n: usize) -> bool {
+        n >= self.min_args() && (n <= self.params.len() || (self.repeat.is_some() && n <= 255))
+    }
+
     /// 名前から（大文字・小文字を区別しない。`_xlfn.` と `CONCATENATE` も）。
     pub fn find(name: &str) -> Option<&'static FuncInfo> {
         let up = name.to_ascii_uppercase();
-        let up = up.strip_prefix("_XLFN.").unwrap_or(&up);
-        let up = if up == "CONCATENATE" { "CONCAT" } else { up };
-        FUNCTIONS.iter().find(|f| f.name == up)
+        let up = crate::parse::plain_name(&up);
+        let up = match up {
+            "CONCATENATE" => "CONCAT",
+            "DBCS" => "JIS",
+            up => up,
+        };
+        let all = functions();
+        all.binary_search_by(|f| f.name.cmp(up))
+            .ok()
+            .map(|i| all[i])
     }
 
     /// 名前が `prefix` で始まる関数（大文字・小文字を区別しない）。
@@ -254,8 +284,9 @@ impl FuncInfo {
             return Vec::new();
         }
         let up = prefix.to_ascii_uppercase();
-        FUNCTIONS
+        functions()
             .iter()
+            .copied()
             .filter(|f| f.name.starts_with(&up))
             .collect()
     }
@@ -766,9 +797,23 @@ mod tests {
     #[test]
     fn completion_and_signature() {
         let names: Vec<_> = FuncInfo::complete("co").iter().map(|f| f.name).collect();
-        assert_eq!(names, ["CONCAT", "COUNT", "COUNTIFS"]);
+        assert!(
+            names.starts_with(&["CODE", "COLUMN", "COLUMNS"]),
+            "{names:?}"
+        );
         let names: Vec<_> = FuncInfo::complete("su").iter().map(|f| f.name).collect();
-        assert_eq!(names, ["SUM", "SUMIFS"]);
+        assert_eq!(
+            names,
+            [
+                "SUBSTITUTE",
+                "SUBTOTAL",
+                "SUM",
+                "SUMIF",
+                "SUMIFS",
+                "SUMPRODUCT",
+                "SUMSQ"
+            ]
+        );
         assert!(FuncInfo::complete("").is_empty());
         assert_eq!(FuncInfo::find("concatenate").unwrap().name, "CONCAT");
         assert_eq!(FuncInfo::find("_xlfn.XLOOKUP").unwrap().name, "XLOOKUP");
@@ -789,7 +834,7 @@ mod tests {
             "SUMIFS(合計範囲, 条件範囲1, 条件1, [条件範囲2, 条件2], …)"
         );
         // 名前の順（一覧の並び）
-        assert!(FUNCTIONS.windows(2).all(|w| w[0].name < w[1].name));
+        assert!(functions().windows(2).all(|w| w[0].name < w[1].name));
     }
 
     #[test]

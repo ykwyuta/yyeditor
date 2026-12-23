@@ -76,6 +76,7 @@ fn main() {
         Workbook {
             sheets: vec![sheet],
             date_system: Default::default(),
+            names: Default::default(),
         },
     );
     let out = dir.join("out.yys");

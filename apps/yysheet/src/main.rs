@@ -3,7 +3,7 @@
 
 #[cfg(windows)]
 fn main() {
-    // yysheet [ファイル（.yys・.csv・.tsv・固定長）| ssh://接続先/パス]
+    // yysheet [ファイル（.yys・.xlsx・.csv・.tsv・固定長）| ssh://接続先/パス]
     let initial = std::env::args_os().nth(1).map(std::path::PathBuf::from);
     if let Err(e) = yy_win::run_sheet(initial, ssh()) {
         eprintln!("yysheet: {e}");

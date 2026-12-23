@@ -65,6 +65,9 @@ impl fmt::Display for Expr {
             }
             Expr::Paren(e) => write!(f, "({e})"),
             Expr::Missing => Ok(()),
+            Expr::At(e) => write!(f, "@{e}"),
+            Expr::Name(n) => f.write_str(n),
+            Expr::Opaque(t) => f.write_str(t),
         }
     }
 }
@@ -72,13 +75,7 @@ impl fmt::Display for Expr {
 impl fmt::Display for Ref {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Some(s) = &self.sheet {
-            let plain = s.chars().all(|c| c.is_alphanumeric() || c == '_')
-                && !s.chars().next().is_some_and(|c| c.is_ascii_digit());
-            if plain {
-                write!(f, "{s}!")?;
-            } else {
-                write!(f, "'{}'!", s.replace('\'', "''"))?;
-            }
+            f.write_str(&crate::sheet_prefix(s))?;
         }
         write!(f, "{}", self.area)
     }

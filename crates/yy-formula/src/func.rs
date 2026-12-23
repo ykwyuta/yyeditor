@@ -14,8 +14,8 @@ pub(crate) fn call(f: &Func, args: &[Expr], cx: &Context<'_>) -> Val {
         Func::Product => product(args, cx),
         Func::Sum => sum(args, cx),
         Func::Count => count(args, cx),
-        Func::Sumifs => ifs(args, cx, true),
-        Func::Countifs => ifs(args, cx, false),
+        Func::Sumifs => ifs(args, cx, Agg::Sum),
+        Func::Countifs => ifs(args, cx, Agg::Count),
         Func::Xlookup => xlookup(args, cx),
         Func::Concat => concat(args, cx),
         Func::Textjoin => textjoin(args, cx),
@@ -40,16 +40,22 @@ pub(crate) fn call(f: &Func, args: &[Expr], cx: &Context<'_>) -> Val {
         Func::LowValue | Func::HighValue if !args.is_empty() => Val::Err(Error::Value),
         Func::LowValue => Val::text(crate::LOW_VALUE),
         Func::HighValue => Val::text(crate::HIGH_VALUE),
+        Func::Lib(f) => f.call(args, cx),
         Func::Unknown(_) => Val::Err(Error::Name),
     }
 }
 
-fn missing(args: &[Expr], i: usize) -> bool {
+pub(crate) fn missing(args: &[Expr], i: usize) -> bool {
     matches!(args.get(i), None | Some(Expr::Missing))
 }
 
 /// 省略できる数値の引数。
-fn opt_num(args: &[Expr], i: usize, default: f64, cx: &Context<'_>) -> Result<f64, Error> {
+pub(crate) fn opt_num(
+    args: &[Expr],
+    i: usize,
+    default: f64,
+    cx: &Context<'_>,
+) -> Result<f64, Error> {
     if missing(args, i) {
         return Ok(default);
     }
@@ -57,12 +63,17 @@ fn opt_num(args: &[Expr], i: usize, default: f64, cx: &Context<'_>) -> Result<f6
 }
 
 /// 省略できる真偽値の引数。
-fn opt_bool(args: &[Expr], i: usize, default: bool, cx: &Context<'_>) -> Result<bool, Error> {
+pub(crate) fn opt_bool(
+    args: &[Expr],
+    i: usize,
+    default: bool,
+    cx: &Context<'_>,
+) -> Result<bool, Error> {
     Ok(opt_num(args, i, default as u8 as f64, cx)? != 0.0)
 }
 
 /// 引数の値を行の順（左から右、上から下）に渡す。
-fn each_cell(a: &Arg, cx: &Context<'_>, f: &mut dyn FnMut(Cell<'_>)) {
+pub(crate) fn each_cell(a: &Arg, cx: &Context<'_>, f: &mut dyn FnMut(Cell<'_>)) {
     match a {
         Arg::V(Val::Array(x)) => x.data.iter().for_each(|v| f(v.cell())),
         Arg::V(v) => f(v.cell()),
@@ -83,7 +94,7 @@ fn each_cell(a: &Arg, cx: &Context<'_>, f: &mut dyn FnMut(Cell<'_>)) {
 }
 
 /// 引数の値を順を問わずに渡す（複数列の範囲も列ごとにまとめて読む。`SUM`・`COUNT` 用）。
-fn each_cell_any_order(a: &Arg, cx: &Context<'_>, f: &mut dyn FnMut(Cell<'_>)) {
+pub(crate) fn each_cell_any_order(a: &Arg, cx: &Context<'_>, f: &mut dyn FnMut(Cell<'_>)) {
     match a {
         Arg::R(sheet, Some(area)) if area.cols() > 1 => {
             for c in area.c0..=area.c1 {
@@ -165,7 +176,11 @@ fn count(args: &[Expr], cx: &Context<'_>) -> Val {
 
 /// 引数の数値を順を問わずに渡す（`SUM` と同じ決まり: 直接書いた値は数値に変え〔文字列の数値・
 /// 真偽値も〕、範囲・配列の中は数値だけ。文字列・真偽値・空は無視し、エラーは伝える）。
-fn each_number(args: &[Expr], cx: &Context<'_>, f: &mut dyn FnMut(f64)) -> Result<(), Error> {
+pub(crate) fn each_number(
+    args: &[Expr],
+    cx: &Context<'_>,
+    f: &mut dyn FnMut(f64),
+) -> Result<(), Error> {
     for e in args {
         let a = arg(e, cx);
         match &a {
@@ -190,7 +205,7 @@ fn each_number(args: &[Expr], cx: &Context<'_>, f: &mut dyn FnMut(f64)) -> Resul
     Ok(())
 }
 
-fn numbers(args: &[Expr], cx: &Context<'_>) -> Result<Vec<f64>, Error> {
+pub(crate) fn numbers(args: &[Expr], cx: &Context<'_>) -> Result<Vec<f64>, Error> {
     let mut v = Vec::new();
     each_number(args, cx, &mut |n| v.push(n))?;
     Ok(v)
@@ -238,13 +253,13 @@ fn average(args: &[Expr], cx: &Context<'_>) -> Val {
 }
 
 /// 並べた数値の、位置 `pos`（0 始まり。小数は前後の値の間を比例で）の値。
-fn interpolate(sorted: &[f64], pos: f64) -> f64 {
+pub(crate) fn interpolate(sorted: &[f64], pos: f64) -> f64 {
     let lo = pos.floor() as usize;
     let hi = (lo + 1).min(sorted.len() - 1);
     sorted[lo] + (pos - lo as f64) * (sorted[hi] - sorted[lo])
 }
 
-fn sort_numbers(v: &mut [f64]) {
+pub(crate) fn sort_numbers(v: &mut [f64]) {
     v.sort_unstable_by(|a, b| a.total_cmp(b));
 }
 
@@ -274,10 +289,14 @@ fn percentile(args: &[Expr], cx: &Context<'_>, inc: bool) -> Val {
         Ok(k) => k,
         Err(e) => return Val::Err(e),
     };
-    let mut v = match numbers(&args[..1], cx) {
-        Ok(v) => v,
-        Err(e) => return Val::Err(e),
-    };
+    match numbers(&args[..1], cx) {
+        Ok(v) => percentile_of(v, k, inc),
+        Err(e) => Val::Err(e),
+    }
+}
+
+/// 数値の並びの、率 `k` の百分位数。
+pub(crate) fn percentile_of(mut v: Vec<f64>, k: f64, inc: bool) -> Val {
     if v.is_empty() {
         return Val::Err(Error::Num);
     }
@@ -301,7 +320,7 @@ fn percentile(args: &[Expr], cx: &Context<'_>, inc: bool) -> Val {
 // ---- ROUNDUP・ROUNDDOWN ----------------------------------------------------------------
 
 /// 有効数字 15 桁に丸める（`0.1*3` = `0.30000000000000004` を 0.3 と見る。Excel と同じ精度）。
-fn snap15(x: f64) -> f64 {
+pub(crate) fn snap15(x: f64) -> f64 {
     format!("{x:.14e}").parse().unwrap_or(x)
 }
 
@@ -316,25 +335,24 @@ fn round(args: &[Expr], cx: &Context<'_>, mode: Rounding) -> Val {
         Err(e) => return Val::Err(e),
     };
     map(&eval(&args[0], cx), &|v| match num(v, cx.sys) {
-        Ok(x) => {
-            let scale = 10f64.powi(digits.abs());
-            let y = if digits >= 0 { x * scale } else { x / scale };
-            let y = snap15(y.abs());
-            let r = match mode {
-                Rounding::HalfUp => y.round(),
-                Rounding::Up => y.ceil(),
-                Rounding::Down => y.floor(),
-            };
-            let r = if digits >= 0 { r / scale } else { r * scale };
-            let r = r.copysign(x);
-            if r.is_finite() {
-                Val::Num(if r == 0.0 { 0.0 } else { r })
-            } else {
-                Val::Err(Error::Num)
-            }
-        }
+        Ok(x) => crate::eval::finite(round_to(x, digits, mode)),
         Err(e) => Val::Err(e),
     })
+}
+
+/// 桁数 `digits` に丸める。
+pub(crate) fn round_to(x: f64, digits: i32, mode: Rounding) -> f64 {
+    let scale = 10f64.powi(digits.abs());
+    let y = if digits >= 0 { x * scale } else { x / scale };
+    let y = snap15(y.abs());
+    let r = match mode {
+        Rounding::HalfUp => y.round(),
+        Rounding::Up => y.ceil(),
+        Rounding::Down => y.floor(),
+    };
+    let r = if digits >= 0 { r / scale } else { r * scale };
+    let r = r.copysign(x);
+    if r == 0.0 { 0.0 } else { r }
 }
 
 /// `MOD(数値, 除数)`: 余り（符号は除数と同じ。`MOD(-3,2)` = 1）。除数が 0 なら `#DIV/0!`。商は有効数字
@@ -430,7 +448,7 @@ fn cbl_move(args: &[Expr], cx: &Context<'_>) -> Val {
 // ---- IF --------------------------------------------------------------------------------
 
 /// 条件の真偽（数値は 0 以外が真、文字列は `TRUE`・`FALSE` だけ、空は偽）。
-fn truth(v: &Val) -> Result<bool, Error> {
+pub(crate) fn truth(v: &Val) -> Result<bool, Error> {
     match v.cell() {
         Cell::Empty => Ok(false),
         Cell::Num(n) => Ok(n != 0.0),
@@ -451,47 +469,48 @@ fn and_or(args: &[Expr], cx: &Context<'_>, all: bool) -> Val {
     }
     let mut seen = false;
     let mut result = all;
+    let r = and_or_values(args, cx, &mut |b| {
+        seen = true;
+        if all { result &= b } else { result |= b }
+    });
+    match r {
+        Err(e) => Val::Err(e),
+        Ok(()) if seen => Val::Bool(result),
+        Ok(()) => Val::Err(Error::Value),
+    }
+}
+
+/// `AND`・`OR`・`XOR` の引数の真偽値を順に渡す。
+pub(crate) fn and_or_values(
+    args: &[Expr],
+    cx: &Context<'_>,
+    f: &mut dyn FnMut(bool),
+) -> Result<(), Error> {
     for e in args {
         let a = arg(e, cx);
         match &a {
             Arg::V(v) if !matches!(v, Val::Array(_)) => {
-                if matches!(v, Val::Empty) {
-                    continue;
-                }
-                match truth(v) {
-                    Ok(b) => {
-                        seen = true;
-                        if all { result &= b } else { result |= b }
-                    }
-                    Err(e) => return Val::Err(e),
+                if !matches!(v, Val::Empty) {
+                    f(truth(v)?);
                 }
             }
             _ => {
                 let mut err = None;
-                each_cell_any_order(&a, cx, &mut |c| {
-                    let b = match c {
-                        Cell::Num(n) => n != 0.0,
-                        Cell::Bool(b) => b,
-                        Cell::Err(e) => {
-                            err.get_or_insert(e);
-                            return;
-                        }
-                        _ => return,
-                    };
-                    seen = true;
-                    if all { result &= b } else { result |= b }
+                each_cell_any_order(&a, cx, &mut |c| match c {
+                    Cell::Num(n) => f(n != 0.0),
+                    Cell::Bool(b) => f(b),
+                    Cell::Err(e) => {
+                        err.get_or_insert(e);
+                    }
+                    _ => {}
                 });
                 if let Some(e) = err {
-                    return Val::Err(e);
+                    return Err(e);
                 }
             }
         }
     }
-    if seen {
-        Val::Bool(result)
-    } else {
-        Val::Err(Error::Value)
-    }
+    Ok(())
 }
 
 /// `IFS(条件1, 値1, [条件2, 値2], …)`: 最初に真になった条件の値を返す（後ろの条件・値は計算しない）。
@@ -582,25 +601,15 @@ fn row(args: &[Expr], cx: &Context<'_>) -> Val {
     match args {
         [] | [Expr::Missing] => Val::Num(here() as f64),
         [e] => {
-            let mut e = e;
-            while let Expr::Paren(x) = e {
-                e = x;
-            }
-            let Expr::Ref(r) = e else {
-                return match eval(e, cx) {
-                    Val::Err(x) => Val::Err(x),
-                    _ => Val::Err(Error::Value),
-                };
-            };
-            let sheet = match &r.sheet {
-                None => cx.sheet,
-                Some(name) => match cx.grid.sheet(name) {
-                    Some(s) => s,
-                    None => return Val::Err(Error::Ref),
-                },
-            };
-            let Some(mut area) = crate::offset_area(&r.area, cx.offset) else {
-                return Val::Err(Error::Ref);
+            let (sheet, mut area) = match crate::eval::reference(e, cx) {
+                Some(Ok(r)) => r,
+                Some(Err(x)) => return Val::Err(x),
+                None => {
+                    return match eval(e, cx) {
+                        Val::Err(x) => Val::Err(x),
+                        _ => Val::Err(Error::Value),
+                    };
+                }
             };
             if area.r1 == u64::MAX {
                 // 列全体（`A:A`）は使っている行まで
@@ -751,14 +760,14 @@ fn product(args: &[Expr], cx: &Context<'_>) -> Val {
 // ---- SUMIFS・COUNTIFS ------------------------------------------------------------------
 
 /// 範囲の引数（列全体の参照は、関わるシートの使っている行のうち最も多い行数に揃える）。
-enum Range {
+pub(crate) enum Range {
     Area(usize, Area),
     Values(Arc<Array>),
     Scalar(Val),
 }
 
 impl Range {
-    fn shape(&self) -> (u64, u64) {
+    pub(crate) fn shape(&self) -> (u64, u64) {
         match self {
             Range::Area(_, a) => (a.rows(), a.cols() as u64),
             Range::Values(a) => (a.rows as u64, a.cols as u64),
@@ -767,7 +776,7 @@ impl Range {
     }
 
     /// セルを（位置〔行優先〕, 値）で渡す。
-    fn each(&self, cx: &Context<'_>, f: &mut dyn FnMut(usize, Cell<'_>)) {
+    pub(crate) fn each(&self, cx: &Context<'_>, f: &mut dyn FnMut(usize, Cell<'_>)) {
         match self {
             Range::Area(sheet, a) => {
                 let cols = a.cols() as usize;
@@ -783,7 +792,7 @@ impl Range {
     }
 
     /// 位置の値。
-    fn at(&self, cx: &Context<'_>, i: usize) -> Val {
+    pub(crate) fn at(&self, cx: &Context<'_>, i: usize) -> Val {
         match self {
             Range::Area(sheet, a) => {
                 let cols = a.cols() as usize;
@@ -797,22 +806,14 @@ impl Range {
 }
 
 /// 範囲の引数をまとめて解決する（列全体の参照の行数を揃える）。
-fn ranges(exprs: &[&Expr], cx: &Context<'_>) -> Result<Vec<Range>, Error> {
+pub(crate) fn ranges(exprs: &[&Expr], cx: &Context<'_>) -> Result<Vec<Range>, Error> {
     let mut resolved = Vec::new();
     let mut whole_rows = 0u64;
     let mut whole_cols = 0u32;
     for e in exprs {
-        let e: &Expr = match e {
-            Expr::Paren(x) => x,
-            e => e,
-        };
-        match e {
-            Expr::Ref(r) => {
-                let sheet = match &r.sheet {
-                    None => cx.sheet,
-                    Some(n) => cx.grid.sheet(n).ok_or(Error::Ref)?,
-                };
-                let area = crate::offset_area(&r.area, cx.offset).ok_or(Error::Ref)?;
+        match crate::eval::reference(e, cx) {
+            Some(r) => {
+                let (sheet, area) = r?;
                 let (rows, cols) = cx.grid.used(sheet);
                 if area.r1 == u64::MAX {
                     whole_rows = whole_rows.max(rows);
@@ -822,7 +823,7 @@ fn ranges(exprs: &[&Expr], cx: &Context<'_>) -> Result<Vec<Range>, Error> {
                 }
                 resolved.push(Ok((sheet, area)));
             }
-            e => resolved.push(Err(eval(e, cx))),
+            None => resolved.push(Err(eval(e, cx))),
         }
     }
     Ok(resolved
@@ -843,7 +844,18 @@ fn ranges(exprs: &[&Expr], cx: &Context<'_>) -> Result<Vec<Range>, Error> {
         .collect())
 }
 
-fn ifs(args: &[Expr], cx: &Context<'_>, sum: bool) -> Val {
+/// 条件に合うセルのまとめ方（`SUMIFS`・`COUNTIFS`・`AVERAGEIFS`・`MAXIFS`・`MINIFS`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Agg {
+    Sum,
+    Count,
+    Average,
+    Max,
+    Min,
+}
+
+pub(crate) fn ifs(args: &[Expr], cx: &Context<'_>, agg: Agg) -> Val {
+    let sum = agg != Agg::Count;
     let first = sum as usize;
     if args.len() < first + 2 || (args.len() - first) % 2 != 0 {
         return Val::Err(Error::Value);
@@ -865,6 +877,10 @@ fn ifs(args: &[Expr], cx: &Context<'_>, sum: bool) -> Val {
     if rs.iter().any(|r| r.shape() != shape) {
         return Val::Err(Error::Value);
     }
+    // 位置ごとの印（1 ビット）を置ける大きさまで（`A1:XFD1048576` のような範囲は扱わない）
+    if shape.0.saturating_mul(shape.1) > 2_000_000_000 {
+        return Val::Err(Error::Num);
+    }
     let (sum_range, crit_ranges) = if sum {
         (Some(&rs[0]), &rs[1..])
     } else {
@@ -872,7 +888,9 @@ fn ifs(args: &[Expr], cx: &Context<'_>, sum: bool) -> Val {
     };
     // 条件が配列なら要素ごとの結果（スピル）
     let one = |crits: &[Cell<'_>]| -> Val {
-        if let Some(v) = batched(cx, sum_range, crit_ranges, crits) {
+        if matches!(agg, Agg::Sum | Agg::Count)
+            && let Some(v) = batched(cx, sum_range, crit_ranges, crits)
+        {
             return v;
         }
         let n = (shape.0 * shape.1) as usize;
@@ -890,11 +908,21 @@ fn ifs(args: &[Expr], cx: &Context<'_>, sum: bool) -> Val {
             None => Val::Num((0..n).filter(|&i| on(i)).count() as f64),
             Some(s) => {
                 let mut total = 0.0;
+                let mut count = 0u64;
+                let mut best: Option<f64> = None;
                 let mut err = None;
                 s.each(cx, &mut |i, v| {
                     if on(i) {
                         match v {
-                            Cell::Num(x) => total += x,
+                            Cell::Num(x) => {
+                                total += x;
+                                count += 1;
+                                best = Some(match best {
+                                    None => x,
+                                    Some(b) if agg == Agg::Min => b.min(x),
+                                    Some(b) => b.max(x),
+                                });
+                            }
                             Cell::Err(e) if err.is_none() => err = Some(e),
                             _ => {}
                         }
@@ -902,7 +930,12 @@ fn ifs(args: &[Expr], cx: &Context<'_>, sum: bool) -> Val {
                 });
                 match err {
                     Some(e) => Val::Err(e),
-                    None => Val::Num(total),
+                    None => match agg {
+                        Agg::Average if count == 0 => Val::Err(Error::Div0),
+                        Agg::Average => Val::Num(total / count as f64),
+                        Agg::Max | Agg::Min => Val::Num(best.unwrap_or(0.0)),
+                        _ => Val::Num(total),
+                    },
                 }
             }
         }
@@ -1080,7 +1113,7 @@ fn xlookup(args: &[Expr], cx: &Context<'_>) -> Val {
 }
 
 /// 完全一致か（ワイルドカードのときは文字列をパターンで比べる）。
-fn exact(key: Cell<'_>, v: Cell<'_>, wildcard: bool) -> bool {
+pub(crate) fn exact(key: Cell<'_>, v: Cell<'_>, wildcard: bool) -> bool {
     match (key, v) {
         (Cell::Text(k), Cell::Text(s)) if wildcard => wildcard_match(k, s),
         (Cell::Text(k), Cell::Text(s)) => eq_text(k, s),
@@ -1101,7 +1134,7 @@ fn same_kind_cmp(v: Cell<'_>, key: Cell<'_>) -> Option<Ordering> {
     }
 }
 
-fn linear_search(
+pub(crate) fn linear_search(
     look: &Range,
     cx: &Context<'_>,
     key: Cell<'_>,
@@ -1157,7 +1190,7 @@ fn linear_search(
     hit.or(best.map(|b| b.0))
 }
 
-fn binary_search(
+pub(crate) fn binary_search(
     look: &Range,
     cx: &Context<'_>,
     n: usize,
@@ -1196,7 +1229,7 @@ fn binary_search(
 
 // ---- 文字列 ------------------------------------------------------------------------
 
-const MAX_TEXT: usize = 32_767;
+pub(crate) const MAX_TEXT: usize = 32_767;
 
 fn concat(args: &[Expr], cx: &Context<'_>) -> Val {
     let mut out = String::new();
@@ -1276,7 +1309,7 @@ fn textjoin(args: &[Expr], cx: &Context<'_>) -> Val {
 }
 
 /// 区切りの引数（文字列か、文字列の配列）。
-fn delimiters(a: &Arg, cx: &Context<'_>) -> Result<Vec<String>, Error> {
+pub(crate) fn delimiters(a: &Arg, cx: &Context<'_>) -> Result<Vec<String>, Error> {
     let mut out = Vec::new();
     let mut err = None;
     each_cell(a, cx, &mut |c| match text(c) {

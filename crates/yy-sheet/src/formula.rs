@@ -25,15 +25,123 @@ pub struct Formula {
     /// 入力した文字列（`=` から）
     pub text: Arc<str>,
     pub expr: Arc<Expr>,
+    /// 計算できない式（`.xlsx` にあった未対応の関数・構造化参照など）の、保存されていた値。再計算では
+    /// 式を評価せず、この値をそのまま結果にする。
+    pub kept: Option<Arc<Kept>>,
+}
+
+/// 保存されていた値（行優先。ふつうは 1 つ、スピルした式は範囲の分）。
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Kept {
+    pub rows: u32,
+    pub cols: u32,
+    pub values: Vec<Value>,
+    /// 配列の式（`{=…}`・スピルする式）だった（書き戻すときに使う）
+    pub array: bool,
+}
+
+impl Kept {
+    pub fn one(v: Value) -> Kept {
+        Kept {
+            rows: 1,
+            cols: 1,
+            values: vec![v],
+            array: false,
+        }
+    }
+
+    fn to_val(&self) -> Val {
+        if self.values.len() == 1
+            || self.values.len() as u64 != u64::from(self.rows) * u64::from(self.cols)
+        {
+            return self.values.first().map(to_val).unwrap_or_default();
+        }
+        Val::Array(Arc::new(yy_formula::Array::new(
+            self.rows as usize,
+            self.cols as usize,
+            self.values.iter().map(to_val).collect(),
+        )))
+    }
+}
+
+/// 定義された名前（`.xlsx` から読んだもの。式の中で使える）。
+#[derive(Clone, Debug)]
+pub struct Name {
+    pub name: Arc<str>,
+    pub formula: Formula,
+    /// 名前の一覧に出さない印（書き戻すときに使う）
+    pub hidden: bool,
+}
+
+impl Name {
+    /// 計算に使えるか（名前の中の名前・相対参照・未対応の関数を含まない）。
+    pub fn usable(&self) -> bool {
+        fn fixed(e: &Expr) -> bool {
+            match e {
+                Expr::Ref(r) => {
+                    let a = &r.area;
+                    match a.kind {
+                        yy_formula::AreaKind::Cols => a.abs[1] && a.abs[3],
+                        yy_formula::AreaKind::Rows => a.abs[0] && a.abs[2],
+                        _ => a.abs == [true; 4],
+                    }
+                }
+                Expr::Neg(x) | Expr::Plus(x) | Expr::Percent(x) | Expr::Paren(x) | Expr::At(x) => {
+                    fixed(x)
+                }
+                Expr::Bin(_, l, r) => fixed(l) && fixed(r),
+                Expr::Call(_, args) => args.iter().all(fixed),
+                _ => true,
+            }
+        }
+        yy_formula::evaluable(&self.formula.expr, &|_| false) && fixed(&self.formula.expr)
+    }
+}
+
+/// `sheet` の式から見える名前（シートの名前が、ブックの名前に優先する）。
+pub fn find_name<'a>(book: &'a Workbook, sheet: usize, name: &str) -> Option<&'a Name> {
+    let hit = |list: &'a [Name]| list.iter().find(|n| yy_formula::eq_text(&n.name, name));
+    hit(&book.sheets[sheet].names).or_else(|| hit(&book.names))
 }
 
 impl Formula {
+    /// 解釈できない式も文字列のまま持つ（ファイルを読むとき）。
+    pub fn parse_kept(text: &str) -> Formula {
+        Formula::from_expr(yy_formula::parse_kept(text))
+    }
+
+    pub fn from_expr(expr: Expr) -> Formula {
+        Formula {
+            text: Arc::from(yy_formula::formula_text(&expr).as_str()),
+            expr: Arc::new(expr),
+            kept: None,
+        }
+    }
+
+    /// `シート!範囲` の式。
+    pub fn reference(sheet: &Arc<str>, area: yy_formula::Area) -> Formula {
+        Formula::from_expr(Expr::Ref(yy_formula::Ref {
+            sheet: Some(sheet.clone()),
+            area,
+        }))
+    }
+
+    /// 行・列の挿入と削除に参照を合わせる。
+    pub(crate) fn adjust(&mut self, edit: Edit, hits: &dyn Fn(Option<&str>) -> bool) {
+        let mut e = (*self.expr).clone();
+        if yy_formula::adjust(&mut e, edit, hits) {
+            self.text = Arc::from(yy_formula::formula_text(&e).as_str());
+            self.expr = Arc::new(e);
+        }
+    }
+
     /// 解析する。
     pub fn parse(text: &str) -> Result<Formula, String> {
         let expr = yy_formula::parse(text).map_err(|e| e.to_string())?;
         Ok(Formula {
             text: Arc::from(yy_formula::formula_text(&expr).as_str()),
             expr: Arc::new(expr),
+            kept: None,
         })
     }
 }
@@ -222,13 +330,17 @@ pub fn adjust_refs(book: &mut Workbook, sheet: usize, edit: Edit) {
             None => i == sheet,
             Some(n) => yy_formula::eq_text(n, &name),
         };
-        let fix = |f: &mut Formula| {
-            let mut e = (*f.expr).clone();
-            if yy_formula::adjust(&mut e, edit, &hits) {
-                f.text = Arc::from(yy_formula::formula_text(&e).as_str());
-                f.expr = Arc::new(e);
-            }
-        };
+        let fix = |f: &mut Formula| f.adjust(edit, &hits);
+        if !s.names.is_empty() {
+            Arc::make_mut(&mut s.names)
+                .iter_mut()
+                .for_each(|n| fix(&mut n.formula));
+        }
+        if !s.charts.is_empty() {
+            Arc::make_mut(&mut s.charts)
+                .iter_mut()
+                .for_each(|c| c.adjust(edit, &hits));
+        }
         if !s.formulas.cells.is_empty() {
             Arc::make_mut(&mut s.formulas.cells)
                 .values_mut()
@@ -239,6 +351,12 @@ pub fn adjust_refs(book: &mut Workbook, sheet: usize, edit: Edit) {
                 .iter_mut()
                 .for_each(|sh| fix(&mut sh.formula));
         }
+    }
+    if !book.names.is_empty() {
+        let hits = |r: Option<&str>| r.is_some_and(|n| yy_formula::eq_text(n, &name));
+        Arc::make_mut(&mut book.names)
+            .iter_mut()
+            .for_each(|n| n.formula.adjust(edit, &hits));
     }
 }
 
@@ -371,8 +489,10 @@ impl BookGrid<'_> {
                 row = end;
             }
         }
+        // 使っている範囲の外は空（`A2:A1048576` のような大きな範囲を 1 セルずつ調べない）
+        let used = self.used(sheet).0.clamp(row, rows.end.max(row));
         // 表の外: 自由なセル（疎）と結果
-        for r in row..rows.end {
+        for r in row..used {
             match res.get(&r) {
                 Some(v) => f(r, to_val(v).cell()),
                 None => match s.cells.get(&(r, col)) {
@@ -380,6 +500,9 @@ impl BookGrid<'_> {
                     None => f(r, Cell::Empty),
                 },
             }
+        }
+        for r in used..rows.end {
+            f(r, Cell::Empty);
         }
     }
 
@@ -499,6 +622,22 @@ impl Grid for BookGrid<'_> {
         Some(ix)
     }
 
+    fn name(&self, sheet: usize, name: &str) -> Option<Arc<Expr>> {
+        find_name(self.book, sheet, name)
+            .filter(|n| n.usable())
+            .map(|n| n.formula.expr.clone())
+    }
+
+    fn is_subtotal(&self, sheet: usize, row: u64, col: u32) -> bool {
+        let f = &self.book.sheets[sheet].formulas;
+        match f.cells.get(&(row, col)) {
+            Some(x) => yy_formula::has_subtotal(&x.expr),
+            None => f
+                .shared_at(row, col)
+                .is_some_and(|i| yy_formula::has_subtotal(&f.shared[i].formula.expr)),
+        }
+    }
+
     fn sheet(&self, name: &str) -> Option<usize> {
         self.book
             .sheets
@@ -579,8 +718,19 @@ impl Grid for BookGrid<'_> {
 }
 
 /// 式の参照する範囲（シートの番号・範囲）。
-fn refs(e: &Expr, sheet: usize, book: &Workbook, out: &mut Vec<(usize, yy_formula::Area)>) {
+pub(crate) fn refs(
+    e: &Expr,
+    sheet: usize,
+    book: &Workbook,
+    out: &mut Vec<(usize, yy_formula::Area)>,
+) {
     match e {
+        // 使える名前は、ほかの名前を含まない（1 段で終わる）
+        Expr::Name(n) => {
+            if let Some(n) = find_name(book, sheet, n).filter(|n| n.usable()) {
+                refs(&n.formula.expr, sheet, book, out);
+            }
+        }
         Expr::Ref(r) => {
             let s = match &r.sheet {
                 None => Some(sheet),
@@ -593,7 +743,7 @@ fn refs(e: &Expr, sheet: usize, book: &Workbook, out: &mut Vec<(usize, yy_formul
                 out.push((s, r.area));
             }
         }
-        Expr::Neg(x) | Expr::Plus(x) | Expr::Percent(x) | Expr::Paren(x) => {
+        Expr::Neg(x) | Expr::Plus(x) | Expr::Percent(x) | Expr::Paren(x) | Expr::At(x) => {
             refs(x, sheet, book, out)
         }
         Expr::Bin(_, l, r) => {
@@ -638,7 +788,9 @@ fn move_target(e: &Expr, sheet: usize, book: &Workbook) -> Option<(usize, yy_for
 /// 式が `CBL.MOVE` を含むか。
 pub(crate) fn contains_move(e: &Expr) -> bool {
     match e {
-        Expr::Neg(x) | Expr::Plus(x) | Expr::Percent(x) | Expr::Paren(x) => contains_move(x),
+        Expr::Neg(x) | Expr::Plus(x) | Expr::Percent(x) | Expr::Paren(x) | Expr::At(x) => {
+            contains_move(x)
+        }
         Expr::Bin(_, l, r) => contains_move(l) || contains_move(r),
         Expr::Call(yy_formula::Func::CblMove, _) => true,
         Expr::Call(_, args) => args.iter().any(contains_move),
@@ -666,6 +818,8 @@ struct Node {
     shared: Option<(usize, u64)>,
     /// `=CBL.MOVE(…)` の式なら受け取り範囲（シートの番号・範囲。値は式のセルでなくここに置く）
     target: Option<(usize, yy_formula::Area)>,
+    /// 計算しない式の値
+    kept: Option<Arc<Kept>>,
 }
 
 impl Node {
@@ -673,6 +827,80 @@ impl Node {
         let rows = self.shared.map_or(1, |s| s.1);
         rect(self.row, self.col, (rows, 1))
     }
+}
+
+/// 1 つずつの式に分ける共有式の行数の合計の上限。
+const EXPAND_MAX: u64 = 300_000;
+
+/// 循環に入っている共有式を 1 つずつの式に分ける。分けたら `true`。
+fn expand_cyclic(
+    book: &mut Workbook,
+    list: &[Node],
+    users: &[Vec<usize>],
+    cyclic: &[bool],
+) -> bool {
+    if !cyclic
+        .iter()
+        .zip(list)
+        .any(|(c, n)| *c && n.shared.is_some())
+    {
+        return false;
+    }
+    // 循環の後ろにつながるだけの式を外す（使う側のない式から順に）
+    let mut left = cyclic.to_vec();
+    let mut outs: Vec<usize> = users
+        .iter()
+        .map(|u| u.iter().filter(|&&j| cyclic[j]).count())
+        .collect();
+    let mut makers: Vec<Vec<usize>> = vec![Vec::new(); list.len()];
+    for (j, us) in users.iter().enumerate() {
+        for &i in us {
+            makers[i].push(j);
+        }
+    }
+    let mut stack: Vec<usize> = (0..list.len())
+        .filter(|&i| left[i] && outs[i] == 0)
+        .collect();
+    while let Some(i) = stack.pop() {
+        left[i] = false;
+        for &j in &makers[i] {
+            if left[j] {
+                outs[j] -= 1;
+                if outs[j] == 0 {
+                    stack.push(j);
+                }
+            }
+        }
+    }
+    let picks: Vec<(usize, usize, u64)> = list
+        .iter()
+        .zip(&left)
+        .filter(|(_, l)| **l)
+        .filter_map(|(n, _)| n.shared.map(|(k, rows)| (n.sheet, k, rows)))
+        .collect();
+    if picks.is_empty() || picks.iter().map(|p| p.2).sum::<u64>() > EXPAND_MAX {
+        return false;
+    }
+    for (si, s) in book.sheets.iter_mut().enumerate() {
+        let gone: Vec<usize> = picks.iter().filter(|p| p.0 == si).map(|p| p.1).collect();
+        if gone.is_empty() {
+            continue;
+        }
+        let f = &mut s.formulas;
+        let cells = Arc::make_mut(&mut f.cells);
+        let mut kept = Vec::new();
+        for (k, sh) in f.shared.iter().enumerate() {
+            if gone.contains(&k) {
+                for r in sh.r0..=sh.r1 {
+                    cells.insert((r, sh.col), sh.formula_at(r));
+                }
+            } else {
+                kept.push(sh.clone());
+            }
+        }
+        f.shared = Arc::new(kept);
+    }
+    true
 }
 
 /// 式を計算し直す。前回から変わったセルに関わる式（と、それに依存する式）だけを、依存の順に計算する。
@@ -723,6 +951,7 @@ pub fn recalc(book: &mut Workbook, ctx: &Context) {
                 expr: f.expr.clone(),
                 shared: None,
                 target: move_target(&f.expr, si, book),
+                kept: f.kept.clone(),
             });
         }
         for (k, sh) in s.formulas.shared.iter().enumerate() {
@@ -734,6 +963,7 @@ pub fn recalc(book: &mut Workbook, ctx: &Context) {
                 expr: sh.formula.expr.clone(),
                 shared: Some((k, sh.rows())),
                 target: None,
+                kept: None,
             });
         }
     }
@@ -744,7 +974,9 @@ pub fn recalc(book: &mut Workbook, ctx: &Context) {
     let mut ref_lists: Vec<Vec<(usize, yy_formula::Area)>> = Vec::with_capacity(n);
     for (i, node) in list.iter().enumerate() {
         let mut rs = Vec::new();
-        refs(&node.expr, node.sheet, book, &mut rs);
+        if node.kept.is_none() {
+            refs(&node.expr, node.sheet, book, &mut rs);
+        }
         if let Some((_, rows)) = node.shared {
             for r in rs.iter_mut() {
                 r.1 = yy_formula::spread(&r.1, rows);
@@ -822,7 +1054,9 @@ pub fn recalc(book: &mut Workbook, ctx: &Context) {
                 // 受け取り範囲に値・式を入れた・消した
                 || node.target.is_some_and(|(ts, t)| touched(ts, &t))
                 // まだ結果のない式（新しく入れた式）
-                || fresh;
+                || fresh
+                // 計算のたびに変わる関数（`NOW`・`RAND` など）
+                || (node.kept.is_none() && yy_formula::is_volatile(&node.expr));
         }
         let mut stack: Vec<usize> = (0..n).filter(|&i| dirty[i]).collect();
         while let Some(i) = stack.pop() {
@@ -855,6 +1089,10 @@ pub fn recalc(book: &mut Workbook, ctx: &Context) {
     let mut cyclic = vec![true; n];
     for &i in &order {
         cyclic[i] = false;
+    }
+    // 共有式どうしの循環（残高の列など、行ごとに見れば循環しないもの）は、1 つずつの式に分けて計算し直す
+    if expand_cyclic(book, &list, &users, &cyclic) {
+        return recalc(book, ctx);
     }
     // 計算し直す式の前回の結果を消す（ほかの式の結果は残す）
     let mut results: Vec<BTreeMap<(u32, u64), Value>> = Vec::with_capacity(book.sheets.len());
@@ -928,6 +1166,7 @@ pub fn recalc(book: &mut Workbook, ctx: &Context) {
         }
     }
     let sys = book.date_system;
+    let now = ctx.now();
     let cache = yy_formula::Cache::default();
     // 結果をセルの項目の型に合わせる（固定長。15 章 6.5）
     let fit = |si: usize, r: u64, c: u32, v: Val| -> Val {
@@ -973,6 +1212,9 @@ pub fn recalc(book: &mut Workbook, ctx: &Context) {
                     cache: Some(&cache),
                     offset: 0,
                     row: r,
+                    col: c,
+                    now,
+                    in_name: false,
                 };
                 results_column(ctx, |push| {
                     yy_formula::eval_rows(&node.expr, &cx, rows, &mut |i, v| {
@@ -1009,17 +1251,24 @@ pub fn recalc(book: &mut Workbook, ctx: &Context) {
                 results[si].insert((c, r), Value::Error(e));
                 continue;
             }
-            yy_formula::eval(
-                &node.expr,
-                &yy_formula::Context {
-                    grid: &grid,
-                    sheet: si,
-                    sys,
-                    cache: Some(&cache),
-                    offset: 0,
-                    row: r,
-                },
-            )
+            if let Some(k) = &node.kept {
+                k.to_val()
+            } else {
+                yy_formula::eval(
+                    &node.expr,
+                    &yy_formula::Context {
+                        grid: &grid,
+                        sheet: si,
+                        sys,
+                        cache: Some(&cache),
+                        offset: 0,
+                        row: r,
+                        col: c,
+                        now,
+                        in_name: false,
+                    },
+                )
+            }
         };
         if let Some((ts, t)) = node.target {
             let Val::Array(a) = v else {
@@ -1180,6 +1429,152 @@ mod tests {
         formula(&mut d, 5, 0, "=A7+1");
         formula(&mut d, 6, 0, "=A6");
         assert_eq!(val(&d, 5, 0), Value::Error(CellError::Calc));
+    }
+
+    fn name(n: &str, f: &str) -> Name {
+        Name {
+            name: n.into(),
+            formula: Formula::parse_kept(f),
+            hidden: false,
+        }
+    }
+
+    #[test]
+    fn defined_names_drive_recalculation() {
+        let mut d = Document::with_book(Context::for_tests(), Workbook::default());
+        d.edit(|b, _| {
+            b.names = Arc::new(vec![
+                name("税率", "=Sheet1!$A$1"),
+                name("一覧", "=Sheet1!$A$1:$A$3"),
+                name("相対", "=Sheet1!A1"),
+            ]);
+            b.sheets[0].names = Arc::new(vec![name("税率", "=Sheet1!$A$2")]);
+            Ok(())
+        })
+        .unwrap();
+        put(&mut d, 0, 0, 1.0.into());
+        put(&mut d, 1, 0, 2.0.into());
+        formula(&mut d, 0, 1, "=税率*10");
+        formula(&mut d, 1, 1, "=SUM(一覧)");
+        formula(&mut d, 2, 1, "=相対");
+        // シートの名前が優先
+        assert_eq!(val(&d, 0, 1), 20.0.into());
+        assert_eq!(val(&d, 1, 1), 3.0.into());
+        assert_eq!(val(&d, 2, 1), Value::Error(CellError::Name));
+        put(&mut d, 1, 0, 5.0.into());
+        assert_eq!(val(&d, 0, 1), 50.0.into());
+        assert_eq!(val(&d, 1, 1), 6.0.into());
+        // 行の挿入で名前の範囲も動く
+        d.edit(|b, ctx| b.edit_rows_cols(ctx, 0, Edit::InsertRows(0, 1)))
+            .unwrap();
+        assert_eq!(&*d.book.names[1].formula.text, "=Sheet1!$A$2:$A$4");
+        assert_eq!(val(&d, 2, 1), 6.0.into());
+    }
+
+    #[test]
+    fn keeps_values_of_unsupported_formulas() {
+        let mut d = Document::with_book(Context::for_tests(), Workbook::default());
+        put(&mut d, 0, 0, 1.0.into());
+        d.edit(|b, _| {
+            let f = &mut b.sheets[0].formulas;
+            let cells = Arc::make_mut(&mut f.cells);
+            let mut one = Formula::parse_kept("=OFFSET(A1,0,0)*7");
+            one.kept = Some(Arc::new(Kept::one(42.0.into())));
+            cells.insert((0, 1), one);
+            let mut two = Formula::parse_kept("=表1[#All]");
+            two.kept = Some(Arc::new(Kept {
+                rows: 2,
+                cols: 1,
+                values: vec!["a".into(), "b".into()],
+                array: true,
+            }));
+            cells.insert((0, 3), two);
+            Ok(())
+        })
+        .unwrap();
+        formula(&mut d, 0, 2, "=B1+1");
+        assert_eq!(val(&d, 0, 1), 42.0.into());
+        assert_eq!(val(&d, 0, 2), 43.0.into());
+        assert_eq!(val(&d, 1, 3), "b".into());
+        // 参照するセルを変えても、保存されていた値のまま
+        put(&mut d, 0, 0, 9.0.into());
+        assert_eq!(val(&d, 0, 1), 42.0.into());
+        // 行を挿入すると参照は動き、値は残る
+        d.edit(|b, ctx| b.edit_rows_cols(ctx, 0, Edit::InsertRows(0, 1)))
+            .unwrap();
+        assert_eq!(
+            &*d.book.sheets[0].formula_at(1, 1).unwrap().text,
+            "=OFFSET(A2,0,0)*7"
+        );
+        assert_eq!(val(&d, 1, 1), 42.0.into());
+        assert_eq!(val(&d, 2, 3), "b".into());
+        // 入力し直せば、ふつうの（未対応の）式になる
+        formula(&mut d, 1, 1, "=OFFSET(A2,0,0)");
+        assert_eq!(val(&d, 1, 1), Value::Error(CellError::Name));
+    }
+
+    #[test]
+    fn volatile_formulas_follow_the_clock() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static DAY: AtomicU32 = AtomicU32::new(7);
+        let ctx = Context::for_tests();
+        ctx.set_clock(|| yy_numfmt::DateTime {
+            year: 2026,
+            month: 10,
+            day: DAY.load(Ordering::SeqCst),
+            ..Default::default()
+        });
+        let mut d = Document::with_book(ctx, Workbook::default());
+        formula(&mut d, 0, 0, "=TODAY()");
+        formula(&mut d, 0, 1, "=A1+1");
+        assert_eq!(val(&d, 0, 1), 46303.0.into());
+        DAY.store(8, Ordering::SeqCst);
+        put(&mut d, 5, 5, 1.0.into());
+        assert_eq!(val(&d, 0, 1), 46304.0.into());
+    }
+
+    #[test]
+    fn mutually_dependent_columns_are_split() {
+        // B = 前の行の C + A、C = B * 1（列どうしは互いに参照するが、行ごとには循環しない）
+        let ctx = Context::for_tests();
+        let mut b = Workbook::default();
+        for r in 0..100 {
+            b.sheets[0].set(&ctx, r, 0, 1.0.into()).unwrap();
+        }
+        let f = &mut b.sheets[0].formulas;
+        for (col, text) in [(1, "=C1+A2"), (2, "=B2")] {
+            f.add_shared(Shared {
+                col,
+                r0: 1,
+                r1: 99,
+                formula: Formula::parse(text).unwrap(),
+                results: None,
+            });
+        }
+        // 循環の後ろの共有式は分けない
+        f.add_shared(Shared {
+            col: 3,
+            r0: 1,
+            r1: 99,
+            formula: Formula::parse("=C2*2").unwrap(),
+            results: None,
+        });
+        recalc(&mut b, &ctx);
+        assert_eq!(b.sheets[0].get(&ctx, 99, 2).unwrap(), 99.0.into());
+        assert_eq!(b.sheets[0].get(&ctx, 99, 3).unwrap(), 198.0.into());
+        assert_eq!(b.sheets[0].formulas.shared.len(), 1);
+        assert_eq!(b.sheets[0].formulas.cells.len(), 198);
+    }
+
+    #[test]
+    fn subtotals_skip_nested_subtotals() {
+        let mut d = Document::with_book(Context::for_tests(), Workbook::default());
+        for r in 0..3 {
+            put(&mut d, r, 0, 10.0.into());
+        }
+        formula(&mut d, 3, 0, "=SUBTOTAL(9,A1:A3)");
+        formula(&mut d, 4, 0, "=SUBTOTAL(9,A1:A4)");
+        assert_eq!(val(&d, 4, 0), 30.0.into());
     }
 
     #[test]
