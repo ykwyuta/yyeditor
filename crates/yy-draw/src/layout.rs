@@ -27,80 +27,22 @@ pub struct Unit {
 }
 impl Document {
     pub fn expanded_selection(&self, ids: &[Id]) -> Vec<Id> {
-        let selected: HashSet<_> = ids.iter().copied().collect();
-        let groups: HashSet<_> = self
-            .nodes
-            .iter()
-            .filter(|n| selected.contains(&n.id))
-            .filter_map(|n| n.group)
-            .chain(
-                self.connectors
-                    .iter()
-                    .filter(|c| selected.contains(&c.id))
-                    .filter_map(|c| c.group),
-            )
-            .collect();
-        self.nodes
-            .iter()
-            .filter(|n| selected.contains(&n.id) || n.group.is_some_and(|g| groups.contains(&g)))
-            .map(|n| n.id)
-            .chain(
-                self.connectors
-                    .iter()
-                    .filter(|c| {
-                        selected.contains(&c.id) || c.group.is_some_and(|g| groups.contains(&g))
-                    })
-                    .map(|c| c.id),
-            )
-            .collect()
+        self.expanded_in(ids, None)
     }
     pub fn group_objects(&mut self, ids: &[Id]) -> Result<Vec<Id>> {
-        let mut selected: HashSet<_> = self.expanded_selection(ids).into_iter().collect();
-        for c in &self.connectors {
-            if matches!((c.start,c.end),(Endpoint::Attached{node:a,..},Endpoint::Attached{node:b,..}) if selected.contains(&a)&&selected.contains(&b))
-            {
-                selected.insert(c.id);
-            }
-        }
-        if selected.len() < 2 {
-            return Err("グループ化には2個以上のオブジェクトを選択してください".into());
-        }
-        let group = self.id();
-        for n in &mut self.nodes {
-            if selected.contains(&n.id) {
-                if let Some(old) = n.group {
-                    self.links.remove(&old);
-                }
-                n.group = Some(group);
-            }
-        }
-        for c in &mut self.connectors {
-            if selected.contains(&c.id) {
-                c.group = Some(group);
-            }
-        }
-        Ok(self.expanded_selection(&selected.into_iter().collect::<Vec<_>>()))
+        self.group_in(ids, None)
     }
     pub fn ungroup_objects(&mut self, ids: &[Id]) -> Vec<Id> {
-        let members = self.expanded_selection(ids);
-        let selected: HashSet<_> = members.iter().copied().collect();
-        for n in &mut self.nodes {
-            if selected.contains(&n.id) {
-                if let Some(old) = n.group {
-                    self.links.remove(&old);
-                }
-                n.group = None;
-            }
-        }
-        for c in &mut self.connectors {
-            if selected.contains(&c.id) {
-                c.group = None;
-            }
-        }
-        members
+        self.ungroup_in(ids, None)
     }
     pub fn layout_units(&self, ids: &[Id]) -> Vec<Unit> {
-        let selected: HashSet<_> = self.expanded_selection(ids).into_iter().collect();
+        self.layout_units_in(ids, None)
+    }
+    /// 選んだものの、配置の単位（容器の中身は、容器を選んでいれば含めない）。
+    pub fn layout_units_in(&self, ids: &[Id], scope: Option<Id>) -> Vec<Unit> {
+        let ids = self.without_contents(&self.expanded_in(ids, scope));
+        let selected: HashSet<_> = ids.into_iter().collect();
+        let tree = self.tree();
         let mut units: Vec<Unit> = vec![];
         let mut map = HashMap::<(bool, Id), usize>::new();
         let mut add = |id: Id,
@@ -136,7 +78,8 @@ impl Document {
             .enumerate()
             .filter(|(_, n)| selected.contains(&n.id))
         {
-            add(n.id, n.group, n.rect, Some(i), None, n.locked);
+            let unit = tree.unit(n.group, scope);
+            add(n.id, unit, n.frame(), Some(i), None, n.locked);
         }
         // Attached wires follow their nodes; free wires can be aligned independently.
         for (i, c) in self
@@ -160,13 +103,14 @@ impl Document {
                         h: 0.,
                     });
                 }
-                add(c.id, c.group, bounds, None, Some(i), false);
+                let unit = tree.unit(c.group, scope);
+                add(c.id, unit, bounds, None, Some(i), false);
             }
         }
         for (i, c) in self.connectors.iter().enumerate() {
             if selected.contains(&c.id)
                 && !matches!((c.start, c.end), (Endpoint::Free(_), Endpoint::Free(_)))
-                && let Some(group) = c.group
+                && let Some(group) = tree.unit(c.group, scope)
                 && let Some(index) = map.get(&(true, group))
             {
                 units[*index].connectors.push(i);
@@ -175,8 +119,17 @@ impl Document {
         units
     }
     pub fn arrange(&mut self, ids: &[Id], action: Align, reference: Reference) -> Result<usize> {
+        self.arrange_in(ids, action, reference, None)
+    }
+    pub fn arrange_in(
+        &mut self,
+        ids: &[Id],
+        action: Align,
+        reference: Reference,
+        scope: Option<Id>,
+    ) -> Result<usize> {
         let mut units: Vec<_> = self
-            .layout_units(ids)
+            .layout_units_in(ids, scope)
             .into_iter()
             .filter(|u| !u.locked)
             .collect();
@@ -239,23 +192,10 @@ impl Document {
             }
         }
         for (u, d) in units.iter().zip(deltas) {
-            for &i in &u.nodes {
-                self.nodes[i].rect.x += d.x;
-                self.nodes[i].rect.y += d.y;
-            }
-            for &i in &u.connectors {
-                let c = &mut self.connectors[i];
-                for e in [&mut c.start, &mut c.end] {
-                    if let Endpoint::Free(p) = e {
-                        p.x += d.x;
-                        p.y += d.y;
-                    }
-                }
-                for p in &mut c.waypoints {
-                    p.x += d.x;
-                    p.y += d.y;
-                }
-            }
+            let ids: Vec<Id> = (u.nodes.iter().map(|i| self.nodes[*i].id))
+                .chain(u.connectors.iter().map(|i| self.connectors[*i].id))
+                .collect();
+            self.shift(&self.with_contents(&ids), d);
         }
         Ok(units.len())
     }

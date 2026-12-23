@@ -1017,13 +1017,13 @@ pub fn to_local(n: &Node, p: Point) -> Point {
     )
 }
 
-/// 吹き出しのしっぽの先（文書の座標）。吹き出しでなければ `None`。
+/// 吹き出しのしっぽの先（文書の座標、回転を含む）。吹き出しでなければ `None`。
 pub fn tail_point(n: &Node) -> Option<Point> {
     if !is_callout(n.shape) {
         return None;
     }
     let tip = n.tail.or_else(|| default_tail(n.shape).map(|t| t.0))?;
-    Some(to_document(n, tip))
+    Some(n.turned(to_document(n, tip)))
 }
 
 /// しっぽの先を `p`（文書の座標）に動かす。既定の形のときは、本体の見た目を変えずに
@@ -1036,19 +1036,21 @@ pub fn move_tail(n: &mut Node, p: Point) {
         && let Some((_, bottom)) = default_tail(n.shape)
     {
         let h = n.rect.h * bottom / 100.;
+        let mut r = n.rect;
         if n.flip_v {
-            n.rect.y += n.rect.h - h;
+            r.y += r.h - h;
         }
-        n.rect.h = h.max(1.);
+        r.h = h.max(1.);
+        n.reframe(r);
     }
-    let local = to_local(n, p);
+    let local = to_local(n, n.unturned(p));
     n.tail = Some(Point::new(
         local.x.clamp(-10000., 10000.),
         local.y.clamp(-10000., 10000.),
     ));
 }
 
-/// しっぽを含めた見た目の範囲（文書の座標）。
+/// しっぽを含めた見た目の範囲（回転する前の座標）。
 pub fn visual_rect(n: &Node) -> Rect {
     match n.tail.filter(|_| is_callout(n.shape)) {
         Some(tip) => {

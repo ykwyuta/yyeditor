@@ -4,15 +4,14 @@
 //! 同じ形になるもの（矩形・角丸・楕円・ひし形・テキスト・領域枠・接続点）は標準図形にし、
 //! それ以外は輪郭をそのまま写したステンシル（`shape=stencil(...)`）にする。反転や吹き出しの
 //! しっぽはステンシルに焼き込む。接続線は yydraw の経路をそのまま中間点として書き出し、
-//! 接続先の図形と接続位置を保つ。
+//! 接続先の図形と接続位置を保つ。直交・曲線の線は、読み戻すときのために元の線の種類と
+//! 途中点を `yyRoute`・`yyPoints`（draw.io は使わない値）にも書く。グループ・容器は入れ子の
+//! 親子のセルにする。読み込みは `drawio_import`。
 use crate::{shapes::Command, *};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
-use std::io::Write as _;
-
-/// 接続線の文字の大きさ（`render` と同じ）。
-const CONNECTOR_FONT_SIZE: f64 = 14.;
+use std::io::{Read, Write as _};
 
 /// 文書の全ページを draw.io 形式（`.drawio`）の XML にする。`background` は各ページの背景色。
 pub fn export(doc: &Document, background: Option<u32>) -> Result<String> {
@@ -24,7 +23,7 @@ pub fn export(doc: &Document, background: Option<u32>) -> Result<String> {
         let view = if index == doc.active_page {
             None
         } else {
-            Some(page_view(doc, page))
+            Some(page_view(doc, index))
         };
         let view = view.as_ref().unwrap_or(doc);
         let _ = write!(
@@ -36,7 +35,8 @@ pub fn export(doc: &Document, background: Option<u32>) -> Result<String> {
             num(doc.grid),
             num(page.width),
             num(page.height),
-            background
+            page.background
+                .or(background)
                 .map(|c| format!(" background=\"{}\"", color(c)))
                 .unwrap_or_default(),
         );
@@ -48,7 +48,9 @@ pub fn export(doc: &Document, background: Option<u32>) -> Result<String> {
 }
 
 /// 編集中でないページを、経路を求められる文書にする。
-fn page_view(doc: &Document, page: &Page) -> Document {
+fn page_view(doc: &Document, index: usize) -> Document {
+    let page = &doc.pages[index];
+    let (layers, active_layer) = doc.page_layers(index);
     Document {
         nodes: page.nodes.clone(),
         connectors: page.connectors.clone(),
@@ -61,8 +63,9 @@ fn page_view(doc: &Document, page: &Page) -> Document {
         jumps: doc.jumps,
         jump_radius: doc.jump_radius,
         next_id: doc.next_id,
-        layers: doc.layers.clone(),
-        active_layer: doc.active_layer,
+        layers: layers.to_vec(),
+        active_layer,
+        groups: doc.groups.clone(),
         ..Default::default()
     }
 }
@@ -75,31 +78,166 @@ fn layer_cell(doc: &Document, layer: Id) -> String {
     }
 }
 
-fn write_cells(out: &mut String, doc: &Document) {
-    let routes = router::Router::new(doc).all();
-    // グループは draw.io のグループ（子の座標はグループの左上から）にする
-    let mut groups: HashMap<Id, Rect> = HashMap::new();
-    let mut extend = |group: Option<Id>, r: Rect| {
-        if let Some(g) = group {
-            groups.entry(g).and_modify(|b| *b = b.union(r)).or_insert(r);
+/// 書き出し中のページのセル。
+struct Cells<'a> {
+    doc: &'a Document,
+    tree: nesting::Tree,
+    nodes: HashMap<Id, &'a Node>,
+    /// ふつうのグループの範囲（中の容器の中身は含まない）。
+    bounds: HashMap<Id, Rect>,
+    /// 1 つのセルにまとめる、見出しのある枠の帯。
+    bands: HashMap<Id, &'a Node>,
+    /// `bands` の帯。
+    hidden: HashSet<Id>,
+    /// `bands` の枠と帯のグループ。
+    merged: HashSet<Id>,
+    emitted: HashSet<Id>,
+}
+impl<'a> Cells<'a> {
+    fn new(doc: &'a Document, routes: &[router::Route]) -> Self {
+        let tree = doc.tree();
+        let mut bounds: HashMap<Id, Rect> = HashMap::new();
+        let mut members: HashMap<Id, Vec<Id>> = HashMap::new();
+        let points = |r: &router::Route| {
+            let point = |p: &Point| Rect {
+                x: p.x,
+                y: p.y,
+                w: 0.,
+                h: 0.,
+            };
+            r.points.iter().map(point).reduce(Rect::union)
+        };
+        let lines = (doc.connectors.iter().zip(routes))
+            .filter_map(|(c, route)| Some((c.id, c.group, points(route)?)));
+        for (id, group, r) in (doc.nodes.iter().map(|n| (n.id, n.group, n.rect))).chain(lines) {
+            if let Some(g) = group {
+                members.entry(g).or_default().push(id);
+            }
+            for g in tree.chain(group) {
+                if doc.groups.get(&g).is_some_and(|i| i.head.is_some()) {
+                    break;
+                }
+                bounds.entry(g).and_modify(|b| *b = b.union(r)).or_insert(r);
+            }
         }
-    };
-    for (c, route) in doc.connectors.iter().zip(&routes) {
-        for p in &route.points {
-            extend(
-                c.group,
-                Rect {
-                    x: p.x,
-                    y: p.y,
-                    w: 0.,
-                    h: 0.,
-                },
+        let nodes: HashMap<Id, &Node> = doc.nodes.iter().map(|n| (n.id, n)).collect();
+        let targets: HashSet<Id> = (doc.connectors.iter())
+            .flat_map(|c| [c.start, c.end])
+            .filter_map(Endpoint::target)
+            .collect();
+        let parents: HashSet<Id> = doc.groups.values().filter_map(|i| i.parent).collect();
+        let (mut bands, mut merged) = (HashMap::new(), HashSet::new());
+        for head in doc.groups.values().filter_map(|i| nodes.get(&i.head?)) {
+            let Some(g) = head.group.filter(|g| !parents.contains(g)) else {
+                continue;
+            };
+            if let [a, b] = members[&g].as_slice()
+                && let Some(band) = nodes.get(if *a == head.id { b } else { a })
+                && !targets.contains(&band.id)
+                && doc.groups.get(&g).is_none_or(|i| i.head.is_none())
+                && tree.container(band.id).is_none()
+                && is_swimlane(head, band)
+            {
+                bands.insert(head.id, *band);
+                merged.insert(g);
+            }
+        }
+        Self {
+            doc,
+            tree,
+            nodes,
+            bounds,
+            hidden: bands.values().map(|b| b.id).collect(),
+            bands,
+            merged,
+            emitted: HashSet::new(),
+        }
+    }
+    /// グループのセル（なければ書く）と、子の座標の原点。
+    fn parent(&mut self, out: &mut String, group: Option<Id>, layer: Id) -> (String, Point) {
+        let Some(g) = group else {
+            return (layer_cell(self.doc, layer), Point::default());
+        };
+        let head = self.doc.groups.get(&g).and_then(|i| i.head);
+        if let Some(head) = head.and_then(|h| self.nodes.get(&h).copied()) {
+            self.node(out, head);
+            return (
+                format!("n{}", head.id),
+                Point::new(head.rect.x, head.rect.y),
             );
         }
+        let outer = self.tree.chain(group).nth(1);
+        if self.merged.contains(&g) {
+            return self.parent(out, outer, layer);
+        }
+        let r = self.bounds[&g];
+        if self.emitted.insert(g) {
+            let (parent, origin) = self.parent(out, outer, layer);
+            let _ = writeln!(
+                out,
+                "        <mxCell id=\"g{g}\" value=\"\" style=\"group;\" vertex=\"1\" connectable=\"0\" parent=\"{parent}\">\n          <mxGeometry x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" as=\"geometry\"/>\n        </mxCell>",
+                num(r.x - origin.x),
+                num(r.y - origin.y),
+                num(r.w.max(1.)),
+                num(r.h.max(1.)),
+            );
+        }
+        (format!("g{g}"), Point::new(r.x, r.y))
     }
-    for n in &doc.nodes {
-        extend(n.group, n.rect);
+    fn node(&mut self, out: &mut String, n: &Node) {
+        if self.hidden.contains(&n.id) || !self.emitted.insert(n.id) {
+            return;
+        }
+        let (parent, origin) = self.parent(out, n.group, n.layer);
+        let container = (self.tree.container(n.id)).and_then(|g| self.doc.groups.get(&g));
+        let band = self.bands.get(&n.id).copied();
+        write_node(out, self.doc, n, (&parent, origin), container, band);
     }
+}
+/// 枠と帯が、draw.io の見出しのある枠（swimlane）と同じ形か。
+fn is_swimlane(frame: &Node, band: &Node) -> bool {
+    let (r, b) = (frame.rect, band.rect);
+    let same = |a: f64, b: f64| (a - b).abs() < 1e-6;
+    let plain = NodeStyle {
+        rotation: 0.,
+        opacity: band.style.opacity,
+        fill_opacity: band.style.fill_opacity,
+        stroke_opacity: band.style.stroke_opacity,
+        no_stroke: band.style.no_stroke,
+        dash: band.style.dash.clone(),
+        ..Default::default()
+    };
+    let own = NodeStyle {
+        meta: Meta::default(),
+        shadow: false,
+        font: String::new(),
+        underline: false,
+        wrap: false,
+        vertical: false,
+        padding: [0.; 4],
+        ..frame.style.clone()
+    };
+    matches!(frame.shape, Shape::Rectangle | Shape::Frame)
+        && matches!(band.shape, Shape::Rectangle | Shape::Frame)
+        && frame.label.is_empty()
+        && own == plain
+        && band.style.rotation == 0.
+        && band.style.meta == Meta::default()
+        && !band.style.shadow
+        && !band.style.no_fill
+        && (frame.stroke, frame.line_width, frame.locked, frame.layer)
+            == (band.stroke, band.line_width, band.locked, band.layer)
+        && same(r.x, b.x)
+        && same(r.y, b.y)
+        && if band.style.vertical {
+            same(r.h, b.h) && b.w <= r.w
+        } else {
+            same(r.w, b.w) && b.h <= r.h
+        }
+}
+
+fn write_cells(out: &mut String, doc: &Document) {
+    let routes = router::Router::new(doc).all();
     // レイヤーは draw.io のレイヤー（奥から順、非表示は visible="0"）にする
     let layers = if doc.layers.is_empty() {
         vec![Layer::base()]
@@ -115,46 +253,120 @@ fn write_cells(out: &mut String, doc: &Document) {
             if l.visible { "" } else { " visible=\"0\"" }
         );
     }
-    let mut emitted = std::collections::HashSet::new();
-    let mut parent = |out: &mut String, group: Option<Id>, layer: Id| -> (String, Point) {
-        let Some(g) = group else {
-            return (layer_cell(doc, layer), Point::default());
-        };
-        let r = groups[&g];
-        if emitted.insert(g) {
-            let _ = writeln!(
-                out,
-                "        <mxCell id=\"g{g}\" value=\"\" style=\"group;\" vertex=\"1\" connectable=\"0\" parent=\"{}\">\n          <mxGeometry x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" as=\"geometry\"/>\n        </mxCell>",
-                layer_cell(doc, layer),
-                num(r.x),
-                num(r.y),
-                num(r.w.max(1.)),
-                num(r.h.max(1.)),
-            );
-        }
-        (format!("g{g}"), Point::new(r.x, r.y))
+    // グループと容器は draw.io の親子（子の座標は親の左上から）にする
+    let mut cells = Cells::new(doc, &routes);
+    // 折りたたんだ容器の中につないだ線は、見えているとおりの経路を渡す
+    let shown = doc.shown();
+    let outer: HashMap<Id, Vec<Point>> = if shown.connectors.len() == doc.connectors.len()
+        && doc.groups.values().all(|g| !g.folded)
+    {
+        HashMap::new()
+    } else {
+        let own: HashMap<Id, &Connector> = doc.connectors.iter().map(|c| (c.id, c)).collect();
+        let router = router::Router::new(&shown);
+        let first: HashMap<Id, &router::Route> =
+            (doc.connectors.iter().map(|c| c.id).zip(&routes)).collect();
+        (shown.connectors.iter())
+            .filter(|c| c.curved || c.orthogonal)
+            .filter_map(|c| {
+                let o = own.get(&c.id)?;
+                if (o.start, o.end) == (c.start, c.end) {
+                    return None;
+                }
+                // draw.io は、中の図形での割合の位置を容器の縁に当てはめる
+                let mut c = c.clone();
+                c.style.pins = o.style.pins;
+                for (end, inner) in [(&mut c.start, o.start), (&mut c.end, o.end)] {
+                    if let (Endpoint::Attached { side, .. }, Endpoint::Attached { side: own, .. }) =
+                        (end, inner)
+                    {
+                        *side = own;
+                    }
+                }
+                Some(c)
+            })
+            .map(|c| {
+                let route = router.route(&c);
+                let points = if c.curved && c.style.pull && !route.curve.is_empty() {
+                    geometry::pulled_controls(&route.curve)
+                } else {
+                    route.points
+                };
+                // 端の位置は、開いたときにつながる図形のもの
+                let mut points = points;
+                let own = &first[&c.id].points;
+                if let (Some(a), Some(b)) = (own.first(), own.last()) {
+                    points.insert(0, *a);
+                    points.push(*b);
+                }
+                (c.id, points)
+            })
+            .collect()
     };
     // yydraw は同じレイヤーの中では接続線を図形の上に描く
     for l in &layers {
         for n in doc.nodes.iter().filter(|n| n.layer == l.id) {
-            let (parent, origin) = parent(out, n.group, n.layer);
-            write_node(out, doc, n, &parent, origin);
+            cells.node(out, n);
         }
         for (c, route) in doc.connectors.iter().zip(&routes) {
             if c.layer == l.id {
-                let (parent, origin) = parent(out, c.group, c.layer);
-                write_connector(out, doc, c, &route.points, &parent, origin);
+                let (parent, origin) = cells.parent(out, c.group, c.layer);
+                // 引かれて曲がる線は、曲線でなく曲がりを決める点を渡す
+                let controls;
+                let folded = outer.get(&c.id);
+                let points = if let Some(points) = folded {
+                    points
+                } else if c.curved && c.style.pull && !route.curve.is_empty() {
+                    controls = geometry::pulled_controls(&route.curve);
+                    &controls
+                } else {
+                    &route.points
+                };
+                write_connector(out, doc, c, points, folded.is_some(), &parent, origin);
             }
         }
     }
 }
 
-fn write_node(out: &mut String, doc: &Document, n: &Node, parent: &str, origin: Point) {
+fn write_node(
+    out: &mut String,
+    doc: &Document,
+    n: &Node,
+    (parent, origin): (&str, Point),
+    container: Option<&GroupInfo>,
+    band: Option<&Node>,
+) {
+    // 見出しのある枠は、帯の色・文字に枠の範囲を付けて 1 つの図形にする
+    let frame = n;
+    let n = band.unwrap_or(n);
     let r = n.rect;
     let mut style = String::new();
     let mut fill = Some(n.fill);
     let mut stroke = Some(n.stroke);
     match n.shape {
+        _ if !n.style.picture.is_empty() && !n.style.picture.contains(';') => {
+            let _ = write!(
+                style,
+                "shape=image;imageAspect=0;image={};",
+                n.style.picture
+            );
+            if matches!(n.shape, Shape::Text | Shape::Frame) {
+                fill = None;
+            }
+        }
+        Shape::Rectangle | Shape::Frame if band.is_some() => {
+            let size = if n.style.vertical { r.w } else { r.h };
+            let _ = write!(style, "swimlane;startSize={};", num(size));
+            if frame.shape == Shape::Rectangle {
+                let _ = write!(style, "swimlaneFillColor={};", color(frame.fill));
+            }
+            if n.shape == Shape::Frame {
+                fill = None;
+            }
+            if !n.style.underline {
+                style.push_str("fontStyle=0;");
+            }
+        }
         Shape::Rectangle => style.push_str("rounded=0;"),
         Shape::Rounded => style.push_str("rounded=1;absoluteArcSize=1;arcSize=24;"),
         Shape::Frame => {
@@ -174,20 +386,36 @@ fn write_node(out: &mut String, doc: &Document, n: &Node, parent: &str, origin: 
             stroke = None;
         }
         Shape::Icon => {
-            fill = None;
-            stroke = None;
-            if let Some(a) = doc.assets.iter().find(|a| Some(a.id) == n.asset) {
+            let asset = doc.assets.iter().find(|a| Some(a.id) == n.asset);
+            let outline = asset.filter(|_| n.style.outline).and_then(asset_stencil);
+            if let Some(stencil) = outline {
+                // 図形の輪郭は、draw.io でも色を変えられるステンシルにする
+                let _ = write!(
+                    style,
+                    "shape=stencil({});flipH={};flipV={};",
+                    compress(&stencil),
+                    u8::from(n.flip_h),
+                    u8::from(n.flip_v)
+                );
+            } else if let Some(a) = asset {
+                fill = None;
+                stroke = None;
                 let _ = write!(
                     style,
                     "shape=image;imageAspect=0;image=data:image/svg+xml,{};",
                     STANDARD.encode(icon_svg(n, a).as_bytes())
                 );
+            } else {
+                fill = None;
+                stroke = None;
             }
         }
         _ => {
             let _ = write!(style, "shape=stencil({});", stencil(n));
         }
     }
+    fill = fill.filter(|_| !n.style.no_fill);
+    stroke = stroke.filter(|_| !n.style.no_stroke);
     let _ = write!(
         style,
         "fillColor={};strokeColor={};strokeWidth={};",
@@ -197,15 +425,28 @@ fn write_node(out: &mut String, doc: &Document, n: &Node, parent: &str, origin: 
     );
     // 文字は yydraw と同じ範囲・基準に置く（外側の文字は負の余白で図形の外へ出す）
     let placement = label::placement(n);
+    // 縦向きの文字の余白は、文字と一緒に回した枠から測る
+    let r = if placement.vertical {
+        let c = r.center();
+        Rect {
+            x: c.x - r.h / 2.,
+            y: c.y - r.w / 2.,
+            w: r.h,
+            h: r.w,
+        }
+    } else {
+        r
+    };
     let (text, anchor, pad) = (placement.area, placement.anchor, placement.pad);
     let side = |aligned: bool| if aligned { pad } else { 0. };
-    let (value, html) = label_value(&n.label, n.text.markdown);
+    let (value, html) = label_value(&n.label, n.text.markdown, n.style.wrap);
     let _ = write!(
         style,
-        "html={html};whiteSpace=nowrap;align={};verticalAlign={};fontFamily={};fontSize={};fontColor={};spacing=0;spacingLeft={};spacingTop={};spacingRight={};spacingBottom={};",
+        "html={html};whiteSpace={};align={};verticalAlign={};fontFamily={};fontSize={};fontColor={};spacing=0;spacingLeft={};spacingTop={};spacingRight={};spacingBottom={};",
+        if n.style.wrap { "wrap" } else { "nowrap" },
         ["left", "center", "right"][(anchor.horizontal() + 1) as usize],
         ["top", "middle", "bottom"][(anchor.vertical() + 1) as usize],
-        style_value(&doc.font_family),
+        font_value(&n.style.font, doc),
         num(n.font_size),
         color(n.text.color),
         num(text.x - r.x + side(anchor.horizontal() < 0)),
@@ -216,11 +457,32 @@ fn write_node(out: &mut String, doc: &Document, n: &Node, parent: &str, origin: 
     if n.locked {
         style.push_str("locked=1;");
     }
+    node_style(&mut style, n);
+    if band.is_some() && frame.style.shadow {
+        style.push_str("shadow=1;");
+    }
+    let mut folded = "";
+    let mut bounds = String::from("/>");
+    if let Some(info) = container {
+        if band.is_none() {
+            style.push_str("container=1;collapsible=1;recursiveResize=0;");
+        }
+        if info.folded {
+            folded = " collapsed=\"1\"";
+        }
+        if let Some((_, r)) = info.other.iter().find(|(id, _)| *id == frame.id) {
+            bounds = format!(
+                ">\n            <mxRectangle width=\"{}\" height=\"{}\" as=\"alternateBounds\"/>\n          </mxGeometry>",
+                num(r.w),
+                num(r.h)
+            );
+        }
+    }
+    let r = frame.rect;
+    let (open, close) = cell(&format!("n{}", frame.id), &value, &frame.style.meta);
     let _ = writeln!(
         out,
-        "        <mxCell id=\"n{}\" value=\"{}\" style=\"{}\" vertex=\"1\" parent=\"{parent}\">\n          <mxGeometry x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" as=\"geometry\"/>\n        </mxCell>",
-        n.id,
-        attr(&value),
+        "        {open} style=\"{}\" vertex=\"1\"{folded} parent=\"{parent}\">\n          <mxGeometry x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" as=\"geometry\"{bounds}\n        </mxCell>{close}",
         attr(&style),
         num(r.x - origin.x),
         num(r.y - origin.y),
@@ -234,16 +496,46 @@ fn write_connector(
     doc: &Document,
     c: &Connector,
     points: &[Point],
+    folded: bool,
     parent: &str,
     origin: Point,
 ) {
     let mut style = String::from("edgeStyle=none;");
+    if folded {
+        style.push_str("yyFolded=1;");
+    }
+    let look = &c.style;
+    if let Some(w) = &look.wide {
+        let _ = write!(
+            style,
+            "shape=flexArrow;width={};startWidth={};endWidth={};fillColor={};",
+            num(w.width),
+            num(w.heads[0].1),
+            num(w.heads[1].1),
+            w.fill.map_or("none".into(), color),
+        );
+    } else if look.double {
+        style.push_str("shape=link;");
+    }
+    let name = |on: bool, h: Head| if on { arrow_name(h.kind) } else { "none" };
+    // 太い矢印の頭の長さは、draw.io では大きさの 3 倍
+    let size = |i: usize, h: Head| look.wide.as_ref().map_or(h.size, |w| w.heads[i].0 / 3.);
     let _ = write!(
         style,
-        "endArrow={};startArrow={};endFill=1;startFill=1;endSize=8;startSize=8;",
-        if c.arrow_end { "block" } else { "none" },
-        if c.arrow_start { "block" } else { "none" },
+        "endArrow={};startArrow={};endFill={};startFill={};endSize={};startSize={};",
+        name(c.arrow_end, look.end),
+        name(c.arrow_start, look.start),
+        u8::from(look.end.filled),
+        u8::from(look.start.filled),
+        num(size(1, look.end)),
+        num(size(0, look.start)),
     );
+    if look.opacity < 100 {
+        let _ = write!(style, "opacity={};", look.opacity);
+    }
+    if look.shadow {
+        style.push_str("shadow=1;");
+    }
     let _ = write!(
         style,
         "strokeColor={};strokeWidth={};",
@@ -251,7 +543,12 @@ fn write_connector(
         num(c.width)
     );
     if c.dashed {
-        style.push_str("dashed=1;dashPattern=6 4;fixDash=1;");
+        let dash = if look.dash.is_empty() {
+            style::LINE_DASH
+        } else {
+            &look.dash
+        };
+        push_dash(&mut style, dash);
     }
     if c.corner_radius > 0. {
         let _ = write!(style, "rounded=1;arcSize={};", num(c.corner_radius * 2.));
@@ -264,15 +561,44 @@ fn write_connector(
             "jumpStyle=arc;jumpSize={};",
             num(doc.jump_radius * 2.)
         );
+        if c.jump == Jump::Always {
+            style.push_str("yyJump=1;");
+        }
     }
-    let (value, html) = label_value(&c.label, c.text.markdown);
+    let (value, html) = label_value(&c.label, c.text.markdown, false);
     let _ = write!(
         style,
-        "html={html};fontFamily={};fontSize={};fontColor={};labelBackgroundColor=none;",
-        style_value(&doc.font_family),
-        num(CONNECTOR_FONT_SIZE),
+        "html={html};fontFamily={};fontSize={};fontColor={};labelBackgroundColor={};",
+        font_value(&look.font, doc),
+        num(look.label_size),
         color(c.text.color),
+        look.label_background.map_or("none".into(), color),
     );
+    if look.underline {
+        style.push_str("fontStyle=4;");
+    }
+    if c.curved && look.pull {
+        style.push_str("curved=1;");
+    }
+    if c.curved && !look.pull || c.orthogonal {
+        let kind = if c.curved && !look.pull {
+            "curved"
+        } else {
+            "orthogonal"
+        };
+        let _ = write!(style, "yyRoute={kind};");
+        if look.pull && !c.curved {
+            style.push_str("yyPull=1;");
+        }
+        if !c.waypoints.is_empty() {
+            let points: Vec<_> = c
+                .waypoints
+                .iter()
+                .map(|p| format!("{} {}", num(p.x - origin.x), num(p.y - origin.y)))
+                .collect();
+            let _ = write!(style, "yyPoints={};", points.join(" "));
+        }
+    }
     let mut ends = String::new();
     for (end, prefix, key, point) in [
         (c.start, "exit", "source", points.first()),
@@ -282,6 +608,7 @@ fn write_connector(
             && let (Some(n), Some(p)) = (doc.node(node), point)
         {
             // 経路の端を、接続先の図形の中の位置として固定する
+            let p = n.unturned(*p);
             let _ = write!(
                 style,
                 "{prefix}X={};{prefix}Y={};{prefix}Dx=0;{prefix}Dy=0;{prefix}Perimeter=0;",
@@ -289,12 +616,20 @@ fn write_connector(
                 ratio((p.y - n.rect.y) / n.rect.h),
             );
             let _ = write!(ends, " {key}=\"n{node}\"");
+        } else if let Endpoint::OnLine { line, at } = end {
+            // draw.io は線の中ほどにだけつなげるため、ほかの位置は控えに書く
+            if at == 0.5 {
+                let _ = write!(ends, " {key}=\"e{line}\"");
+            } else {
+                let name = if key == "source" { "Start" } else { "End" };
+                let _ = write!(style, "yyOn{name}=e{line} {at};");
+            }
         }
     }
     let local = |p: Point| Point::new(p.x - origin.x, p.y - origin.y);
     let mut geometry = String::new();
-    let start = points.first().copied().unwrap_or(doc.endpoint(c.start));
-    let end = points.last().copied().unwrap_or(doc.endpoint(c.end));
+    let start = points.first().copied().unwrap_or(doc.line_end(c, false));
+    let end = points.last().copied().unwrap_or(doc.line_end(c, true));
     for (p, name) in [(start, "sourcePoint"), (end, "targetPoint")] {
         let p = local(p);
         let _ = write!(
@@ -317,25 +652,235 @@ fn write_connector(
         }
         geometry.push_str("\n            </Array>");
     }
-    if !c.label.is_empty() && points.len() > 1 {
+    let mut along = String::new();
+    if let Some(place) = look.label_place.filter(|_| !c.label.is_empty()) {
+        let _ = write!(along, "x=\"{}\" y=\"{}\" ", num(place.at), num(place.shift));
+        push_offset(&mut geometry, place.offset);
+    } else if !c.label.is_empty() && points.len() > 1 {
         // yydraw は経路の中ほどの点の少し上に文字を置く。draw.io は経路の長さの中点に
         // 置くため、その差をずらし量にする。
-        let anchor = points[points.len() / 2];
+        let anchor = label::connector_anchor(points);
         let middle = midpoint(points);
-        let _ = write!(
-            geometry,
-            "\n            <mxPoint x=\"{}\" y=\"{}\" as=\"offset\"/>",
-            num(anchor.x - middle.x),
-            num(anchor.y - 18. - middle.y)
+        push_offset(
+            &mut geometry,
+            Point::new(anchor.x - middle.x, anchor.y - 18. - middle.y),
         );
     }
+    let (open, close) = cell(&format!("e{}", c.id), &value, &look.meta);
     let _ = writeln!(
         out,
-        "        <mxCell id=\"e{}\" value=\"{}\" style=\"{}\" edge=\"1\" parent=\"{parent}\"{ends}>\n          <mxGeometry relative=\"1\" as=\"geometry\">{geometry}\n          </mxGeometry>\n        </mxCell>",
-        c.id,
-        attr(&value),
+        "        {open} style=\"{}\" edge=\"1\" parent=\"{parent}\"{ends}>\n          <mxGeometry {along}relative=\"1\" as=\"geometry\">{geometry}\n          </mxGeometry>\n        </mxCell>{close}",
         attr(&style),
     );
+    for (i, l) in look.labels.iter().enumerate() {
+        let (value, html) = label_value(&l.text, l.markdown, false);
+        let mut offset = String::new();
+        push_offset(&mut offset, l.place.offset);
+        let _ = writeln!(
+            out,
+            "        <mxCell id=\"e{}-{i}\" value=\"{}\" style=\"edgeLabel;html={html};align=center;verticalAlign=middle;resizable=0;points=[];fontFamily={};fontSize={};fontColor={};labelBackgroundColor={};\" vertex=\"1\" connectable=\"0\" parent=\"e{}\">\n          <mxGeometry x=\"{}\" y=\"{}\" relative=\"1\" as=\"geometry\">{offset}\n          </mxGeometry>\n        </mxCell>",
+            c.id,
+            attr(&value),
+            font_value(&look.font, doc),
+            num(l.size),
+            color(l.color),
+            l.background.map_or("none".into(), color),
+            c.id,
+            num(l.place.at),
+            num(l.place.shift),
+        );
+    }
+}
+fn push_offset(geometry: &mut String, p: Point) {
+    let _ = write!(
+        geometry,
+        "\n            <mxPoint x=\"{}\" y=\"{}\" as=\"offset\"/>",
+        num(p.x),
+        num(p.y)
+    );
+}
+fn push_dash(style: &mut String, dash: &[f64]) {
+    let dash: Vec<_> = dash.iter().map(|v| num(*v)).collect();
+    let _ = write!(style, "dashed=1;dashPattern={};fixDash=1;", dash.join(" "));
+}
+fn font_value(own: &str, doc: &Document) -> String {
+    style_value(if own.is_empty() {
+        &doc.font_family
+    } else {
+        own
+    })
+}
+/// 図形の追加の書式（既定のものは書かない）。
+fn node_style(out: &mut String, n: &Node) {
+    let s = &n.style;
+    if s.rotation != 0. {
+        let _ = write!(out, "rotation={};", num(s.rotation));
+    }
+    if s.opacity < 100 {
+        let _ = write!(out, "opacity={};", s.opacity);
+    }
+    for (key, v) in [("fill", s.fill_opacity), ("stroke", s.stroke_opacity)] {
+        if v < 100 {
+            let _ = write!(out, "{key}Opacity={v};");
+        }
+    }
+    if let Some((c, direction)) = s.gradient {
+        let direction = ["south", "east", "north", "west", "radial"][usize::from(direction % 5)];
+        let _ = write!(
+            out,
+            "gradientColor={};gradientDirection={direction};",
+            color(c)
+        );
+    }
+    if s.shadow {
+        out.push_str("shadow=1;");
+    }
+    if !s.dash.is_empty() {
+        push_dash(out, &s.dash);
+    }
+    if s.underline {
+        out.push_str("fontStyle=4;");
+    }
+    if s.vertical {
+        out.push_str("horizontal=0;");
+    }
+    if s.padding != [0.; 4] {
+        let _ = write!(out, "yyPad={};", s.padding.map(num).join(" "));
+    }
+    if let Some(c) = s.label_background {
+        let _ = write!(out, "labelBackgroundColor={};", color(c));
+    }
+}
+fn arrow_name(kind: HeadKind) -> &'static str {
+    use HeadKind::*;
+    match kind {
+        Block => "block",
+        BlockThin => "blockThin",
+        Classic => "classic",
+        ClassicThin => "classicThin",
+        Open => "open",
+        OpenThin => "openThin",
+        Diamond => "diamond",
+        DiamondThin => "diamondThin",
+        Oval => "oval",
+        Box => "box",
+        HalfOpen => "openAsync",
+        HalfBlock => "async",
+        DoubleBlock => "doubleBlock",
+        Cross => "cross",
+        Dash => "dash",
+        Bar => "baseDash",
+        ErOne => "ERone",
+        ErMandatoryOne => "ERmandOne",
+        ErMany => "ERmany",
+        ErOneToMany => "ERoneToMany",
+        ErZeroToOne => "ERzeroToOne",
+        ErZeroToMany => "ERzeroToMany",
+        Circle => "circle",
+        CirclePlus => "circlePlus",
+        HalfCircle => "halfCircle",
+    }
+}
+/// `<mxCell` の開始（属性の途中まで）と、終了の後に書くもの。リンクや独自の属性があれば
+/// `<object>` で包む。
+fn cell(id: &str, value: &str, meta: &Meta) -> (String, &'static str) {
+    if *meta == Meta::default() {
+        return (format!("<mxCell id=\"{id}\" value=\"{}\"", attr(value)), "");
+    }
+    let mut out = format!("<object label=\"{}\"", attr(value));
+    let mut push = |key: &str, value: &str| {
+        let _ = write!(out, " {key}=\"{}\"", attr(value));
+    };
+    for (key, value) in [("link", &meta.link), ("tooltip", &meta.tooltip)] {
+        if !value.is_empty() {
+            push(key, value);
+        }
+    }
+    let mut used: Vec<String> = [
+        "id",
+        "label",
+        "link",
+        "tooltip",
+        "placeholders",
+        "placeholder",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    for (key, value) in &meta.attributes {
+        // XML の属性の名前に使えない文字は置き換える
+        let mut key: String = key
+            .chars()
+            .map(|c| {
+                if c.is_alphanumeric() || "-_.".contains(c) {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        if !key.starts_with(|c: char| c.is_alphabetic() || c == '_')
+            || key.to_ascii_lowercase().starts_with("xml")
+        {
+            key.insert(0, '_');
+        }
+        while used.contains(&key) {
+            key.push('_');
+        }
+        push(&key, value);
+        used.push(key);
+    }
+    let _ = write!(out, " id=\"{id}\">\n          <mxCell");
+    (out, "\n        </object>")
+}
+/// 輪郭の素材（`NodeStyle::outline`）を、塗り・線の色を持たないステンシルにする。
+fn asset_stencil(a: &Asset) -> Option<String> {
+    use tint::Paint;
+    let (w, h, parts) = tint::parts(a)?;
+    let mut out = format!(
+        "<shape w=\"{}\" h=\"{}\" aspect=\"variable\" strokewidth=\"inherit\"><foreground>",
+        num(w),
+        num(h)
+    );
+    for p in parts {
+        out.push_str("<save/>");
+        for (c, key, other) in [
+            (p.fill, "fillcolor", "strokeColor"),
+            (p.stroke, "strokecolor", "fillColor"),
+        ] {
+            let _ = match c {
+                Paint::Color(c) => write!(out, "<{key} color=\"{}\"/>", color(c)),
+                Paint::Other => write!(out, "<{key} color=\"{other}\"/>"),
+                _ => Ok(()),
+            };
+        }
+        if let Some(width) = p.width {
+            let _ = write!(out, "<strokewidth width=\"{}\"/>", num(width));
+        }
+        out.push_str("<path>");
+        for (command, values) in &p.path {
+            let (name, keys): (_, &[&str]) = match command {
+                'M' => ("move", &["x", "y"]),
+                'L' => ("line", &["x", "y"]),
+                'Q' => ("quad", &["x1", "y1", "x2", "y2"]),
+                'C' => ("curve", &["x1", "y1", "x2", "y2", "x3", "y3"]),
+                _ => ("close", &[]),
+            };
+            let _ = write!(out, "<{name}");
+            for (key, v) in keys.iter().zip(values) {
+                let _ = write!(out, " {key}=\"{}\"", num(*v));
+            }
+            out.push_str("/>");
+        }
+        out.push_str("</path>");
+        out.push_str(match (p.fill, p.stroke) {
+            (Paint::None, _) => "<stroke/>",
+            (_, Paint::None) => "<fill/>",
+            _ => "<fillstroke/>",
+        });
+        out.push_str("<restore/>");
+    }
+    out.push_str("</foreground></shape>");
+    Some(out)
 }
 
 /// 折れ線の長さの中点。
@@ -357,17 +902,19 @@ fn midpoint(points: &[Point]) -> Point {
 }
 
 /// 表示する文字と、HTML として解釈させるか。書式のない文字はそのまま渡す。
-fn label_value(text: &str, markdown: bool) -> (String, u8) {
-    let plain = label::parse(text, markdown).iter().all(|l| {
-        l.kind == label::Kind::Text
-            && l.indent == 0.
-            && l.spans.iter().all(|s| {
-                *s == label::Span {
-                    text: s.text.clone(),
-                    ..Default::default()
-                }
-            })
-    });
+/// draw.io の折り返しは HTML の文字だけに効くので、`wrap` のときは HTML にする。
+fn label_value(text: &str, markdown: bool, wrap: bool) -> (String, u8) {
+    let plain = (!wrap || text.is_empty())
+        && label::parse(text, markdown).iter().all(|l| {
+            l.kind == label::Kind::Text
+                && l.indent == 0.
+                && l.spans.iter().all(|s| {
+                    *s == label::Span {
+                        text: s.text.clone(),
+                        ..Default::default()
+                    }
+                })
+        });
     if plain {
         (text.to_owned(), 0)
     } else {
@@ -772,6 +1319,48 @@ pub fn compress(text: &str) -> String {
         .write_all(encoded.as_bytes())
         .expect("deflate into memory");
     STANDARD.encode(deflate.finish().expect("deflate into memory"))
+}
+
+/// `compress` の逆。展開後の大きさが `limit` バイトを超えるものはエラーにする。
+pub fn decompress(data: &str, limit: usize) -> Result<String> {
+    let bytes = decode_base64(data).ok_or("圧縮された図の Base64 が不正です")?;
+    let mut text = vec![];
+    flate2::read::DeflateDecoder::new(&bytes[..])
+        .take(limit as u64 + 1)
+        .read_to_end(&mut text)
+        .map_err(|_| "圧縮された図を展開できません")?;
+    if text.len() > limit {
+        return Err("展開後の図が大きすぎます".into());
+    }
+    let text = String::from_utf8(percent_decode(&text));
+    text.map_err(|_| "圧縮された図の文字コードが不正です".into())
+}
+/// 空白・末尾の `=` の有無を問わない Base64 の復号。
+pub(crate) fn decode_base64(data: &str) -> Option<Vec<u8>> {
+    let data: Vec<u8> = data
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace() && *b != b'=')
+        .collect();
+    base64::engine::general_purpose::STANDARD_NO_PAD
+        .decode(data)
+        .ok()
+}
+pub(crate) fn percent_decode(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: Option<&u8>| b.and_then(|b| char::from(*b).to_digit(16));
+        if bytes[i] == b'%'
+            && let (Some(a), Some(b)) = (hex(bytes.get(i + 1)), hex(bytes.get(i + 2)))
+        {
+            out.push((a * 16 + b) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    out
 }
 
 /// 座標（1/10000 単位まで）。

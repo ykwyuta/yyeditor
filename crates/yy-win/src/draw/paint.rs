@@ -21,6 +21,8 @@ pub struct Layer<'a> {
 }
 pub struct View<'a> {
     pub viewport: yy_draw::Rect,
+    /// 方眼の下地の色
+    pub background: u32,
     /// 方眼の間隔（画面の画素）と、文書 1 単位あたりの画素数（線の太さに使う）
     pub grid: Option<(f64, f64)>,
     pub strokes: Vec<Stroke>,
@@ -126,7 +128,7 @@ impl Painter {
                 bottom: (r.y + r.h) as f32,
             };
             t.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            let background = t.CreateSolidColorBrush(&rgb(0xffffff), None)?;
+            let background = t.CreateSolidColorBrush(&rgb(view.background), None)?;
             t.FillRectangle(&clip, &background);
             if let Some((mut step, scale)) = view.grid {
                 // 書き出し（render::scene）と同じ見た目: 細い線と、5 目ごとの濃い線

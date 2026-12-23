@@ -41,8 +41,9 @@ cargo run -p yy-draw --example sample -- target/yydraw-sample
   最多の色を選んだ色に、ほかは色相を揃えて彩度の比と明度の差を保ちます。対象がなければ明度 0.9 未満の色（線画）、
   色の値が一つもなければ `feColorMatrix` で明るさに応じて塗り直します。素材そのものは変えず、描画・`raster_flat_icons`
   （素材 ID と色ごとにキャッシュ）・draw.io の書き出しで `tint::icon_svg` を使います。
-- PNG から取り込んだ素材は SVG の中に PNG を入れた形で、usvg は入れ子の SVG の中の画像を読まないため、
-  文書の描画には現れません（draw.io では表示されます）。
+- PNG から取り込んだ素材は SVG の中に PNG を入れた形です。usvg は入れ子の SVG の中の画像を読まないため、
+  PNG・JPEG 1 枚だけの素材は `render::bitmap` で取り出し、画像を直接描きます。
+  アイコンの色を変えた PNG の素材と、図形と画像が混ざった SVG の中の画像は、文書の描画には現れません。
 - `render::fragments` は図形の後に接続線を並べ、線を図形の上に描きます（`raster_flat_icons` も同じ順）。
 - `editing::segment_handles` は経路の各区間（16 DIP 以上）の中点、`editing::drag_segment` は区間を動かした途中点を返します。
   直交線は区間を垂直方向へ平行移動し、端の区間は図形から出る 16 DIP を残して段差を作ります。直線は区間に折れ点を足します。
@@ -63,6 +64,22 @@ cargo run -p yy-draw --example sample -- target/yydraw-sample
   途中は Catmull-Rom の接線）を `Route::curve` に持ち、それを折れ線で近似した点列を `Route::points` にします。
   当たり判定・交差・矢印・draw.io は点列を、画面・SVG・PNG の線はベジェ（交差のアーチがある線だけ点列）を使います。
 - LAYR・CURV・GLNK のどれかがある文書は形式の小版数を 9 にします。
+- 「書式」の値は `style.rs` の `NodeStyle`・`LineStyle`、ページの背景色は `Page::background` です。serde の対象外にし、
+  既定と違うものだけを NSTX（図形）・LSTX（線）・PGBG（ページの背景）に、入れ子・容器は GTRE、ページだけのレイヤーは PLYR に書きます。どれかがある文書は小版数を 10 にし、
+  なければ従来と同じバイト列にします。`HeadKind` は番号で保存するため、追加は末尾に行います。
+- 回転した図形の `Node::rect` は回転前の範囲です。文書の座標との変換は `turned`・`unturned`、見た目の外接矩形は `frame`、
+  大きさの変更は動かしていない側の位置を保つ `reframe` を使います。線の端は `Document::line_end` で求めます
+  （`LineStyle::pins` は端の任意の位置。付け替えは `Connector::attach` で、古い位置を消します）。
+- 図形・線の `group` はいちばん内側のグループです。親・容器の図形・折りたたみは `Document::groups`（`nesting.rs` の
+  `GroupInfo`、既定と違うものだけ）に持ちます。`head` があるグループが容器で、選択のまとまり（`unit_of`）は容器を越えません。
+- 折りたたみは文書を変えず、描画・当たり判定・出力が `Document::shown`（中身を除き、中へつないだ線を容器の辺へ付け替えた写し）を使います。
+- 線の途中への接続は `Endpoint::OnLine { line, at }` です。`router::Index` が相手の線を先に求めます。
+  循環・相手の欠落・`MAX_CHAIN` より深いつながりは `unsettled_lines` が見つけ、`validate` が拒みます。
+- ページだけのレイヤーは `Page::layers` です。編集中のページの分は `Document::layers` にあり、共通の一覧は
+  `shared_layers` に控えます（`park_layers`・`unpark_layers`）。
+- `LineStyle::pull` は draw.io と同じ通り方です。直交線は `router::plain_path`（障害物を見ない）、曲線は
+  `geometry::pulled_segments`。結べない配置では従来の直交線に戻ります。
+- 「書式」メニューは `yy-win/src/draw/styles.rs` で、命令の番号は 200～349 です。リンクは http・https・mailto だけを開きます。
 - Windows の UI 試験（`yydraw_layers_group_edit_and_curves` など）は、Linux では `x86_64-pc-windows-gnu` 向けにビルドし
   Wine で実行して確認できます（Wine は環境変数を整理した `env -i` で起動）。
 
@@ -77,12 +94,48 @@ cargo run -p yy-draw --example sample -- target/yydraw-sample
 - 文字は `render` の本文枠（拡張図形の `text_rect`、アイコンは下 24 DIP）に合わせ、`spacingLeft/Top/Right/Bottom` で中央に置きます。
 - アイコンは名前の欄を空けて素材を置いた SVG（反転を含む）を `image=data:image/svg+xml,<Base64>` で埋め込みます。
 - 接続線は `edgeStyle=none` とし、ルーターの経路の中間点を `points` に、端を `exitX/exitY`・`entryX/entryY`
-  （`Perimeter=0`）に書きます。文字は draw.io が置く経路の長さの中点から、yydraw の位置（中ほどの点の 18 DIP 上）への差を `offset` にします。
-- グループはメンバーの外接矩形を持つ `group` セルにし、子の座標をその左上からの相対にします。
+  （`Perimeter=0`）に書きます。文字は draw.io が置く経路の長さの中点から、yydraw の位置（中ほどの点 `label::connector_anchor` の 18 DIP 上。折れない線は中点、折れる線は中ほどの頂点）への差を `offset` にします。
+- 直交・曲線の線は、読み戻し用に `yyRoute=orthogonal|curved` と元の途中点 `yyPoints=x y x y…`（親からの相対）も書きます。
+  `pull` の直交線は `yyPull=1`、折りたたんだ容器の外で見える経路を書いた線は `yyFolded=1`（読むときに経路を照合しない）です。
+  交差の「優先」は `yyJump=1`、文字の余白は `yyPad`、輪郭の図形は `yyOutline=1` で表します。
+  draw.io はこれらを使わず、保存しても残します。
+- リンク・ツールチップ・独自の属性があるセルは `<object>` で包み、端の文字は線の子の `edgeLabel` にします。
+- グループは外接矩形を持つ `group` セル、容器はその図形のセル（`container=1`）にして入れ子の親子で書き、子の座標を左上からの相対にします。
+  枠と帯だけの見出しは、条件（`drawio.rs` の `Cells`）を満たせば `swimlane` 1 セルにします。折りたたみは `collapsed` と `alternateBounds` です。
+- 線につながる端は、中点なら `source`・`target` に線の ID を、ほかは位置を固定した端と `yyOnStart`・`yyOnEnd` を書きます。
 - 図形を先に、接続線を後に書き、線を図形の上に置きます。文字色・位置・基準は `fontColor`・`align`・`verticalAlign`・
   余白（外側は負の値）にし、Markdown の書式があるときは `html=1` と `label::html` の HTML にします。
 - 結合試験は `crates/yy-draw/tests/drawio.rs` です。見た目は draw.io のビューア
   （jgraph/drawio の `viewer-static.min.js`）で描いた画像と `Renderer::png` の画像を並べて確認しました。
+
+## draw.io 形式の読み込み（内部仕様）
+
+- `drawio_import::open` は内容が XML なら `import`、そうでなければ `format::decode` で読みます（拡張子は見ません）。
+  画面は `Outcome::Opened { converted: true }` を保存先なしのタブ（`Tab::imported` に元のパス）にし、
+  `save_current` は `.drawio`・`.xml` への独自形式の保存を拒みます。
+- 入力は信頼しません。`MAX_BYTES`（ファイルと展開後の合計）・`MAX_CELLS`・`MAX_DEPTH`・XML の節の数・画像の合計を制限し、
+  DTD を認めず、親子の循環・範囲外の座標はエラーにします。最後に `Document::validate` を通します。
+- セルは親を先にした順で処理し、`Context` で原点・レイヤー・グループ・ロック・非表示を子へ渡します。
+  線の子の文字は `LineLabel` にし、線に付けたままにします。
+- ステンシルは `recognize` が、全図形・全反転の `drawio::stencil_xml` と命令・座標（0～100 に換算）を比べて元の図形を探します。
+  円柱は縦横比で形が変わるため実寸で、尻尾を動かした吹き出しは輪郭の頂点を尻尾の先とみなして作り直して比べます。
+  見つからないステンシルは `outline_svg` で SVG の素材にします。書き出しの輪郭を変えると旧版の出力を読み戻せなくなるので、
+  変えるときは旧形も候補に残します。
+- `restore_route` は `yyRoute`・`yyPoints` から線を作り、経路が書き出された途中点と一致したときだけ採用します。
+  draw.io で動かした線は折れ線のままです。値のない旧版の出力は、縦横だけの線なら直交線として試します。
+- 文字は `drawio_text` が行と書式に直し、Markdown にした結果を `label::parse` で読み直して同じ文字・書式になるときだけ
+  Markdown にします。ならないときは記号を `\` で避け、それでも違えば平文（`markdown: false`）にします。
+- yydraw にない標準図形は、`drawio_shapes::outline` が図形の大きさに合わせたステンシルを作り、輪郭の画像にします。
+  塗りと線は仮の色（`tint::PAINTS`）で作り、`NodeStyle::outline` の図形として描くときに図形の色へ置き換えます。
+  座標は draw.io の SVG 出力で測り、`dx` などの値に従う式にしています。互いの色を使う部分は `tint::Paint::Other` です。
+- 直交線の出入りする辺と折れ点は `orthogonal_ends`、実体関連・等角の線は `entity_bends`・`isometric_bends` が draw.io に合わせて決めます。
+- クラウドのアイコンは `drawio_icons` が名前（と別名の表）から同梱のカタログを探します。
+  表の行・セルは、表の `rowLines`・`columnLines` と自身の辺の指定から、線のある辺だけを描きます。
+- 見た目は draw.io 33.0.8（Web 版）の標準パレットを並べた図を draw.io の PNG 出力と比べて確認しました。
+  `tests/data/drawio-compressed.drawio` は draw.io が書き出した圧縮形式のファイルです。
+- 書式の保存・描画・往復の試験は `crates/yy-draw/tests/styles.rs`、画面は `yydraw_styles_rotate_and_keep_line_ends` です。
+- 結合試験は `crates/yy-draw/tests/drawio_import.rs`（往復・標準の XML・圧縮・異常入力）、画面は
+  `yydraw_native_edit_connect_save_and_export` です。
 
 ## 描画の再利用（内部仕様）
 

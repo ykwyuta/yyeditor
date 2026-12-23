@@ -12,6 +12,13 @@ pub const MOVE_HERE: u16 = 83;
 pub const EDIT_GROUP: u16 = 84;
 pub const EXIT_GROUP: u16 = 85;
 pub const UNLINK: u16 = 86;
+pub const CONTAIN: u16 = 88;
+pub const LEAVE: u16 = 89;
+pub const FOLD: u16 = 90;
+pub const OWN: u16 = 91;
+/// 折りたたみのつまみの、容器の左上からの位置と大きさ（画面の DIP）。
+const FOLD_AT: f64 = 3.;
+const FOLD_SIZE: f64 = 13.;
 /// レイヤーの一覧の高さ（パレットの下に置く）。
 pub const PANEL: i32 = 196;
 
@@ -20,6 +27,8 @@ pub struct Editing {
     pub group: Id,
     /// 編集を始めたときの文書（コピーの位置合わせに使う）。
     pub start: Document,
+    /// 外側のグループの編集（中のグループの編集に進んだとき）。
+    pub outer: Option<Box<Editing>>,
 }
 
 impl Tab {
@@ -29,25 +38,69 @@ impl Tab {
             .editing
             .as_ref()
             .map(|e| self.doc.group_members(e.group).into_iter().collect());
-        move |id| self.doc.is_visible(id) && members.as_ref().is_none_or(|m| m.contains(&id))
+        let folded = self.doc.folded_away();
+        move |id| {
+            !folded.contains_key(&id)
+                && self.doc.on_visible_layer(id)
+                && members.as_ref().is_none_or(|m| m.contains(&id))
+        }
     }
-    /// クリックで選ぶ単位。グループの編集中はグループの中の一つずつを選ぶ。
+    /// 編集中のグループ。
+    pub(super) fn scope(&self) -> Option<Id> {
+        self.editing.as_ref().map(|e| e.group)
+    }
+    /// クリックで選ぶ単位。グループの編集中は、その中の図形・グループを一つずつ選ぶ。
     pub(super) fn expand(&self, ids: &[Id]) -> Vec<Id> {
+        let mut out = self.doc.expanded_in(ids, self.scope());
         if self.editing.is_some() {
             let allowed = self.allowed();
-            ids.iter().copied().filter(|id| allowed(*id)).collect()
-        } else {
-            self.doc.expanded_selection(ids)
+            out.retain(|id| allowed(*id));
         }
+        out
     }
     /// 選べない図形への接続は、その位置での自由な端にする。
     pub(super) fn usable(&self, e: Endpoint) -> Endpoint {
         match e {
-            Endpoint::Attached { node, .. } if !self.allowed()(node) => {
-                Endpoint::Free(self.doc.endpoint(e))
-            }
-            _ => e,
+            Endpoint::Free(_) => e,
+            _ if e.target().is_some_and(self.allowed()) => e,
+            _ => Endpoint::Free(self.doc.endpoint(e)),
         }
+    }
+    /// 線の端 `e` が図形につながらないとき、`p` の近くの線の途中につなぐ。`own` は端を動かす線。
+    pub(super) fn onto_line(&self, e: Endpoint, p: Point, own: Option<Id>) -> Endpoint {
+        if !matches!(e, Endpoint::Free(_)) {
+            return e;
+        }
+        let tolerance = 6. / self.zoom;
+        (self.doc.attach_line(p, tolerance, own, self.allowed())).unwrap_or(e)
+    }
+    /// 折りたたみのつまみ: 容器のグループと、左上の点。
+    pub(super) fn folds(&self) -> Vec<(Id, Rect)> {
+        let size = FOLD_SIZE / self.zoom;
+        let at = FOLD_AT / self.zoom;
+        let mut out = vec![];
+        if self.doc.groups.values().all(|g| g.head.is_none()) {
+            return out;
+        }
+        let allowed = self.allowed();
+        let tree = self.doc.tree();
+        for n in &self.doc.nodes {
+            let r = n.rect;
+            if let Some(g) = tree.container(n.id)
+                && r.w.min(r.h) >= size + 2. * at
+                && allowed(n.id)
+            {
+                let corner = n.turned(Point::new(r.x + at + size / 2., r.y + at + size / 2.));
+                let r = Rect {
+                    x: corner.x - size / 2.,
+                    y: corner.y - size / 2.,
+                    w: size,
+                    h: size,
+                };
+                out.push((g, r));
+            }
+        }
+        out
     }
     /// 画面に描く文書（グループの編集中はそのグループだけ）。
     pub(super) fn view(&self) -> Document {
@@ -61,26 +114,11 @@ impl Tab {
         let Some(group) = self.editing.as_ref().map(|e| e.group) else {
             return;
         };
-        let mut old = HashSet::new();
-        for n in &mut self.doc.nodes {
-            if ids.contains(&n.id) {
-                if let Some(g) = n.group.filter(|g| *g != group) {
-                    old.insert(g);
-                }
-                n.group = Some(group);
-            }
-        }
-        for c in &mut self.doc.connectors {
-            if ids.contains(&c.id) {
-                if let Some(g) = c.group.filter(|g| *g != group) {
-                    old.insert(g);
-                }
-                c.group = Some(group);
-            }
-        }
-        for g in old {
-            self.doc.links.remove(&g);
-        }
+        let tree = self.doc.tree();
+        let outside: Vec<Id> = (ids.iter().copied())
+            .filter(|id| !tree.inside(self.doc.group_of(*id), group))
+            .collect();
+        self.doc.place(&outside, Some(group), None);
     }
 }
 
@@ -309,7 +347,7 @@ impl App {
                 let groups: HashSet<Id> = tab
                     .selected
                     .iter()
-                    .filter_map(|id| tab.doc.group_of(*id))
+                    .filter_map(|id| tab.doc.unit_of(*id, tab.scope()))
                     .collect();
                 if groups.is_empty() {
                     self.status("リンクを解除するグループを選んでください");
@@ -322,18 +360,81 @@ impl App {
                 });
                 self.status("グループのリンクを解除しました（編集はほかのコピーへ反映しません）");
             }
+            CONTAIN => {
+                let scope = self.tabs[self.tab].scope();
+                let ids = self.tabs[self.tab].selected.clone();
+                let mut result = Ok(0);
+                self.edit_layers(|doc| result = doc.make_container(&ids, scope));
+                match result {
+                    Ok(group) => {
+                        let tab = self.current();
+                        let head = tab.doc.groups.get(&group).and_then(|g| g.head);
+                        tab.selected = tab.expand(&head.into_iter().collect::<Vec<_>>());
+                        self.properties();
+                        self.invalidate();
+                        self.status("容器にしました（容器を動かすと中身も動きます。中の図形は 1 つずつ選べます）");
+                    }
+                    Err(e) => self.status(&e),
+                }
+            }
+            LEAVE => {
+                let scope = self.tabs[self.tab].scope();
+                let ids = self.tabs[self.tab].selected.clone();
+                let mut left = false;
+                self.edit_layers(|doc| left = doc.leave_container(&ids, scope));
+                self.status(if left {
+                    "容器の外へ出しました"
+                } else {
+                    "容器に入っている図形・線を選んでください"
+                });
+            }
+            FOLD => {
+                let tab = &self.tabs[self.tab];
+                let ids = tab.selected.iter();
+                let groups: Vec<Id> = ids.filter_map(|id| tab.doc.container_of(*id)).collect();
+                if groups.is_empty() {
+                    self.status("折りたたむ容器を選んでください");
+                }
+                self.toggle_folds(&groups);
+            }
+            OWN => {
+                let own = !self.tabs[self.tab].doc.own_layers();
+                self.edit_layers(|doc| doc.set_own_layers(own));
+                self.status(if own {
+                    "このページだけのレイヤーにしました"
+                } else {
+                    "全ページ共通のレイヤーに戻しました"
+                });
+            }
             _ => return false,
         }
         true
     }
+    /// 容器を折りたたむ・開く。
+    pub(super) fn toggle_folds(&mut self, groups: &[Id]) {
+        if groups.is_empty() {
+            return;
+        }
+        self.edit_layers(|doc| {
+            for g in groups {
+                doc.toggle_fold(*g);
+            }
+        });
+        let tab = &mut self.tabs[self.tab];
+        let folded = tab.doc.folded_away();
+        tab.selected.retain(|id| !folded.contains_key(id));
+        self.properties();
+    }
     /// 選んだグループの編集を始める（そのグループだけを表示する）。
     pub(super) fn enter_group(&mut self) {
         let tab = &self.tabs[self.tab];
-        if tab.editing.is_some() {
-            return;
-        }
-        let Some(group) = tab.selected.iter().find_map(|id| tab.doc.group_of(*id)) else {
-            self.status("編集するグループを選んでください");
+        let scope = tab.scope();
+        let Some(group) = (tab.selected.iter()).find_map(|id| tab.doc.unit_of(*id, scope)) else {
+            self.status(if scope.is_some() {
+                "中のグループを編集するには、そのグループを選んでください"
+            } else {
+                "編集するグループを選んでください"
+            });
             return;
         };
         let copies = tab.doc.linked_copies(group);
@@ -341,6 +442,7 @@ impl App {
         tab.editing = Some(Editing {
             group,
             start: tab.doc.clone(),
+            outer: tab.editing.take().map(Box::new),
         });
         tab.selected.clear();
         self.properties();
@@ -349,7 +451,7 @@ impl App {
             "グループを編集中（リンクしたコピー {copies} 個に反映） / Esc・空白をダブルクリックで終了"
         ));
     }
-    /// グループの編集を終え、リンクしたコピーへ反映する。
+    /// グループの編集を終え、リンクしたコピーへ反映する。中のグループの編集なら外側へ戻る。
     pub(super) fn exit_group(&mut self) {
         let tab = self.current();
         let Some(editing) = tab.editing.take() else {
@@ -358,9 +460,8 @@ impl App {
         let before = tab.doc.clone();
         let count = tab.doc.sync_group(&editing.start, editing.group);
         tab.history.commit(before, &tab.doc);
-        tab.selected = tab
-            .doc
-            .expanded_selection(&tab.doc.group_members(editing.group));
+        tab.editing = editing.outer.map(|e| *e);
+        tab.selected = tab.expand(&tab.doc.group_members(editing.group));
         self.properties();
         self.refresh_tabs();
         self.invalidate();

@@ -27,6 +27,10 @@ pub struct Span {
     pub link: bool,
     /// 行頭の記号（箇条書きの点・番号・引用の線）。
     pub marker: bool,
+    pub underline: bool,
+    /// この部分だけの色・大きさ（DIP）。
+    pub color: Option<u32>,
+    pub size: Option<f64>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -189,7 +193,8 @@ pub fn parse(text: &str, markdown: bool) -> Vec<Line> {
     out
 }
 
-/// 行の中の強調・コード・取り消し線・リンク。
+/// 行の中の強調・コード・取り消し線・リンクと、下線 `<u>…</u>`・色と大きさ
+/// `<font color="#ff0000" size="18">…</font>`。
 pub fn inline(text: &str) -> Vec<Span> {
     let chars: Vec<char> = text.chars().collect();
     let mut out: Vec<Span> = vec![];
@@ -244,6 +249,23 @@ pub fn inline(text: &str) -> Vec<Span> {
             i = end + 1;
             continue;
         }
+        if c == '<'
+            && let Some((inner, end, tag)) = tag(&chars, i)
+        {
+            flush(&mut out, &mut buffer, &style);
+            let inner: String = chars[inner..end - tag.close].iter().collect();
+            for mut s in inline(&inner) {
+                s.bold |= style.bold;
+                s.italic |= style.italic;
+                s.strike |= style.strike;
+                s.underline |= tag.underline;
+                s.color = s.color.or(tag.color);
+                s.size = s.size.or(tag.size);
+                out.push(s);
+            }
+            i = end;
+            continue;
+        }
         if (c == '*' || c == '_' || c == '~') && next == Some(c) {
             let pattern = [c, c];
             let active = if c == '~' { style.strike } else { style.bold };
@@ -281,6 +303,76 @@ pub fn inline(text: &str) -> Vec<Span> {
     out
 }
 
+struct Tag {
+    underline: bool,
+    color: Option<u32>,
+    size: Option<f64>,
+    /// 終了タグの文字数。
+    close: usize,
+}
+/// `at` から始まる `<u>`・`<font …>` の、中身の始まり・終了タグの後の位置・書式。
+/// 終了タグのないもの・知らない属性のものはタグとみなさない。
+fn tag(chars: &[char], at: usize) -> Option<(usize, usize, Tag)> {
+    let starts = |i: usize, s: &str| {
+        s.chars()
+            .enumerate()
+            .all(|(k, c)| chars.get(i + k) == Some(&c))
+    };
+    let (open, close) = if starts(at, "<u>") {
+        ("<u>", "</u>")
+    } else if starts(at, "<font ") {
+        ("<font ", "</font>")
+    } else {
+        return None;
+    };
+    let mut tag = Tag {
+        underline: open == "<u>",
+        color: None,
+        size: None,
+        close: close.len(),
+    };
+    let mut inner = at + open.len();
+    if !tag.underline {
+        let end = (inner..chars.len().min(inner + 100)).find(|i| chars[*i] == '>')?;
+        let attributes: String = chars[inner..end].iter().collect();
+        for a in attributes.split_whitespace() {
+            let (key, value) = a.split_once('=')?;
+            let value = value.trim_matches(['"', '\'']);
+            match key {
+                "color" => {
+                    let hex = value.strip_prefix('#').filter(|h| h.len() == 6)?;
+                    tag.color = Some(u32::from_str_radix(hex, 16).ok()?);
+                }
+                "size" => {
+                    tag.size = Some(value.parse().ok().filter(|v| (4.0..=512.).contains(v))?);
+                }
+                _ => return None,
+            }
+        }
+        inner = end + 1;
+    }
+    let mut depth = 1;
+    let mut i = inner;
+    while i < chars.len() {
+        if chars[i] == '\\' {
+            i += 2;
+            continue;
+        }
+        if chars[i] == '<' {
+            if starts(i, close) {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((inner, i + close.len(), tag));
+                }
+            } else if starts(i, open) {
+                depth += 1;
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 /// 文字 1 字の幅（em）。
 pub fn char_width(c: char) -> f64 {
     let u = c as u32;
@@ -300,6 +392,8 @@ pub fn text_width(text: &str, size: f64) -> f64 {
 pub struct Laid {
     pub line: Line,
     pub size: f64,
+    /// 行の中でいちばん大きな文字の大きさ。
+    pub tall: f64,
     pub width: f64,
     pub height: f64,
 }
@@ -310,31 +404,120 @@ pub struct Block {
     pub width: f64,
     pub height: f64,
 }
+fn scale(kind: Kind) -> f64 {
+    match kind {
+        Kind::Heading(1) => 1.6,
+        Kind::Heading(2) => 1.35,
+        Kind::Heading(3) => 1.15,
+        _ => 1.,
+    }
+}
+/// 幅に収まらない行を、空白か全角文字の境目で折り返す。
+fn wrap(line: Line, width: f64, size: f64) -> Vec<Line> {
+    let size = size * scale(line.kind);
+    let limit = width - line.indent * size;
+    if line.kind == Kind::Rule || limit < size * 2. {
+        return vec![line];
+    }
+    let chars: Vec<(char, usize, f64)> = line
+        .spans
+        .iter()
+        .enumerate()
+        .flat_map(|(i, s)| {
+            let size = s.size.unwrap_or(size);
+            s.text.chars().map(move |c| (c, i, char_width(c) * size))
+        })
+        .collect();
+    if chars.iter().map(|c| c.2).sum::<f64>() <= limit + 1e-6 {
+        return vec![line];
+    }
+    let mut out = vec![];
+    let mut start = 0;
+    while start < chars.len() {
+        let mut used = 0.;
+        let mut end = chars.len();
+        let mut breakable = None;
+        for i in start..chars.len() {
+            let c = chars[i].0;
+            if i > start
+                && (char_width(c) >= 1.
+                    || chars[i - 1].0 == ' '
+                    || char_width(chars[i - 1].0) >= 1.)
+                // 句読点・閉じかっこは行頭に置かない
+                && !"、。，．・：；！？）」』】〉》ー".contains(c)
+            {
+                breakable = Some(i);
+            }
+            used += chars[i].2;
+            if used > limit + 1e-6
+                && c != ' '
+                && let Some(at) = breakable
+            {
+                end = at;
+                break;
+            }
+        }
+        let stop = if end < chars.len() {
+            let last = chars[start..end].iter().rposition(|c| c.0 != ' ');
+            last.map_or(end, |i| start + i + 1)
+        } else {
+            end
+        };
+        let mut spans: Vec<(usize, Span)> = vec![];
+        for &(c, span, _) in &chars[start..stop] {
+            match spans.last_mut() {
+                Some((i, s)) if *i == span => s.text.push(c),
+                _ => spans.push((
+                    span,
+                    Span {
+                        text: c.into(),
+                        ..line.spans[span].clone()
+                    },
+                )),
+            }
+        }
+        out.push(Line {
+            spans: spans.into_iter().map(|s| s.1).collect(),
+            ..line
+        });
+        start = end;
+    }
+    out
+}
 pub fn layout(text: &str, markdown: bool, size: f64) -> Block {
+    layout_within(text, markdown, size, None)
+}
+/// `width` があれば、その幅で折り返す。
+pub fn layout_within(text: &str, markdown: bool, size: f64, width: Option<f64>) -> Block {
     let lines: Vec<_> = parse(text, markdown)
         .into_iter()
+        .flat_map(|line| match width {
+            Some(width) => wrap(line, width, size),
+            None => vec![line],
+        })
         .map(|line| {
-            let size = size
-                * match line.kind {
-                    Kind::Heading(1) => 1.6,
-                    Kind::Heading(2) => 1.35,
-                    Kind::Heading(3) => 1.15,
-                    _ => 1.,
-                };
+            let size = size * scale(line.kind);
             let width = line.indent * size
                 + line
                     .spans
                     .iter()
-                    .map(|s| text_width(&s.text, size))
+                    .map(|s| text_width(&s.text, s.size.unwrap_or(size)))
                     .sum::<f64>();
+            let tall = line
+                .spans
+                .iter()
+                .map(|s| s.size.unwrap_or(size))
+                .reduce(f64::max)
+                .unwrap_or(size);
             let height = if line.kind == Kind::Rule {
                 size * 0.8
             } else {
-                size * LINE_HEIGHT
+                tall * LINE_HEIGHT
             };
             Laid {
                 line,
                 size,
+                tall,
                 width,
                 height,
             }
@@ -347,6 +530,13 @@ pub fn layout(text: &str, markdown: bool, size: f64) -> Block {
     }
 }
 impl Block {
+    /// 行頭の記号を除いて、すべての文字に下線を引く。
+    fn underlined(mut self, on: bool) -> Self {
+        for s in self.lines.iter_mut().flat_map(|l| &mut l.line.spans) {
+            s.underline |= on && !s.marker;
+        }
+        self
+    }
     /// `area` の中で `anchor` に揃えたときの塊の範囲。
     pub fn rect(&self, area: Rect, anchor: Anchor, pad: f64) -> Rect {
         let x = match anchor.horizontal() {
@@ -378,17 +568,29 @@ pub struct Placement {
     pub pad: f64,
     /// アイコンの画像を描く範囲（アイコン以外は `None`）。
     pub image: Option<Rect>,
+    /// 文字を `area` の中心を軸に反時計回りに 90° 回す（`area` は回す前の範囲）。
+    pub vertical: bool,
 }
 impl Placement {
     pub fn rect(&self) -> Rect {
-        self.block.rect(self.area, self.anchor, self.pad)
+        let r = self.block.rect(self.area, self.anchor, self.pad);
+        if !self.vertical {
+            return r;
+        }
+        let c = self.area.center();
+        Rect {
+            x: c.x + (r.y - c.y),
+            y: c.y - (r.x + r.w - c.x),
+            w: r.h,
+            h: r.w,
+        }
     }
 }
 /// 実際に使う位置（既定を図形ごとの位置にする）。
 pub fn position(n: &Node) -> LabelPosition {
     match (n.text.position, n.shape) {
         (_, Shape::Text) => LabelPosition::Center,
-        (LabelPosition::Auto, Shape::Icon) => LabelPosition::Bottom,
+        (LabelPosition::Auto, Shape::Icon) if !n.style.outline => LabelPosition::Bottom,
         (LabelPosition::Auto, _) => LabelPosition::Center,
         (p, _) => p,
     }
@@ -398,7 +600,7 @@ pub fn outside(n: &Node) -> bool {
     match position(n) {
         LabelPosition::Center => false,
         LabelPosition::Left | LabelPosition::Right => true,
-        _ => n.shape != Shape::Icon,
+        _ => n.shape != Shape::Icon || n.style.outline,
     }
 }
 fn anchor_of(h: i8, v: i8) -> Anchor {
@@ -407,8 +609,22 @@ fn anchor_of(h: i8, v: i8) -> Anchor {
 /// 図形の文字の配置。外側の文字は大きさに合わせて図形から一定の間隔を空け、
 /// アイコンの名前は名前の大きさに合わせて画像を縮め、重ならないようにする。
 pub fn placement(n: &Node) -> Placement {
-    let block = layout(&n.label, n.text.markdown, n.font_size);
     let r = n.rect;
+    let [left, top, right, bottom] = n.style.padding;
+    let width = n.style.wrap.then(|| {
+        let inner = position(n) == LabelPosition::Center;
+        let area = shapes::node_geometry(n)
+            .filter(|_| inner)
+            .map_or(r, |g| g.text_rect(r));
+        let width = if inner && n.style.vertical {
+            area.h
+        } else {
+            area.w
+        };
+        width - 4. - if inner { left + right } else { 0. }
+    });
+    let block =
+        layout_within(&n.label, n.text.markdown, n.font_size, width).underlined(n.style.underline);
     let anchor = n.text.anchor;
     let pad_for = |a: Anchor| {
         if a.horizontal() != 0 || a.vertical() != 0 {
@@ -417,7 +633,7 @@ pub fn placement(n: &Node) -> Placement {
             0.
         }
     };
-    if n.shape == Shape::Icon {
+    if n.shape == Shape::Icon && !n.style.outline {
         let band_h = (block.height + 4.).max(ICON_BAND);
         let band_w = (block.width + 8.).max(ICON_BAND);
         // 名前の欄が大きいときは画像を縮め、それでも足りなければ欄を図形の外へ伸ばす
@@ -478,6 +694,7 @@ pub fn placement(n: &Node) -> Placement {
             area,
             anchor,
             image: Some(image),
+            vertical: false,
         };
     }
     let outer = shapes::visual_rect(n);
@@ -527,15 +744,39 @@ pub fn placement(n: &Node) -> Placement {
             (area, anchor, pad_for(anchor))
         }
     };
+    // 縦向きの文字は、縦横を入れ替えた範囲に並べてから回す
+    let vertical = n.style.vertical && position(n) == LabelPosition::Center;
+    let area = if vertical {
+        let c = area.center();
+        Rect {
+            x: c.x - area.h / 2.,
+            y: c.y - area.w / 2.,
+            w: area.h,
+            h: area.w,
+        }
+    } else {
+        area
+    };
+    let area = if position(n) == LabelPosition::Center {
+        Rect {
+            x: area.x + left,
+            y: area.y + top,
+            w: area.w - left - right,
+            h: area.h - top - bottom,
+        }
+    } else {
+        area
+    };
     Placement {
         block,
         area,
         anchor,
         pad,
         image: None,
+        vertical,
     }
 }
-/// 図形の文字の範囲（文書の座標）。文字がなければ大きさ 0。
+/// 図形の文字の範囲（回転する前の座標）。文字がなければ大きさ 0。
 pub fn node_label_rect(n: &Node) -> Rect {
     if n.label.is_empty() {
         let c = n.rect.center();
@@ -591,7 +832,7 @@ pub fn svg(
             0 => x - (laid.width - line.indent * size) / 2.,
             _ => x - (laid.width - line.indent * size),
         };
-        let baseline = top + size * BASELINE;
+        let baseline = top + laid.tall * BASELINE;
         match line.kind {
             Kind::Rule => {
                 let y = top + laid.height / 2.;
@@ -626,13 +867,14 @@ pub fn svg(
                     // インラインのコードの背景
                     let mut cursor = left;
                     for span in &line.spans {
+                        let size = span.size.unwrap_or(size);
                         let w = text_width(&span.text, size);
                         if span.code {
                             let _ = write!(
                                 s,
                                 "<rect x='{}' y='{}' width='{}' height='{}' rx='2' fill='{}'/>",
                                 num(cursor - 1.),
-                                num(top + size * 0.1),
+                                num(baseline - size * 0.9),
                                 num(w + 2.),
                                 num(size * 1.15),
                                 color(CODE_BACKGROUND)
@@ -661,6 +903,7 @@ pub fn svg(
                     // 斜体は字形を傾けるため、断片ごとに位置を決めて描く
                     let mut cursor = left;
                     for span in &line.spans {
+                        let size = span.size.unwrap_or(size);
                         let w = text_width(&span.text, size);
                         let skew = if span.italic {
                             format!(
@@ -713,9 +956,13 @@ fn span_attrs(span: &Span, kind: Kind, fill: u32, size: f64) -> String {
     } else if span.link {
         LINK_COLOR
     } else {
-        fill
+        span.color.unwrap_or(fill)
     };
     let mut a = format!(" fill='{}'", color(c));
+    let size = span.size.unwrap_or(size);
+    if span.size.is_some() {
+        let _ = write!(a, " font-size='{size}'");
+    }
     if span.bold {
         let _ = write!(
             a,
@@ -724,7 +971,7 @@ fn span_attrs(span: &Span, kind: Kind, fill: u32, size: f64) -> String {
             num(size * 0.045)
         );
     }
-    let decoration = match (span.link, span.strike) {
+    let decoration = match (span.link || span.underline, span.strike) {
         (true, true) => Some("underline line-through"),
         (true, false) => Some("underline"),
         (false, true) => Some("line-through"),
@@ -742,23 +989,119 @@ pub fn node_svg(s: &mut String, family: &str, n: &Node) {
         return;
     }
     let p = placement(n);
-    svg(s, family, &p.block, p.area, p.anchor, p.pad, n.text.color);
-}
-/// 接続線の文字の SVG（`anchor` は経路の中ほどの点）。
-pub fn connector_svg(s: &mut String, family: &str, c: &Connector, at: Point) {
-    if c.label.is_empty() {
-        return;
+    if p.vertical {
+        let c = p.area.center();
+        let _ = write!(s, "<g transform='rotate(-90 {} {})'>", c.x, c.y);
     }
-    let block = layout(&c.label, c.text.markdown, 14.);
+    if let Some(b) = n.style.label_background.filter(|_| !n.label.is_empty()) {
+        background(s, p.block.rect(p.area, p.anchor, p.pad), b);
+    }
     svg(
         s,
-        family,
-        &block,
-        connector_area(at),
-        Anchor::Center,
-        0.,
-        c.text.color,
+        font(&n.style.font, family),
+        &p.block,
+        p.area,
+        p.anchor,
+        p.pad,
+        n.text.color,
     );
+    if p.vertical {
+        s.push_str("</g>");
+    }
+}
+/// 文字の背景。
+fn background(s: &mut String, r: Rect, fill: u32) {
+    let _ = write!(
+        s,
+        "<rect x='{}' y='{}' width='{}' height='{}' fill='{}'/>",
+        num(r.x - 1.),
+        num(r.y),
+        num(r.w + 2.),
+        num(r.h),
+        color(fill)
+    );
+}
+fn font<'a>(own: &'a str, document: &'a str) -> &'a str {
+    if own.is_empty() { document } else { own }
+}
+/// 接続線の文字 1 つ（文字の塊・中心・背景・色）。
+struct Placed {
+    block: Block,
+    center: Point,
+    background: Option<u32>,
+    color: u32,
+}
+impl Placed {
+    fn rect(&self) -> Rect {
+        Rect {
+            x: self.center.x - self.block.width / 2.,
+            y: self.center.y - self.block.height / 2.,
+            w: self.block.width,
+            h: self.block.height,
+        }
+    }
+}
+fn placed(c: &Connector, points: &[Point]) -> Vec<Placed> {
+    if points.len() < 2 {
+        return vec![];
+    }
+    let mut out = vec![];
+    if !c.label.is_empty() {
+        out.push(Placed {
+            block: layout(&c.label, c.text.markdown, c.style.label_size)
+                .underlined(c.style.underline),
+            center: c.style.label_place.map_or_else(
+                || connector_area(connector_anchor(points)).center(),
+                |p| p.point(points),
+            ),
+            background: c.style.label_background,
+            color: c.text.color,
+        });
+    }
+    out.extend(c.style.labels.iter().map(|l| Placed {
+        block: layout(&l.text, l.markdown, l.size),
+        center: l.place.point(points),
+        background: l.background,
+        color: l.color,
+    }));
+    out
+}
+/// 位置を決めて置いた線の文字の範囲（当たり判定と図の範囲に使う）。
+pub fn placed_rects(c: &Connector, points: &[Point]) -> Vec<Rect> {
+    let skip = usize::from(!c.label.is_empty() && c.style.label_place.is_none());
+    placed(c, points)
+        .iter()
+        .skip(skip)
+        .map(Placed::rect)
+        .collect()
+}
+/// 接続線の文字の SVG と、それぞれの中心（SVG は中心を原点に書く）。
+pub fn connector_svgs(family: &str, c: &Connector, points: &[Point]) -> Vec<(String, Point)> {
+    placed(c, points)
+        .into_iter()
+        .map(|p| {
+            let mut s = String::new();
+            let center = p.center;
+            let r = Placed {
+                center: Point::default(),
+                ..p
+            };
+            let area = r.rect();
+            if let Some(b) = r.background {
+                background(&mut s, area, b);
+            }
+            let family = font(&c.style.font, family);
+            svg(&mut s, family, &r.block, area, Anchor::Center, 0., r.color);
+            (s, center)
+        })
+        .collect()
+}
+/// 接続線の文字を置く、経路の中ほどの点。折れない線は中点、折れる線は中ほどの頂点。
+pub fn connector_anchor(points: &[Point]) -> Point {
+    match points {
+        [a, b] => Point::new((a.x + b.x) / 2., (a.y + b.y) / 2.),
+        _ => points.get(points.len() / 2).copied().unwrap_or_default(),
+    }
 }
 /// 接続線の文字を中央に揃える範囲（従来の位置: 中ほどの点の 18 DIP 上）。
 pub fn connector_area(at: Point) -> Rect {
@@ -809,8 +1152,18 @@ pub fn html(text: &str, markdown: bool) -> String {
             if span.strike {
                 t = format!("<s>{t}</s>");
             }
-            if span.link {
+            if span.link || span.underline {
                 t = format!("<u>{t}</u>");
+            }
+            if span.color.is_some() || span.size.is_some() {
+                let mut css = String::new();
+                if let Some(c) = span.color {
+                    let _ = write!(css, "color:{};", color(c));
+                }
+                if let Some(v) = span.size {
+                    let _ = write!(css, "font-size:{}px;", num(v));
+                }
+                t = format!("<font style=\"{css}\">{t}</font>");
             }
             out.push_str(&t);
         }

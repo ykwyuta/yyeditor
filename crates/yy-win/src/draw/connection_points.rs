@@ -9,11 +9,14 @@ impl App {
         let doc = &self.tabs[self.tab].doc;
         let zoom = self.tabs[self.tab].zoom;
         let q = self.document_point(p);
+        // 非表示のレイヤー・折りたたんだ容器・編集中のグループの外の図形には接続点を出さない
+        let tab = &self.tabs[self.tab];
+        let allowed = tab.allowed();
         let node = if inside {
             doc.nodes
                 .iter()
                 .rev()
-                .find(|n| n.rect.expand(8. / zoom).contains(q))
+                .find(|n| n.rect.expand(8. / zoom).contains(n.unturned(q)) && allowed(n.id))
                 .map(|n| n.id)
         } else {
             None
@@ -38,9 +41,6 @@ impl App {
         } else {
             doc.nearest_port(q, 6. / zoom)
         };
-        // 非表示のレイヤー・編集中のグループの外の図形には接続点を出さない
-        let tab = &self.tabs[self.tab];
-        let allowed = tab.allowed();
         let port =
             port.filter(|e| !matches!(e, Endpoint::Attached { node, .. } if !allowed(*node)));
         let node = match port {
@@ -63,6 +63,7 @@ impl App {
                     Drag::Move { .. }
                         | Drag::Resize { .. }
                         | Drag::Tail { .. }
+                        | Drag::Rotate { .. }
                         | Drag::Pan { .. }
                         | Drag::Box { .. }
                 )

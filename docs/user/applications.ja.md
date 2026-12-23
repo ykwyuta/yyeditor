@@ -154,7 +154,7 @@ yyfilemanager のジョブ・索引・操作記録は共通設定フォルダの
 
 - [yydbmanager](yydbmanager.md): 7DBへの接続、SQL、共通の計画表示、ERの設計・YAML・Markdown出力。
 - [yymerge](yymerge.md): 2/3方向比較・マージ、同期、Office・画像・PDFの読み取り専用比較、左右別の文字コード指定。
-- [yydraw](yydraw.md): 構成図、アイコン、接続点、グループ・整列、独自保存、SVG/PNG・draw.io出力。
+- [yydraw](yydraw.md): 構成図、アイコン、接続点、グループ・整列、独自保存、SVG/PNG・draw.io出力、draw.io読み込み。
 - [YY3Designer](yy3designer.md): ドット絵・画像変換、厚みと6方向の3D化、丸み、編集可能な作例。
 
 ## ライセンス

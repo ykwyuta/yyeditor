@@ -3,6 +3,10 @@ pub mod assets;
 pub mod catalog;
 pub mod drawing;
 pub mod drawio;
+mod drawio_icons;
+pub mod drawio_import;
+mod drawio_shapes;
+mod drawio_text;
 pub mod editing;
 pub mod format;
 pub mod geometry;
@@ -12,16 +16,20 @@ pub mod label;
 pub mod layers;
 pub mod layout;
 pub mod library;
+pub mod nesting;
 mod pages;
 pub mod ports;
 pub mod render;
 pub mod router;
 pub mod search;
 pub mod shapes;
+pub mod style;
 pub mod tint;
 
+pub use nesting::GroupInfo;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+pub use style::{Head, HeadKind, LineLabel, LineStyle, Meta, NodeStyle, Place, Wide};
 
 pub type Id = u64;
 pub type Result<T> = std::result::Result<T, String>;
@@ -333,6 +341,9 @@ pub struct Node {
     /// 置いているレイヤー（`Layer::id`）。LAYR チャンクに保存する。
     #[serde(skip)]
     pub layer: Id,
+    /// 回転・透明度・破線など。NSTX チャンクに保存する。
+    #[serde(skip)]
+    pub style: NodeStyle,
 }
 /// お絵描きソフトのレイヤー。`Document::layers` の後ろほど手前に描く。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -354,7 +365,15 @@ impl Layer {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Endpoint {
     Free(Point),
-    Attached { node: Id, side: u8 },
+    Attached {
+        node: Id,
+        side: u8,
+    },
+    /// 別の線の途中。`at` は線に沿った割合（0 始点、1 終点）。
+    OnLine {
+        line: Id,
+        at: f64,
+    },
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Jump {
@@ -391,6 +410,9 @@ pub struct Connector {
     /// 置いているレイヤー（`Layer::id`）。
     #[serde(skip)]
     pub layer: Id,
+    /// 矢じり・文字の位置など。LSTX チャンクに保存する。
+    #[serde(skip)]
+    pub style: LineStyle,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Asset {
@@ -417,7 +439,7 @@ pub struct Document {
     pub packs: Vec<library::Pack>,
     #[serde(skip)]
     pub extra_chunks: Vec<format::Chunk>,
-    /// レイヤー（全ページ共通、奥から手前の順）。LAYR チャンクに保存する。
+    /// 編集中のページのレイヤー（奥から手前の順）。ふつうは全ページ共通。LAYR チャンクに保存する。
     #[serde(skip)]
     pub layers: Vec<Layer>,
     /// 新しい図形・線を置くレイヤー。
@@ -427,6 +449,18 @@ pub struct Document {
     /// 自分の ID をリンクにする。GLNK チャンクに保存する。
     #[serde(skip)]
     pub links: std::collections::BTreeMap<Id, Id>,
+    /// グループの親・容器・折りたたみ（既定と違うものだけ）。GTRE チャンクに保存する。
+    #[serde(skip)]
+    pub groups: std::collections::BTreeMap<Id, GroupInfo>,
+    /// 編集中のページが自分だけのレイヤーを持つときの、全ページ共通のレイヤーの控え。
+    #[serde(skip)]
+    pub shared_layers: Option<PageLayers>,
+}
+/// 編集中でないページのレイヤー。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PageLayers {
+    pub layers: Vec<Layer>,
+    pub active: Id,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Page {
@@ -435,6 +469,13 @@ pub struct Page {
     pub height: f64,
     pub nodes: Vec<Node>,
     pub connectors: Vec<Connector>,
+    /// 背景色。`None` は白（書き出しでは出力の設定の背景色）。PGBG チャンクに保存する。
+    #[serde(skip)]
+    pub background: Option<u32>,
+    /// このページだけのレイヤー。`None` は全ページ共通。編集中のページでは中身を
+    /// `Document::layers` に置き、ここは空にする。PLYR チャンクに保存する。
+    #[serde(skip)]
+    pub layers: Option<PageLayers>,
 }
 impl Default for Page {
     fn default() -> Self {
@@ -444,6 +485,8 @@ impl Default for Page {
             height: 794.,
             nodes: vec![],
             connectors: vec![],
+            background: None,
+            layers: None,
         }
     }
 }
@@ -468,6 +511,8 @@ impl Default for Document {
             layers: vec![Layer::base()],
             active_layer: 0,
             links: Default::default(),
+            groups: Default::default(),
+            shared_layers: None,
         }
     }
 }
@@ -521,6 +566,7 @@ impl Document {
             text: TextStyle::default(),
             icon_color: None,
             layer: self.active_layer,
+            style: NodeStyle::default(),
         });
         id
     }
@@ -544,6 +590,7 @@ impl Document {
             text: TextStyle::default(),
             curved: false,
             layer: self.active_layer,
+            style: LineStyle::default(),
         });
         id
     }
@@ -554,105 +601,110 @@ impl Document {
                 .node(node)
                 .map(|n| ports::point(n, side))
                 .unwrap_or_default(),
+            Endpoint::OnLine { line, at } => router::Index::new(self).on_line(line, at),
         }
     }
     pub fn attach(&self, p: Point) -> Endpoint {
         self.attach_near(p, 8.)
     }
     pub fn delete(&mut self, selected: &[Id]) {
+        let selected: HashSet<Id> = self.with_contents(selected).into_iter().collect();
         // Keep the visible end of a connection when its attached shape is deleted.
-        let points: Vec<_> = self
-            .connectors
-            .iter()
-            .map(|c| (self.endpoint(c.start), self.endpoint(c.end)))
-            .collect();
-        for (c, (a, b)) in self.connectors.iter_mut().zip(points) {
-            if matches!(c.start,Endpoint::Attached{node,..} if selected.contains(&node)) {
-                c.start = Endpoint::Free(a)
-            }
-            if matches!(c.end,Endpoint::Attached{node,..} if selected.contains(&node)) {
-                c.end = Endpoint::Free(b)
-            }
+        let ends = self.line_ends();
+        for (c, ends) in self.connectors.iter_mut().zip(ends) {
+            c.detach(ends, |id| !selected.contains(&id));
         }
         self.nodes.retain(|n| !selected.contains(&n.id));
         self.connectors.retain(|c| !selected.contains(&c.id));
+        if !self.groups.is_empty() || !self.links.is_empty() {
+            let live = self.live_groups();
+            self.links.retain(|g, _| live.contains(g));
+            self.groups.retain(|g, info| {
+                info.other.retain(|(id, _)| !selected.contains(id));
+                live.contains(g) && info.head.is_none_or(|h| !selected.contains(&h))
+            });
+        }
     }
     pub fn translate(&mut self, ids: &[Id], dx: f64, dy: f64) {
-        let locked_groups: HashSet<_> = self
-            .nodes
-            .iter()
-            .filter(|n| n.locked)
-            .filter_map(|n| n.group)
-            .collect();
-        for n in &mut self.nodes {
-            if ids.contains(&n.id)
-                && !n.locked
-                && !n.group.is_some_and(|g| locked_groups.contains(&g))
-            {
-                n.rect.x += dx;
-                n.rect.y += dy;
-            }
+        let ids: Vec<Id> = self.movable(ids).into_iter().collect();
+        self.shift(&ids, Point::new(dx, dy));
+    }
+    /// 指定した図形・線だけを、固定・グループによらず動かす。
+    pub fn shift(&mut self, ids: &[Id], d: Point) {
+        let ids: HashSet<Id> = ids.iter().copied().collect();
+        for n in self.nodes.iter_mut().filter(|n| ids.contains(&n.id)) {
+            n.rect.x += d.x;
+            n.rect.y += d.y;
         }
-        for c in &mut self.connectors {
-            if ids.contains(&c.id) && !c.group.is_some_and(|g| locked_groups.contains(&g)) {
-                for e in [&mut c.start, &mut c.end] {
-                    if let Endpoint::Free(p) = e {
-                        p.x += dx;
-                        p.y += dy;
-                    }
-                }
-                for p in &mut c.waypoints {
-                    p.x += dx;
-                    p.y += dy;
-                }
-            }
+        for c in self.connectors.iter_mut().filter(|c| ids.contains(&c.id)) {
+            c.shift(d.x, d.y);
         }
     }
     pub fn duplicate(&mut self, ids: &[Id]) -> Vec<Id> {
+        self.duplicate_in(ids, None)
+    }
+    /// `duplicate` と同じ。グループ `scope` の編集中は、複製もその中に作る。
+    pub fn duplicate_in(&mut self, ids: &[Id], scope: Option<Id>) -> Vec<Id> {
+        let chosen: HashSet<Id> = ids.iter().copied().collect();
+        let ids: HashSet<Id> = self.with_contents(ids).into_iter().collect();
+        let tree = self.tree();
         let mut map = std::collections::HashMap::new();
         let mut groups = std::collections::HashMap::new();
         let mut copied = Vec::new();
+        // 容器だけを複製しても、入っている容器は元のものを使う
+        let heads: HashSet<Id> = (self.groups.iter())
+            .filter(|(_, i)| i.head.is_some_and(|h| ids.contains(&h)))
+            .map(|(g, _)| *g)
+            .collect();
+        let outer = |g: Id| tree.outside(Some(g), scope) == Some(g) && !heads.contains(&g);
+        let mut copy = |doc: &mut Self, group: Option<Id>| {
+            let own = group?;
+            for g in tree.chain(group).take_while(|g| !outer(*g)) {
+                groups.entry(g).or_insert_with(|| doc.id());
+            }
+            Some(groups.get(&own).copied().unwrap_or(own))
+        };
         for mut n in self.nodes.clone() {
             if ids.contains(&n.id) {
                 let old = n.id;
                 n.id = self.id();
                 map.insert(old, n.id);
-                if let Some(group) = n.group {
-                    let new = *groups.entry(group).or_insert_with(|| self.id());
-                    n.group = Some(new);
-                }
+                n.group = copy(self, n.group);
                 n.rect.x += 16.;
                 n.rect.y += 16.;
-                copied.push(n.id);
+                if chosen.contains(&old) {
+                    copied.push(n.id);
+                }
                 self.nodes.push(n);
             }
         }
-        for mut c in self.connectors.clone() {
-            let internal = matches!((c.start,c.end),(Endpoint::Attached{node:a,..},Endpoint::Attached{node:b,..}) if map.contains_key(&a)&&map.contains_key(&b));
-            if ids.contains(&c.id) || internal {
-                c.id = self.id();
-                if let Some(group) = c.group {
-                    c.group = Some(*groups.entry(group).or_insert_with(|| self.id()));
-                }
-                for e in [&mut c.start, &mut c.end] {
-                    match e {
-                        Endpoint::Attached { node, .. } => {
-                            if let Some(id) = map.get(node) {
-                                *node = *id;
-                            }
-                        }
-                        Endpoint::Free(p) => {
-                            p.x += 16.;
-                            p.y += 16.;
-                        }
-                    }
-                }
-                for p in &mut c.waypoints {
-                    p.x += 16.;
-                    p.y += 16.;
-                }
+        let lines: Vec<Connector> = (self.connectors.iter())
+            .filter(|c| ids.contains(&c.id) || c.between(|id| ids.contains(&id)))
+            .cloned()
+            .collect();
+        for c in &lines {
+            let id = self.id();
+            map.insert(c.id, id);
+        }
+        for mut c in lines {
+            let old = c.id;
+            c.id = map[&old];
+            c.group = copy(self, c.group);
+            c.shift(16., 16.);
+            c.start.retarget(&map);
+            c.end.retarget(&map);
+            if chosen.contains(&old) || !ids.contains(&old) {
                 copied.push(c.id);
-                self.connectors.push(c);
+            }
+            self.connectors.push(c);
+        }
+        let source = self.groups.clone();
+        self.copy_groups(&source, &map, &groups);
+        // 元と同じ容器に入れる
+        for (old, new) in &groups {
+            let parent = source.get(old).and_then(|i| i.parent);
+            if let Some(parent) = parent.filter(|p| !groups.contains_key(p)) {
+                self.groups.entry(*new).or_default().parent = Some(parent);
             }
         }
         // コピーしたグループは元のグループとリンクする（グループの編集を反映する）
@@ -663,28 +715,39 @@ impl Document {
         copied
     }
     pub fn bounds(&self) -> Rect {
+        let shown = self.shown();
+        let doc = &*shown;
         let mut bounds = None;
-        for r in self
+        let routes = router::Router::new(doc).all();
+        for r in doc
             .nodes
             .iter()
             .map(|n| {
-                shapes::visual_rect(n)
-                    .union(label::node_label_rect(n))
+                n.turned_rect(shapes::visual_rect(n).union(label::node_label_rect(n)))
                     .expand(n.font_size * 2. + n.line_width)
             })
             .chain(
-                router::Router::new(self)
-                    .all()
-                    .into_iter()
-                    .flat_map(|r| r.points)
-                    .map(|p| {
+                routes
+                    .iter()
+                    .zip(&doc.connectors)
+                    .flat_map(|(r, c)| label::placed_rects(c, &r.points)),
+            )
+            .chain(
+                routes
+                    .iter()
+                    .zip(&doc.connectors)
+                    .flat_map(|(r, c)| {
+                        let reach = c.style.wide.as_ref().map_or(0., |w| w.reach(c.width));
+                        r.points.iter().map(move |p| (*p, reach))
+                    })
+                    .map(|(p, reach)| {
                         Rect {
                             x: p.x,
                             y: p.y,
                             w: 0.,
                             h: 0.,
                         }
-                        .expand(self.jump_radius + 20.)
+                        .expand((self.jump_radius + 20.).max(reach))
                     }),
             )
         {
@@ -750,6 +813,7 @@ impl Document {
                 || n.label.len() > 65536
                 || n.text.color > 0xffffff
                 || n.icon_color.is_some_and(|c| c > 0xffffff)
+                || !n.style.valid()
                 || n.tail.is_some_and(|t| {
                     !finite(t.x) || !finite(t.y) || t.x.abs() > 10000. || t.y.abs() > 10000.
                 })
@@ -776,6 +840,9 @@ impl Document {
                     Endpoint::Attached { node, .. } if self.node(node).is_none() => {
                         return Err("接続先が不正です".into());
                     }
+                    Endpoint::OnLine { at, .. } if !(0.0..=1.).contains(&at) => {
+                        return Err("線の途中の接続位置が不正です".into());
+                    }
                     _ => {}
                 }
             }
@@ -786,9 +853,13 @@ impl Document {
                 || !(0.0..=10000.).contains(&c.corner_radius)
                 || c.text.color > 0xffffff
                 || c.label.len() > 65536
+                || !c.style.valid()
             {
                 return Err("接続線が不正です".into());
             }
+        }
+        if !self.unsettled_lines().is_empty() {
+            return Err("線のつながりが循環しているか、接続先の線がありません".into());
         }
         for a in &self.assets {
             if a.svg.len() > 8 * 1024 * 1024 || a.name.len() > 4096 || a.source.len() > 16384 {

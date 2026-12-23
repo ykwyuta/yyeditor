@@ -19,6 +19,12 @@ pub(super) const ITEMS: &[(u16, &str)] = &[
     (super::layers::EDIT_GROUP, "グループを編集\tCtrl+E"),
     (super::layers::EXIT_GROUP, "グループの編集を終了\tEsc"),
     (super::layers::UNLINK, "グループのリンクを解除"),
+    (
+        super::layers::CONTAIN,
+        "いちばん大きい図形を容器にして中に入れる",
+    ),
+    (super::layers::LEAVE, "容器の外へ出す"),
+    (super::layers::FOLD, "容器を折りたたむ・開く"),
 ];
 fn action(id: u16) -> Option<layout::Align> {
     use layout::Align::*;
@@ -59,24 +65,25 @@ pub(super) fn handle(_hwnd: HWND, id: u16) -> bool {
         let reference = a.layout_reference;
         let tab = a.current();
         let before = tab.doc.clone();
+        let scope = tab.scope();
         let result = match id {
-            GROUP => tab.doc.group_objects(&tab.selected).map(|ids| {
+            GROUP => tab.doc.group_in(&tab.selected, scope).map(|ids| {
                 tab.selected = ids;
             }),
             UNGROUP => {
-                tab.selected = tab.doc.ungroup_objects(&tab.selected);
+                tab.selected = tab.doc.ungroup_in(&tab.selected, scope);
                 Ok(())
             }
             FLIP_H | FLIP_V if tab.selected.is_empty() => {
                 Err("反転するオブジェクトを選択してください".to_owned())
             }
             FLIP_H | FLIP_V => {
-                tab.doc.flip(&tab.selected, id == FLIP_H);
+                tab.doc.flip_in(&tab.selected, id == FLIP_H, scope);
                 Ok(())
             }
             _ => tab
                 .doc
-                .arrange(&tab.selected, action(id).unwrap(), reference)
+                .arrange_in(&tab.selected, action(id).unwrap(), reference, scope)
                 .map(|_| ()),
         };
         if let Err(e) = result {

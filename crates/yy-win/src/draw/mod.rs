@@ -8,6 +8,7 @@ mod interaction;
 mod layers;
 mod paint;
 mod palette;
+mod styles;
 mod wire;
 mod work;
 use crate::util::{error_box, info_box};
@@ -181,6 +182,8 @@ struct Tab {
     doc: Document,
     saved: Document,
     path: Option<PathBuf>,
+    /// 読み込んだ draw.io 形式のファイル。タブの名前と保存先の候補にだけ使い、上書きしない。
+    imported: Option<PathBuf>,
     history: History,
     selected: Vec<Id>,
     zoom: f64,
@@ -195,6 +198,7 @@ impl Tab {
             saved: doc.clone(),
             doc,
             path,
+            imported: None,
             history: History::default(),
             selected: vec![],
             zoom: 1.,
@@ -228,6 +232,11 @@ enum Drag {
         handle: editing::Handle,
     },
     Tail {
+        before: Document,
+        id: Id,
+    },
+    /// 回転のつまみで図形を回す。
+    Rotate {
         before: Document,
         id: Id,
     },
@@ -301,7 +310,7 @@ struct App {
     custom_colors: [windows::Win32::Foundation::COLORREF; 16],
     sprite: Option<work::Sprite>,
     preview_visible: bool,
-    preview_ids: Vec<Id>,
+    preview_ids: std::collections::HashSet<Id>,
     drag_offset: Point,
     property_dirty: bool,
     property_values: Vec<String>,
@@ -665,6 +674,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     | Drag::Move { before, .. }
                     | Drag::Resize { before, .. }
                     | Drag::Tail { before, .. }
+                    | Drag::Rotate { before, .. }
                     | Drag::Endpoint { before, .. },
                 ) = drag
                 {
@@ -815,7 +825,7 @@ impl App {
                 custom_colors: [windows::Win32::Foundation::COLORREF(0xffffff); 16],
                 sprite: None,
                 preview_visible: false,
-                preview_ids: vec![],
+                preview_ids: Default::default(),
                 drag_offset: Point::default(),
                 property_dirty: false,
                 property_values: vec![],
@@ -1142,6 +1152,7 @@ impl App {
             Some(
                 Drag::Resize { .. }
                     | Drag::Tail { .. }
+                    | Drag::Rotate { .. }
                     | Drag::Waypoint { .. }
                     | Drag::Segment { .. }
                     | Drag::Endpoint { .. }
@@ -1196,6 +1207,7 @@ impl App {
                 let name = t
                     .path
                     .as_ref()
+                    .or(t.imported.as_ref())
                     .and_then(|p| p.file_name())
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_else(|| format!("図{}", i + 1));
@@ -1290,6 +1302,35 @@ impl App {
                 .iter()
                 .map(|(a, b)| (screen(*a), screen(*b), 0xd243ac)),
         );
+        // 容器の折りたたみのつまみ
+        if tab.zoom >= 0.4 {
+            for (group, r) in tab.folds() {
+                let (a, b) = (
+                    screen(Point::new(r.x, r.y)),
+                    screen(Point::new(r.x + r.w, r.y + r.h)),
+                );
+                let (x, y) = ((a.x + b.x) / 2., (a.y + b.y) / 2.);
+                if b.x < l as f64
+                    || b.y < t as f64
+                    || a.x > (l + w as i32) as f64
+                    || a.y > (t + h as i32) as f64
+                {
+                    continue;
+                }
+                let gap = 3. * self.dpi;
+                let mut line = |x0, y0, x1, y1| {
+                    overlay.push((Point::new(x0, y0), Point::new(x1, y1), 0x66758a));
+                };
+                line(a.x, a.y, b.x, a.y);
+                line(b.x, a.y, b.x, b.y);
+                line(b.x, b.y, a.x, b.y);
+                line(a.x, b.y, a.x, a.y);
+                line(a.x + gap, y, b.x - gap, y);
+                if tab.doc.groups.get(&group).is_some_and(|g| g.folded) {
+                    line(x, a.y + gap, x, b.y - gap);
+                }
+            }
+        }
         if let Some(Drag::Box { start, current }) = self.drag {
             let corners = [
                 start,
@@ -1314,13 +1355,10 @@ impl App {
             0x85a8bc,
         ));
         if self.preview_visible && show_image {
-            self.routing.prepare(&tab.doc);
-            for c in &tab.doc.connectors {
-                let ids = &self.preview_ids;
-                if ids.contains(&c.id)
-                    || matches!(c.start,Endpoint::Attached{node,..} if ids.contains(&node))
-                    || matches!(c.end,Endpoint::Attached{node,..} if ids.contains(&node))
-                {
+            let doc = tab.doc.shown();
+            self.routing.prepare(&doc);
+            for c in &doc.connectors {
+                if self.preview_ids.contains(&c.id) {
                     let route = self.routing.route(c);
                     overlay.extend(
                         route
@@ -1389,6 +1427,9 @@ impl App {
                 w: w as f64,
                 h: h as f64,
             },
+            background: tab.doc.pages[tab.doc.active_page]
+                .background
+                .unwrap_or(0xffffff),
             strokes: arrow_preview.into_iter().collect(),
             ports: self.connection_markers(),
             grid: if tab.doc.show_grid {
@@ -1641,6 +1682,20 @@ impl App {
                 }
             }
         }
+        // 容器の位置を変えたら、中身も一緒に動かす
+        let doc = &self.tabs[self.tab].doc;
+        for id in &ids {
+            if doc.container_of(*id).is_some()
+                && let (Some(old), Some(new)) = (doc.node(*id), next.node(*id))
+            {
+                let d = Point::new(new.rect.x - old.rect.x, new.rect.y - old.rect.y);
+                let inner = doc.with_contents(&[*id]);
+                let inner: Vec<Id> = inner.into_iter().filter(|i| !ids.contains(i)).collect();
+                if d != Point::default() {
+                    next.shift(&inner, d);
+                }
+            }
+        }
         for c in &mut next.connectors {
             if ids.contains(&c.id) {
                 if label != self.property_label {
@@ -1672,6 +1727,7 @@ impl App {
                     // 形を変えたら経路を自動に戻す（直線は斜めの 1 本になる）
                     c.orthogonal = values[14] == LINE_SHAPES[0];
                     c.curved = values[14] == LINE_SHAPES[2];
+                    c.style.pull = false;
                     c.waypoints.clear();
                 }
                 if changed[9] || changed[10] {
@@ -1805,6 +1861,8 @@ impl App {
                     n.text.color = text_color;
                 }
                 tab.adopt(&[id]);
+                let scope = tab.scope();
+                tab.doc.settle(&[id], scope);
                 if let Some(label) = service_label
                     && let Some(n) = tab.doc.nodes.iter_mut().find(|n| n.id == id)
                 {
@@ -1820,6 +1878,11 @@ impl App {
             Tool::Connect(orthogonal) => {
                 let tab = &self.tabs[self.tab];
                 let start = tab.usable(tab.doc.attach_near(q, 10. / tab.zoom));
+                let start = if key(VK_MENU) {
+                    start
+                } else {
+                    tab.onto_line(start, q, None)
+                };
                 self.drag = Some(Drag::Connect {
                     start,
                     draft: drawing::Draft::new(self.tabs[self.tab].doc.endpoint(start)),
@@ -1828,6 +1891,11 @@ impl App {
             }
             Tool::Pan => {}
             Tool::Select => {
+                let folds = self.tabs[self.tab].folds();
+                if let Some((group, _)) = folds.iter().rev().find(|(_, r)| r.contains(q)) {
+                    self.toggle_folds(&[*group]);
+                    return;
+                }
                 let doc = &self.tabs[self.tab].doc;
                 // Visible handles (the callout tail and the eight resize squares)
                 // take precedence over ports and objects behind them.
@@ -1837,6 +1905,16 @@ impl App {
                     let zoom = self.tabs[self.tab].zoom;
                     if shapes::tail_point(n).is_some_and(|t| t.distance(q) < 8. / zoom) {
                         self.drag = Some(Drag::Tail {
+                            before: doc.clone(),
+                            id: *id,
+                        });
+                        return;
+                    }
+                    let q = n.unturned(q);
+                    if n.shape != Shape::Junction
+                        && editing::rotation_handle(n.rect).distance(q) < 7. / zoom
+                    {
+                        self.drag = Some(Drag::Rotate {
                             before: doc.clone(),
                             id: *id,
                         });
@@ -1869,14 +1947,18 @@ impl App {
                     });
                     return;
                 }
+                let shown = doc.shown();
                 if let Some((id, start)) = doc
                     .connectors
                     .iter()
                     .filter(|c| self.tabs[self.tab].selected.contains(&c.id))
                     .find_map(|c| {
-                        if doc.endpoint(c.start).distance(q) < 10. / self.tabs[self.tab].zoom {
+                        // 折りたたんだ容器の中につながる線は、見えている端でつかむ
+                        let c = shown.connectors.iter().find(|s| s.id == c.id)?;
+                        let near = 10. / self.tabs[self.tab].zoom;
+                        if shown.line_end(c, false).distance(q) < near {
                             Some((c.id, true))
-                        } else if doc.endpoint(c.end).distance(q) < 10. / self.tabs[self.tab].zoom {
+                        } else if shown.line_end(c, true).distance(q) < near {
                             Some((c.id, false))
                         } else {
                             None
@@ -1945,10 +2027,9 @@ impl App {
                         tab.selected = tab.expand(&tab.selected);
                     }
                     let resize = if tab.selected.len() == 1 {
-                        tab.doc
-                            .node(id)
-                            .filter(|n| !n.locked)
-                            .and_then(|n| editing::Handle::hit(n.rect, q, 12. / tab.zoom))
+                        tab.doc.node(id).filter(|n| !n.locked).and_then(|n| {
+                            editing::Handle::hit(n.rect, n.unturned(q), 12. / tab.zoom)
+                        })
                     } else {
                         None
                     };
@@ -1999,7 +2080,12 @@ impl App {
                     new.w - old.w,
                     new.h - old.h
                 );
-                (handle.point(new), text)
+                (tab.doc.node(*id)?.turned(handle.point(new)), text)
+            }
+            Some(Drag::Rotate { id, .. }) => {
+                let n = tab.doc.node(*id)?;
+                let at = n.turned(editing::rotation_handle(n.rect));
+                (at, format!("{}°", n.style.rotation))
             }
             Some(Drag::Tail { id, .. }) => {
                 let n = tab.doc.node(*id)?;
@@ -2019,7 +2105,7 @@ impl App {
                 );
                 (Point::new(r.x + r.w, r.y + r.h), text)
             }
-            _ => return None,
+            _ => self.tooltip()?,
         };
         let (l, t, _, _) = self.viewport();
         let scale = tab.zoom * self.dpi;
@@ -2072,13 +2158,12 @@ impl App {
                 }
             }
             Some(Drag::Endpoint { id, start, .. }) => {
-                let endpoint = tab.doc.attach_near(q, 10. / tab.zoom);
+                let mut endpoint = tab.usable(tab.doc.attach_near(q, 10. / tab.zoom));
+                if !key(VK_MENU) {
+                    endpoint = tab.onto_line(endpoint, q, Some(*id));
+                }
                 if let Some(c) = tab.doc.connectors.iter_mut().find(|c| c.id == *id) {
-                    if *start {
-                        c.start = endpoint;
-                    } else {
-                        c.end = endpoint;
-                    }
+                    c.attach(!*start, endpoint);
                 }
             }
             Some(Drag::Move {
@@ -2106,9 +2191,18 @@ impl App {
                     tab.doc.snap_point(q)
                 };
                 if let Some(n) = tab.doc.nodes.iter_mut().find(|n| n.id == *id) {
-                    let original = before.node(*id).unwrap().rect;
-                    let keep_ratio = n.shape == Shape::Icon || key(VK_SHIFT);
-                    n.rect = handle.resize(original, q, keep_ratio, 16.);
+                    let original = before.node(*id).unwrap();
+                    let keep_ratio = n.shape == Shape::Icon && !n.style.outline || key(VK_SHIFT);
+                    n.rect = original.rect;
+                    let q = original.unturned(q);
+                    n.reframe(handle.resize(original.rect, q, keep_ratio, 16.));
+                }
+            }
+            Some(Drag::Rotate { id, .. }) => {
+                // 15° ずつ。Alt を押している間は細かく回す
+                let step = (!key(VK_MENU)).then_some(15.);
+                if let Some(n) = tab.doc.nodes.iter_mut().find(|n| n.id == *id) {
+                    n.style.rotation = editing::rotation_to(n, q, step);
                 }
             }
             Some(Drag::Tail { before, id }) => {
@@ -2165,13 +2259,22 @@ impl App {
         };
         self.motion(p);
         if let Some(drag) = self.drag.take() {
+            let moved = self.drag_offset != Point::default();
             let tab = self.current();
             match drag {
+                Drag::Move { before, .. } => {
+                    if moved {
+                        // 動かした先の容器に入れる・容器から出す
+                        let (ids, scope) = (tab.selected.clone(), tab.scope());
+                        tab.doc.settle(&ids, scope);
+                    }
+                    tab.history.commit(before, &tab.doc);
+                }
                 Drag::Waypoint { before, .. }
                 | Drag::Segment { before, .. }
-                | Drag::Move { before, .. }
                 | Drag::Resize { before, .. }
                 | Drag::Tail { before, .. }
+                | Drag::Rotate { before, .. }
                 | Drag::Endpoint { before, .. } => tab.history.commit(before, &tab.doc),
                 Drag::Box { start, current } => {
                     let r = Rect {
@@ -2203,7 +2306,10 @@ impl App {
                         || !draft.bends.is_empty()
                     {
                         let before = tab.doc.clone();
-                        let end = tab.usable(draft.endpoint(&tab.doc, 10. / tab.zoom));
+                        let mut end = tab.usable(draft.endpoint(&tab.doc, 10. / tab.zoom));
+                        if !key(VK_MENU) && !key(VK_SHIFT) {
+                            end = tab.onto_line(end, draft.current, None);
+                        }
                         let id = tab.doc.connect(start, end, orthogonal && !draft.manual);
                         let c = tab.doc.connectors.last_mut().unwrap();
                         c.color = line_color;
@@ -2286,6 +2392,7 @@ fn menu() -> Result<HMENU> {
                     (layers::UP, "今のレイヤーを手前へ"),
                     (layers::DOWN, "今のレイヤーを奥へ"),
                     (layers::MOVE_HERE, "選択を今のレイヤーへ移動"),
+                    (layers::OWN, "このページだけのレイヤーにする"),
                 ],
             ),
             (
@@ -2317,6 +2424,7 @@ fn menu() -> Result<HMENU> {
             }
             AppendMenuW(root, MF_POPUP, popup.0 as usize, &HSTRING::from(name))?;
         }
+        styles::add_menu(root)?;
         features::add_menus(root)?;
         Ok(root)
     }
@@ -2428,7 +2536,7 @@ fn shortcut(hwnd: HWND, k: u16) -> bool {
     }
 }
 fn command(hwnd: HWND, id: u16) {
-    if id >= 100 {
+    if styles::handle(hwnd, id) || id >= 100 {
         return;
     }
     if id == CANCEL {
@@ -2457,12 +2565,12 @@ fn command(hwnd: HWND, id: u16) {
     }
     if matches!(id, OPEN | IMPORT | 36) {
         let folder = id == 36;
-        if let Some(path) = dialog(
-            hwnd,
-            false,
-            if id == OPEN { "yyd" } else { "svg;*.png" },
-            folder,
-        ) {
+        let path = if id == OPEN {
+            choose(hwnd, false, OPEN_TYPES, false, "")
+        } else {
+            dialog(hwnd, false, "svg;*.png;*.jpg;*.jpeg;*.gif;*.webp", folder)
+        };
+        if let Some(path) = path {
             if id == OPEN {
                 open_path(hwnd, path);
             } else {
@@ -2489,13 +2597,14 @@ fn command(hwnd: HWND, id: u16) {
                 Ok((doc, options)) => {
                     let renderer = a.renderer.clone();
                     let scale = a.export_scale;
+                    let background = a.export_background();
                     a.work = Some(yy_draw::jobs::Task::spawn(move |c| {
                         c.checkpoint(5, "図を出力中")?;
                         let bytes = match id {
                             SVG => renderer.svg(&doc, &options)?.into_bytes(),
                             PNG => renderer.png(&doc, &options, scale)?,
                             // draw.io は図形の範囲・余白を持たないため、背景色だけを使う
-                            _ => yy_draw::drawio::export(&doc, options.background)?.into_bytes(),
+                            _ => yy_draw::drawio::export(&doc, background)?.into_bytes(),
                         };
                         c.checkpoint(70, "出力を保存中")?;
                         format::atomic_write_control(&path, &bytes, &c)?;
@@ -2607,6 +2716,7 @@ fn command(hwnd: HWND, id: u16) {
                 | Drag::Move { before, .. }
                 | Drag::Resize { before, .. }
                 | Drag::Tail { before, .. }
+                | Drag::Rotate { before, .. }
                 | Drag::Endpoint { before, .. },
             ) = a.drag.take()
             {
@@ -2653,12 +2763,13 @@ fn command(hwnd: HWND, id: u16) {
                     tab.selected.clear();
                 }
                 DUPLICATE => {
-                    tab.selected = tab.doc.duplicate(&tab.selected);
+                    let scope = tab.scope();
+                    tab.selected = tab.doc.duplicate_in(&tab.selected, scope);
                     let selected = tab.selected.clone();
                     tab.adopt(&selected);
                 }
                 COPY | CUT => {
-                    let fragment = tab.doc.fragment(&tab.selected);
+                    let fragment = tab.doc.fragment_in(&tab.selected, tab.scope());
                     if !features::copy_shapes(a.hwnd, &fragment) {
                         return;
                     }
@@ -2700,7 +2811,8 @@ fn command(hwnd: HWND, id: u16) {
                 SNAP => tab.doc.snap = !tab.doc.snap,
                 JUMPS => tab.doc.jumps = !tab.doc.jumps,
                 FRONT | BACK => {
-                    let selected = tab.selected.clone();
+                    let selected = tab.doc.with_contents(&tab.selected);
+                    let selected: std::collections::HashSet<Id> = selected.into_iter().collect();
                     tab.doc.nodes.sort_by_key(|n| {
                         if id == FRONT {
                             selected.contains(&n.id)
@@ -2751,11 +2863,16 @@ fn open_path(_hwnd: HWND, path: PathBuf) {
         if a.busy() {
             return;
         }
+        let renderer = a.renderer.clone();
         a.work = Some(yy_draw::jobs::Task::spawn(move |c| {
             c.checkpoint(5, "文書を読み込み中")?;
-            let doc = format::load(&path)?;
+            let (doc, converted) = yy_draw::drawio_import::open(&path, &renderer, &c)?;
             c.checkpoint(95, "文書を表示")?;
-            Ok(work::Outcome::Opened { path, doc })
+            Ok(work::Outcome::Opened {
+                path,
+                doc,
+                converted,
+            })
         }));
     });
 }
@@ -2765,15 +2882,30 @@ fn save_current(hwnd: HWND, save_as: bool) -> bool {
     if !with(|a| a.apply_properties()).unwrap_or(false) || with(|a| a.busy()).unwrap_or(true) {
         return false;
     }
-    let current = with(|a| a.tabs[a.tab].path.clone()).flatten();
+    let (current, imported) = with(|a| {
+        let tab = &a.tabs[a.tab];
+        (tab.path.clone(), tab.imported.clone())
+    })
+    .unwrap_or_default();
     let path = if save_as || current.is_none() {
-        dialog(hwnd, true, "yyd", false)
+        let name = imported
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        choose(hwnd, true, &[("yyd", "yyd")], false, &name)
     } else {
         current
     };
     let Some(path) = path else {
         return false;
     };
+    if is_foreign(&path) {
+        with(|a| {
+            a.status("独自形式は .yyd の名前で保存してください（draw.io 形式は「draw.io にエクスポート」）")
+        });
+        return false;
+    }
     with(|a| a.begin_save(path)).unwrap_or(false)
 }
 fn close_tab(hwnd: HWND) -> bool {
@@ -2828,19 +2960,58 @@ fn close_all(hwnd: HWND) -> bool {
     }
     true
 }
+/// 開けるファイルの種類（名前、拡張子）。
+const OPEN_TYPES: &[(&str, &str)] = &[
+    ("yydraw・draw.io の図", "yyd;*.drawio;*.xml"),
+    ("yydraw の図", "yyd"),
+    ("draw.io の図", "drawio;*.xml"),
+];
+/// 独自形式を書き込むと元のデータを失う、他の形式の拡張子か。
+fn is_foreign(path: &Path) -> bool {
+    path.extension().is_some_and(|e| {
+        ["drawio", "xml"]
+            .iter()
+            .any(|ext| e.eq_ignore_ascii_case(ext))
+    })
+}
 fn dialog(hwnd: HWND, save: bool, ext: &str, folder: bool) -> Option<PathBuf> {
+    let title = if folder { "素材フォルダ" } else { ext };
+    choose(hwnd, save, &[(title, ext)], folder, "")
+}
+/// ファイルを選ぶ。保存では最初の種類の拡張子を既定にし、`name` を名前の候補にする。
+fn choose(
+    hwnd: HWND,
+    save: bool,
+    types: &[(&str, &str)],
+    folder: bool,
+    name: &str,
+) -> Option<PathBuf> {
     unsafe {
-        let spec = HSTRING::from(format!("*.{ext}"));
-        let title = HSTRING::from(if folder { "素材フォルダ" } else { ext });
-        let filter = [COMDLG_FILTERSPEC {
-            pszName: PCWSTR(title.as_ptr()),
-            pszSpec: PCWSTR(spec.as_ptr()),
-        }];
+        let types: Vec<_> = types
+            .iter()
+            .map(|(title, ext)| {
+                (
+                    HSTRING::from(*title),
+                    HSTRING::from(format!("*.{ext}")),
+                    HSTRING::from(*ext),
+                )
+            })
+            .collect();
+        let filter: Vec<_> = types
+            .iter()
+            .map(|(title, spec, _)| COMDLG_FILTERSPEC {
+                pszName: PCWSTR(title.as_ptr()),
+                pszSpec: PCWSTR(spec.as_ptr()),
+            })
+            .collect();
         let item = if save {
             let d: IFileSaveDialog =
                 CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
             d.SetFileTypes(&filter).ok()?;
-            d.SetDefaultExtension(&HSTRING::from(ext)).ok()?;
+            d.SetDefaultExtension(&types.first()?.2).ok()?;
+            if !name.is_empty() {
+                d.SetFileName(&HSTRING::from(name)).ok()?;
+            }
             d.Show(Some(hwnd)).ok()?;
             d.GetResult().ok()?
         } else {
@@ -2876,7 +3047,9 @@ fn import_assets(_hwnd: HWND, path: PathBuf) {
                 }
                 if path.is_file() {
                     if path.extension().is_some_and(|e| {
-                        e.eq_ignore_ascii_case("svg") || e.eq_ignore_ascii_case("png")
+                        ["svg", "png", "jpg", "jpeg", "gif", "webp"]
+                            .iter()
+                            .any(|x| e.eq_ignore_ascii_case(x))
                     }) {
                         out.push(path.to_owned());
                     }
@@ -3939,6 +4112,7 @@ mod tests {
                     Ok(work::Outcome::Opened {
                         path: PathBuf::from("cancelled.yyd"),
                         doc: Document::default(),
+                        converted: false,
                     })
                 });
                 task.control.cancel();
@@ -3946,6 +4120,66 @@ mod tests {
             });
             wait_work();
             assert_eq!(with(|a| a.tabs.len()).unwrap(), 1);
+            // draw.io 形式は保存先のない文書として開き、元のファイルを上書きしない
+            let source = dir.path().join("構成.drawio");
+            let xml =
+                yy_draw::drawio::export(&with(|a| a.tabs[0].doc.clone()).unwrap(), None).unwrap();
+            std::fs::write(&source, &xml).unwrap();
+            open_path(hwnd, source.clone());
+            wait_work();
+            with(|a| {
+                assert!(a.pending_error.is_none(), "{:?}", a.pending_error);
+                assert_eq!((a.tabs.len(), a.tab), (2, 1));
+                let (original, tab) = (&a.tabs[0], &a.tabs[1]);
+                // 開いた文書は先頭のページから表示するため、ページごとに比べる
+                let counts = |doc: &Document| -> Vec<_> {
+                    let mut doc = doc.clone();
+                    (0..doc.pages.len())
+                        .map(|i| {
+                            doc.switch_page(i).unwrap();
+                            (doc.nodes.len(), doc.connectors.len())
+                        })
+                        .collect()
+                };
+                assert_eq!(counts(&tab.doc), counts(&original.doc));
+                assert!(tab.path.is_none() && !tab.dirty());
+                assert_eq!(tab.imported.as_deref(), Some(source.as_path()));
+            });
+            // 保存先にも元のファイルを選べない（選んだとみなして保存を呼ぶ）
+            with(|a| a.tabs[1].path = Some(source.clone()));
+            assert!(!save_current(hwnd, false));
+            assert!(!with(|a| a.busy()).unwrap());
+            assert_eq!(std::fs::read_to_string(&source).unwrap(), xml);
+            let converted = dir.path().join("構成.yyd");
+            with(|a| a.tabs[1].path = Some(converted.clone()));
+            assert!(save_current(hwnd, false));
+            wait_work();
+            assert_eq!(
+                format::load(&converted).unwrap(),
+                with(|a| a.tabs[1].doc.clone()).unwrap()
+            );
+            assert!(with(|a| a.tabs[1].imported.is_none()).unwrap());
+            // 壊れたファイルはタブを増やさずエラーにする
+            std::fs::write(&source, "<mxfile><diagram>壊れ").unwrap();
+            open_path(hwnd, source);
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while with(|a| {
+                a.poll_work();
+                a.work.is_some()
+            })
+            .unwrap()
+            {
+                assert!(std::time::Instant::now() < end, "job timed out");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            with(|a| {
+                assert!(a.pending_error.take().is_some());
+                assert_eq!(a.tabs.len(), 2);
+                a.tabs.pop();
+                a.tab = 0;
+                a.properties();
+                a.refresh_tabs();
+            });
             // Close is authorized only after the unchanged snapshot has reached disk.
             assert!(save_current(hwnd, false));
             with(|a| a.close_after = Some(a.tabs[0].uid));
@@ -3960,6 +4194,156 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
             assert!(!with(|a| a.tabs[0].dirty()).unwrap());
+            drop(window);
+        }
+    }
+    #[test]
+    fn yydraw_styles_rotate_and_keep_line_ends() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            crate::font::register_gdi();
+            let _ = InitCommonControlsEx(&INITCOMMONCONTROLSEX {
+                dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+                dwICC: ICC_TAB_CLASSES | ICC_LISTVIEW_CLASSES,
+            });
+            RegisterClassExW(&WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                hInstance: GetModuleHandleW(None).unwrap().into(),
+                lpszClassName: CLASS,
+                lpfnWndProc: Some(proc),
+                ..Default::default()
+            });
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                CLASS,
+                w!("yydraw styles test"),
+                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                0,
+                0,
+                1024,
+                768,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let window = TestWindow(hwnd);
+            let mut doc = Document {
+                snap: false,
+                ..Default::default()
+            };
+            let a = doc.add_node(Shape::Rectangle, Point::new(100., 100.), None);
+            let b = doc.add_node(Shape::Ellipse, Point::new(400., 100.), None);
+            doc.nodes[0].style.meta.tooltip = "説明".into();
+            let line = doc.connect(
+                Endpoint::Attached { node: a, side: 1 },
+                Endpoint::Attached { node: b, side: 3 },
+                false,
+            );
+            let mut app = App::new(hwnd, doc, None).unwrap();
+            let mut client = RECT::default();
+            GetClientRect(hwnd, &mut client).unwrap();
+            app.width = client.right;
+            app.height = client.bottom;
+            app.create_controls().unwrap();
+            app.layout();
+            app.refresh_tabs();
+            app.properties();
+            APP.with(|a| *a.borrow_mut() = Some(app));
+            let rect = with(|a| a.tabs[0].doc.nodes[0].rect).unwrap();
+            let select = |ids: Vec<Id>| {
+                with(|a| {
+                    a.tabs[0].selected = ids;
+                    a.properties();
+                });
+            };
+            select(vec![a]);
+            // 上のつまみを右へ引くと時計回りに 90° 回る。Esc で元に戻る
+            let handle = editing::rotation_handle(rect);
+            let center = rect.center();
+            let right = Point::new(center.x + 80., center.y + 1.);
+            for keep in [false, true] {
+                mouse(hwnd, WM_LBUTTONDOWN, screen(handle));
+                assert!(with(|a| matches!(a.drag, Some(Drag::Rotate { .. }))).unwrap());
+                mouse(hwnd, WM_MOUSEMOVE, screen(right));
+                assert_eq!(
+                    with(|a| (
+                        a.tabs[0].doc.nodes[0].style.rotation,
+                        a.drag_badge().unwrap().1
+                    )),
+                    Some((90., "90°".into()))
+                );
+                if keep {
+                    mouse(hwnd, WM_LBUTTONUP, screen(right));
+                } else {
+                    command(hwnd, SELECT);
+                    assert_eq!(with(|a| a.tabs[0].doc.nodes[0].style.rotation), Some(0.));
+                }
+            }
+            // 回転後の見た目の右下（回転前の右上）をつかむと、反対側の角は動かない
+            let node = with(|a| a.tabs[0].doc.nodes[0].clone()).unwrap();
+            let corner = node.turned(Point::new(rect.x + rect.w, rect.y));
+            let fixed = node.turned(Point::new(rect.x, rect.y + rect.h));
+            mouse(hwnd, WM_LBUTTONDOWN, screen(corner));
+            assert!(with(|a| matches!(a.drag, Some(Drag::Resize { .. }))).unwrap());
+            mouse(
+                hwnd,
+                WM_LBUTTONUP,
+                screen(Point::new(corner.x + 20., corner.y + 40.)),
+            );
+            let node = with(|a| a.tabs[0].doc.nodes[0].clone()).unwrap();
+            assert!(node.rect.w > rect.w + 30. && node.rect.h > rect.h + 10.);
+            let now = node.turned(Point::new(node.rect.x, node.rect.y + node.rect.h));
+            assert!(now.distance(fixed) < 1e-6, "{now:?} {fixed:?}");
+            // 「書式」の切り替えは元に戻せ、メニューに今の状態が出る
+            select(vec![a, line]);
+            let before = with(|a| a.tabs[0].doc.clone()).unwrap();
+            command(hwnd, 204);
+            let shadows = with(|a| {
+                let d = &a.tabs[0].doc;
+                (d.nodes[0].style.shadow, d.connectors[0].style.shadow)
+            });
+            assert_eq!(shadows, Some((true, true)));
+            let menu = menu().unwrap();
+            with(|a| a.update_menu(menu));
+            assert_ne!(GetMenuState(menu, 204, MF_BYCOMMAND) & MF_CHECKED.0, 0);
+            assert_eq!(GetMenuState(menu, 205, MF_BYCOMMAND) & MF_CHECKED.0, 0);
+            DestroyMenu(menu).unwrap();
+            command(hwnd, UNDO);
+            assert_eq!(with(|a| a.tabs[0].doc.clone()).unwrap(), before);
+            // 端を付け替えると、任意の位置の指定は消える
+            with(|a| {
+                let end = Point::new(1., 0.25);
+                a.tabs[0].doc.connectors[0].style.pins[0] = Some((1, end));
+                a.tabs[0].doc.validate().unwrap();
+            });
+            select(vec![line]);
+            let start = with(|a| {
+                let d = &a.tabs[0].doc;
+                d.line_end(&d.connectors[0], false)
+            })
+            .unwrap();
+            let free = Point::new(300., 300.);
+            mouse(hwnd, WM_LBUTTONDOWN, screen(start));
+            assert!(with(|a| matches!(a.drag, Some(Drag::Endpoint { .. }))).unwrap());
+            mouse(hwnd, WM_LBUTTONUP, screen(free));
+            with(|a| {
+                let d = &a.tabs[0].doc;
+                assert_eq!(d.connectors[0].style.pins[0], None);
+                assert!(d.line_end(&d.connectors[0], false).distance(free) < 1.);
+            });
+            // 図形を指すとツールチップが出る
+            select(vec![]);
+            mouse(hwnd, WM_MOUSEMOVE, screen(node.rect.center()));
+            assert_eq!(with(|a| a.drag_badge().unwrap().1), Some("説明".into()));
+            // ページの背景色は出力の背景より優先する
+            with(|a| {
+                a.tabs[0].doc.pages[0].background = Some(0x102030);
+                assert_eq!(a.export_document().unwrap().1.background, Some(0x102030));
+                a.tabs[0].doc.pages[0].background = None;
+                assert_eq!(a.export_document().unwrap().1.background, None);
+            });
             drop(window);
         }
     }
@@ -4160,6 +4544,65 @@ mod tests {
             // 保存・読み直しでもレイヤー・リンク・曲線を保つ
             let doc = with(|a| a.tabs[0].doc.clone()).unwrap();
             assert_eq!(format::decode(&format::encode(&doc).unwrap()).unwrap(), doc);
+            // 容器: 背面の大きな図形に入れると、容器を動かしたとき一緒に動く
+            with(|app| {
+                app.tabs[0].origin = Point::new(-24., -24.);
+                let all: Vec<Id> = app.tabs[0].doc.nodes.iter().map(|n| n.id).collect();
+                app.tabs[0].selected = all;
+            });
+            command(hwnd, layers::CONTAIN);
+            assert_eq!(with(|a| a.tabs[0].selected.clone()).unwrap(), vec![back]);
+            let place = |id: Id| with(|a| a.tabs[0].doc.node(id).unwrap().rect).unwrap();
+            let before = place(copy_a);
+            let edge = Point::new(100., 370.);
+            mouse(hwnd, WM_LBUTTONDOWN, screen(edge));
+            mouse(
+                hwnd,
+                WM_MOUSEMOVE,
+                screen(Point::new(edge.x + 40., edge.y + 20.)),
+            );
+            mouse(
+                hwnd,
+                WM_LBUTTONUP,
+                screen(Point::new(edge.x + 40., edge.y + 20.)),
+            );
+            let moved = place(copy_a);
+            assert!(
+                moved.x > before.x + 20. && moved.y > before.y + 10.,
+                "{moved:?}"
+            );
+            assert_eq!(place(back).x - moved.x, -before.x);
+            // 左上のつまみで折りたたむと中身は選べず、もう一度押すと元に戻る
+            let whole = place(back);
+            let knob = || screen(Point::new(whole.x + 9., whole.y + 9.));
+            mouse(hwnd, WM_LBUTTONDOWN, knob());
+            mouse(hwnd, WM_LBUTTONUP, knob());
+            assert!(!with(|a| a.tabs[0].doc.is_visible(copy_a)).unwrap());
+            assert!(place(back).h < whole.h);
+            mouse(hwnd, WM_LBUTTONDOWN, knob());
+            mouse(hwnd, WM_LBUTTONUP, knob());
+            assert!(with(|a| a.tabs[0].doc.is_visible(copy_a)).unwrap());
+            assert_eq!(place(back), whole);
+            // 線の途中へ線の端を落とすとつながる
+            let line = with(|app| {
+                let t = &mut app.tabs[0];
+                t.origin.x += 700.;
+                let at = Point::new(700., 100.);
+                let to = Point::new(900., 100.);
+                t.selected.clear();
+                t.doc.connect(Endpoint::Free(at), Endpoint::Free(to), false)
+            })
+            .unwrap();
+            command(hwnd, STRAIGHT);
+            mouse(hwnd, WM_LBUTTONDOWN, screen(Point::new(800., 200.)));
+            mouse(hwnd, WM_MOUSEMOVE, screen(Point::new(802., 102.)));
+            mouse(hwnd, WM_LBUTTONUP, screen(Point::new(802., 102.)));
+            let end = with(|a| a.tabs[0].doc.connectors.last().unwrap().end).unwrap();
+            assert_eq!(end, Endpoint::OnLine { line, at: 0.5 });
+            // このページだけのレイヤー
+            command(hwnd, layers::OWN);
+            assert!(with(|a| a.tabs[0].doc.own_layers()).unwrap());
+            with(|a| a.tabs[0].doc.validate().unwrap());
             drop(window);
         }
     }
