@@ -1,12 +1,15 @@
 //! 債券・利払い・減価償却など、日付や表で計算する財務の関数。
 
-use super::date::{day, days_eu, days_us, month_after, year_fraction};
+use super::date::{
+    day, days_eu, days_us, month_after, month_clip, month_over, year_fraction, year_length,
+};
 use super::finance::{fv_of, ordered, pmt_of, solve};
 use super::{done, matrix, n, n_or};
 use crate::eval::{Context, eval, num};
 use crate::func::{opt_num, round_to};
 use crate::parse::{Expr, Rounding};
 use crate::{Error, Val};
+use yy_numfmt::DateSystem;
 
 type R = Result<Val, Error>;
 type N = Result<f64, Error>;
@@ -44,6 +47,8 @@ struct Coupon {
     basis: u8,
     prev: f64,
     next: f64,
+    /// 次の利払日から戻って数えた期間の日数（2 月 30 日などは次の月に繰り越す。`COUPDAYS` 用）
+    actual: f64,
     /// 受渡日の後の利払いの回数（満期を含む）
     count: f64,
 }
@@ -64,12 +69,15 @@ impl Coupon {
         while month_after(maturity, -k * step, cx.sys)? > settle {
             k += 1;
         }
+        let next = month_after(maturity, -(k - 1) * step, cx.sys)?;
+        let prev = month_after(maturity, -k * step, cx.sys)?;
         Ok(Coupon {
             settle,
             freq,
             basis,
-            prev: month_after(maturity, -k * step, cx.sys)?,
-            next: month_after(maturity, -(k - 1) * step, cx.sys)?,
+            prev,
+            next,
+            actual: next - month_over(next, -step, cx.sys)?,
             count: f64::from(k),
         })
     }
@@ -101,7 +109,8 @@ impl Coupon {
     /// 受渡日から次の利払日までの日数。
     fn left(&self, cx: &Context<'_>) -> N {
         Ok(match self.basis {
-            0 | 4 => self.period() - self.accrued(cx)?,
+            0 => self.period() - self.accrued(cx)?,
+            4 => days_eu(self.settle, self.next, cx.sys)?,
             _ => self.next - self.settle,
         })
     }
@@ -118,7 +127,7 @@ macro_rules! coupon {
 
 coupon! {
     coupdaybs: |c, cx| c.accrued(cx);
-    coupdays: |c, _| Ok(c.period());
+    coupdays: |c, _| Ok(if c.basis == 1 { c.actual } else { c.period() });
     coupdaysnc: |c, cx| c.left(cx);
     coupncd: |c, _| Ok(c.next);
     couppcd: |c, _| Ok(c.prev);
@@ -153,10 +162,14 @@ pub(super) fn price(v: &[Val], cx: &Context<'_>) -> R {
 }
 
 pub(super) fn yield_(v: &[Val], cx: &Context<'_>) -> R {
-    let c = Coupon::of(v, cx, 5)?;
+    let mut c = Coupon::of(v, cx, 5)?;
     let (rate, pr, red) = (n(v, 2, cx)?, n(v, 3, cx)?, n(v, 4, cx)?);
     need(rate >= 0.0 && pr > 0.0 && red > 0.0)?;
     if c.count == 1.0 {
+        // 最後の期間は、360 日・365 日の基準でも実際の日数で数える
+        if matches!(c.basis, 2 | 3) {
+            c.basis = 1;
+        }
         let e = c.period();
         let a = c.accrued(cx)?;
         let dsr = e - a;
@@ -198,27 +211,39 @@ pub(super) fn mduration(v: &[Val], cx: &Context<'_>) -> R {
     out(d / g)
 }
 
+/// `d` から `step` か月ずつ進めた日付（短い月で縮んだ日は、次もそのまま）。
+fn month_steps(d: f64, step: i32, sys: DateSystem) -> impl Fn(i32) -> N {
+    let seen = std::cell::RefCell::new(vec![d]);
+    move |k| {
+        let mut v = seen.borrow_mut();
+        while v.len() <= k as usize {
+            let x = month_clip(v[v.len() - 1], step, sys)?;
+            v.push(x);
+        }
+        Ok(v[k as usize])
+    }
+}
+
 // ---- 期間が半端な利付債 -------------------------------------------------------------------
 
-/// `from` から `step` か月ごとに区切った期間で数えた、`a`〜`b` の期間の数（半端は日数の割合）。
-fn quasi(at: &dyn Fn(i32) -> N, a: f64, b: f64, freq: f64, basis: u8, cx: &Context<'_>) -> N {
+/// `at(0)`、`at(1)` … で区切った期間で数えた、`a`〜`b` の期間の数（半端は日数の割合）。`len` は
+/// 期間の日数。
+fn quasi(
+    at: &dyn Fn(i32) -> N,
+    a: f64,
+    b: f64,
+    len: &dyn Fn(f64, f64) -> N,
+    days: &dyn Fn(f64, f64) -> N,
+) -> N {
     let mut t = 0.0;
-    for k in 0..5000 {
-        let (p, q) = (at(k)?, at(k + 1)?);
-        let (lo, hi) = (a.max(p.min(q)), b.min(p.max(q)));
+    for k in 0..50_000 {
+        let (x, y) = (at(k)?, at(k + 1)?);
+        let (p, q) = (x.min(y), x.max(y));
+        let (lo, hi) = (a.max(p), b.min(q));
         if lo < hi {
-            let len = match basis {
-                1 => (q - p).abs(),
-                3 => 365.0 / freq,
-                _ => 360.0 / freq,
-            };
-            t += if lo == p.min(q) && hi == p.max(q) && basis != 3 {
-                1.0
-            } else {
-                between(lo, hi, basis, cx)? / len
-            };
+            t += days(lo, hi)? / len(p, q)?;
         }
-        if (q > p && q >= b) || (q < p && q <= a) {
+        if (y > x && q >= b) || (y < x && p <= a) {
             break;
         }
     }
@@ -257,10 +282,26 @@ impl OddFirst {
             need(d > c)?;
             count += 1;
         }
-        let at = |k: i32| month_after(m, -(count + k) * step, cx.sys);
-        let first = quasi(&at, i, c, freq, basis, cx)?;
-        let accrued = quasi(&at, i, s, freq, basis, cx)?;
-        let left = first - accrued;
+        let back = month_steps(c, -step, cx.sys);
+        let at = |k: i32| back(k);
+        let days = |a, b| between(a, b, basis, cx);
+        let fixed = match basis {
+            2 => Some(360.0 / freq),
+            3 => Some(365.0 / freq),
+            _ => None,
+        };
+        let len = |p: f64, q: f64| fixed.map_or_else(|| days(p, q), Ok);
+        // 利息は、丸ごとの期間を 1 と数える
+        let whole = |p: f64, q: f64| {
+            if fixed.is_some() && i <= p {
+                Ok(q - p)
+            } else {
+                len(p, q)
+            }
+        };
+        let first = quasi(&at, i, c, &whole, &days)?;
+        let accrued = quasi(&at, i, s, &len, &days)?;
+        let left = quasi(&at, s, c, &len, &days)?;
         Ok(OddFirst {
             freq,
             first,
@@ -301,9 +342,9 @@ fn odd_last(v: &[Val], cx: &Context<'_>) -> Result<([f64; 3], f64), Error> {
     let freq = n(v, 6, cx)?.trunc();
     let basis = basis(v, 7, cx)?;
     need(matches!(freq as i64, 1 | 2 | 4) && m > s && s > l)?;
-    let step = 12 / freq as i32;
-    let at = |k: i32| month_after(l, k * step, cx.sys);
-    let q = |a, b| quasi(&at, a, b, freq, basis, cx);
+    let forward = month_steps(l, 12 / freq as i32, cx.sys);
+    let days = |a, b| between(a, b, basis, cx);
+    let q = |a, b| quasi(&|k| forward(k), a, b, &days, &days);
     let (all, past) = (q(l, m)?, q(l, s)?);
     Ok(([all, past, all - past], freq))
 }
@@ -377,8 +418,14 @@ fn at_maturity(v: &[Val], cx: &Context<'_>) -> Result<[f64; 3], Error> {
     let (s, m, i) = (day(v, 0, cx)?, day(v, 1, cx)?, day(v, 2, cx)?);
     let b = basis(v, 5, cx)?;
     need(s < m && i <= s)?;
-    let f = |a, z| year_fraction(a, z, b, cx.sys);
-    Ok([f(i, m)?, f(i, s)?, f(s, m)?])
+    // 1 年の日数は、発行日から受渡日までで決める
+    let year = match b {
+        1 => year_length(i, s, cx.sys)?,
+        3 => 365.0,
+        _ => 360.0,
+    };
+    let (all, past) = (between(i, m, b, cx)? / year, between(i, s, b, cx)? / year);
+    Ok([all, past, all - past])
 }
 
 pub(super) fn pricemat(v: &[Val], cx: &Context<'_>) -> R {
@@ -421,14 +468,55 @@ pub(super) fn accrint(v: &[Val], cx: &Context<'_>) -> R {
     let from_issue = v.len() < 8 || n(v, 7, cx)? != 0.0;
     need(rate > 0.0 && par > 0.0 && matches!(freq as i64, 1 | 2 | 4) && i < s)?;
     let step = 12 / freq as i32;
-    let from = if !from_issue && s > first { first } else { i };
-    // 初回の利払日から、受渡日を過ぎるまで進めたところから戻る
-    let mut k = 0;
-    while month_after(first, k * step, cx.sys)? < s {
+    let back = month_steps(first, -step, cx.sys);
+    let forward = month_steps(first, step, cx.sys);
+    // 初回の利払日で終わる期間の日数（その後の半端な期間にも使う）
+    let len = match b {
+        1 => first - back(1)?,
+        3 => 365.0 / freq,
+        _ => 360.0 / freq,
+    };
+    let days = |a, z| between(a, z, b, cx);
+    let part = |p: f64, q: f64| -> N { Ok(days(p, q)? / if b == 1 { q - p } else { len }) };
+    let until = s.min(first);
+    // 初回までの丸ごとの期間の数と、始めの半端な期間
+    let (mut whole, mut t, mut k) = (0.0, 0.0, 0);
+    let mut kept = 0.0;
+    loop {
+        let (q, p) = (back(k)?, back(k + 1)?);
         k += 1;
+        let (lo, hi) = (i.max(p), until.min(q));
+        if lo < hi {
+            if lo == p && hi == q {
+                whole += 1.0;
+                if whole == 1.0 {
+                    kept = part(p, q)?;
+                }
+            } else {
+                t += days(lo, hi)? / if b == 1 { q - p } else { len };
+            }
+        }
+        if p <= i {
+            break;
+        }
     }
-    let at = |j: i32| month_after(first, (k - j) * step, cx.sys);
-    out(par * rate / freq * quasi(&at, from, s, freq, b, cx)?)
+    if !from_issue {
+        // 初回の前の丸ごとの期間は 1 つだけ数える（Excel と同じ）
+        t += kept;
+        if s > first {
+            t += days(first, s)? / len;
+        }
+    } else {
+        t += whole;
+        if s > first {
+            let mut k = 0;
+            while forward(k + 1)? <= s {
+                k += 1;
+            }
+            t += f64::from(k) + days(forward(k)?, s)? / len;
+        }
+    }
+    out(par * rate / freq * t)
 }
 
 /// 満期までの日数（1 年以内）。
@@ -515,38 +603,45 @@ pub(super) fn ddb(v: &[Val], cx: &Context<'_>) -> R {
     let (cost, salvage, life, per) = (n(v, 0, cx)?, n(v, 1, cx)?, n(v, 2, cx)?, n(v, 3, cx)?);
     let factor = n_or(v, 4, 2.0, cx)?;
     need(cost >= 0.0 && salvage >= 0.0 && life > 0.0 && per > 0.0 && per <= life && factor > 0.0)?;
-    out(declining(cost, salvage, life, per, factor))
+    out(declining(cost, salvage, life, per.max(1.0), factor))
 }
 
 pub(super) fn vdb(v: &[Val], cx: &Context<'_>) -> R {
     let (cost, salvage, life) = (n(v, 0, cx)?, n(v, 1, cx)?, n(v, 2, cx)?);
     let (start, end) = (n(v, 3, cx)?, n(v, 4, cx)?);
-    let factor = if matches!(v.get(5), None | Some(Val::Empty)) {
-        2.0
-    } else {
-        n(v, 5, cx)?
-    };
+    let factor = if v.len() > 5 { n(v, 5, cx)? } else { 2.0 };
     let no_switch = n_or(v, 6, 0.0, cx)? != 0.0;
-    need(cost >= 0.0 && salvage >= 0.0 && life > 0.0 && factor > 0.0)?;
+    need(cost >= 0.0 && salvage >= 0.0 && life > 0.0 && factor >= 0.0)?;
     need(0.0 <= start && start <= end && end <= life && life <= 1e6)?;
-    // `p` 期までの償却費の合計（期の途中は日割り）
-    let total = |p: f64| {
+    if no_switch {
+        let total = |p: f64| {
+            let (mut t, mut k) = (0.0, 0.0);
+            while k < p {
+                t += declining(cost, salvage, life, k + 1.0, factor) * (p - k).min(1.0);
+                k += 1.0;
+            }
+            t
+        };
+        return out(total(end) - total(start));
+    }
+    // `p` 期までの償却費の合計。定額法のほうが多くなれば切り替える
+    let total = |cost: f64, years: f64, p: f64| {
         let (mut t, mut k) = (0.0, 0.0);
         while k < p {
-            let ddb = declining(cost, salvage, life, k + 1.0, factor);
             let left = (cost - salvage - t).max(0.0);
-            let line = left / (life - k);
-            let x = if no_switch || ddb > line {
-                ddb.min(left)
-            } else {
-                line.min(left)
-            };
-            t += x * (p - k).min(1.0);
+            let x = ((cost - t) * (factor / life).min(1.0))
+                .min(left)
+                .max(left / (years - k));
+            t += (x * (p - k).min(1.0)).min(left);
             k += 1.0;
         }
         t
     };
-    out(total(end) - total(start))
+    // 始まりの半端な分を先に償却し、残りの年数で数え直す
+    let part = start.fract();
+    let cost = cost - total(cost, life, part);
+    let years = life - part;
+    out(total(cost, years, end - part) - total(cost, years, start - part))
 }
 
 /// `AMORLINC`・`AMORDEGRC` の引数（取得価額・残存価額・期・率・1 期目の年数）。
@@ -586,7 +681,7 @@ pub(super) fn amorlinc(v: &[Val], cx: &Context<'_>) -> R {
 pub(super) fn amordegrc(v: &[Val], cx: &Context<'_>) -> R {
     let [cost, salvage, per, rate, t] = amor(v, cx)?;
     let life = 1.0 / rate;
-    need(life >= 3.0)?;
+    need(life > 2.0)?;
     let coef = if life < 5.0 {
         1.5
     } else if life <= 6.0 {
@@ -595,29 +690,32 @@ pub(super) fn amordegrc(v: &[Val], cx: &Context<'_>) -> R {
         2.5
     };
     let rate = rate * coef;
-    let whole = |x: f64| round_to(x, 0, Rounding::HalfUp);
-    let mut now = whole(if t == 0.0 {
-        rate * cost
+    let last = if t == 0.0 {
+        life.ceil() - 1.0
     } else {
-        t * rate * cost
-    });
-    let mut book = cost - now;
-    let mut rest = book - salvage;
+        life.ceil()
+    };
+    let mut book = cost;
     let mut k = 0.0;
-    while k < per && k < 10_000.0 {
-        now = whole(rate * book);
-        rest -= now;
-        if rest < 0.0 {
-            return out(if per - k <= 2.0 {
-                whole(book * 0.5)
-            } else {
-                0.0
-            });
+    loop {
+        // 終わりの 2 期は、残りの半分ずつ
+        let now = if k == 0.0 {
+            rate * cost * if t == 0.0 { 1.0 } else { t }
+        } else if book < salvage || k >= last {
+            0.0
+        } else if k == last - 1.0 {
+            book
+        } else if k == last - 2.0 {
+            book * 0.5
+        } else {
+            rate * book
+        };
+        if k >= per || now == 0.0 {
+            return out(round_to(now, 0, Rounding::HalfUp));
         }
         book -= now;
         k += 1.0;
     }
-    out(now)
 }
 
 // ---- 利率・累計 ------------------------------------------------------------------------

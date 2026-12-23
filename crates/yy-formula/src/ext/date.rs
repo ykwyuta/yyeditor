@@ -301,14 +301,11 @@ fn is_leap(y: i32) -> bool {
 pub(super) fn days_us(a: f64, b: f64, sys: DateSystem) -> Result<f64, Error> {
     let (mut p, mut q) = (ymd(a, sys)?, ymd(b, sys)?);
     let feb = |d: (i32, u32, u32)| d.1 == 2 && d.2 == last_day(d.0, 2);
-    if feb(p) && feb(q) {
+    if feb(p) && feb(q) || q.2 == 31 && p.2 >= 30 {
         q.2 = 30;
     }
     if feb(p) {
         p.2 = 30;
-    }
-    if q.2 == 31 && p.2 >= 30 {
-        q.2 = 30;
     }
     p.2 = p.2.min(30);
     Ok(f64::from(
@@ -335,27 +332,47 @@ pub(super) fn month_after(d: f64, k: i32, sys: DateSystem) -> Result<f64, Error>
     serial_from_date(sys, y1, m1, day).ok_or(Error::Num)
 }
 
+/// `k` か月後の同じ日（その月になければ月末）。
+pub(super) fn month_clip(d: f64, k: i32, sys: DateSystem) -> Result<f64, Error> {
+    let (y, m, day) = ymd(d, sys)?;
+    let t = y * 12 + m as i32 - 1 + k;
+    let (y, m) = (t.div_euclid(12), t.rem_euclid(12) as u32 + 1);
+    serial_from_date(sys, y, m, day.min(last_day(y, m))).ok_or(Error::Num)
+}
+
+/// `k` か月後の同じ日（その月になければ次の月に繰り越す）。
+pub(super) fn month_over(d: f64, k: i32, sys: DateSystem) -> Result<f64, Error> {
+    let (y, m, day) = ymd(d, sys)?;
+    from_parts(
+        f64::from(y),
+        f64::from(m) + f64::from(k),
+        f64::from(day),
+        sys,
+    )
+}
+
+/// 基準 1（実際の日数）の 1 年の日数。
+pub(super) fn year_length(a: f64, b: f64, sys: DateSystem) -> Result<f64, Error> {
+    let (p, q) = (ymd(a, sys)?, ymd(b, sys)?);
+    let year_or_less = p.0 == q.0 || (p.0 + 1 == q.0 && (p.1, p.2) >= (q.1, q.2));
+    Ok(if year_or_less {
+        let leap = if p.0 == q.0 {
+            is_leap(p.0)
+        } else {
+            (is_leap(p.0) && (p.1, p.2) <= (2, 29)) || (is_leap(q.0) && (q.1, q.2) >= (2, 29))
+        };
+        if leap { 366.0 } else { 365.0 }
+    } else {
+        let years = f64::from(q.0 - p.0 + 1);
+        (days_from_civil(q.0 + 1, 1, 1) - days_from_civil(p.0, 1, 1)) as f64 / years
+    })
+}
+
 /// `a`〜`b`（`a <= b`）の年数。
 pub(super) fn year_fraction(a: f64, b: f64, basis: u8, sys: DateSystem) -> Result<f64, Error> {
     Ok(match basis {
         0 => days_us(a, b, sys)? / 360.0,
-        1 => {
-            let (p, q) = (ymd(a, sys)?, ymd(b, sys)?);
-            let year_or_less = p.0 == q.0 || (p.0 + 1 == q.0 && (p.1, p.2) >= (q.1, q.2));
-            let len = if year_or_less {
-                let leap = if p.0 == q.0 {
-                    is_leap(p.0)
-                } else {
-                    (is_leap(p.0) && (p.1, p.2) <= (2, 29))
-                        || (is_leap(q.0) && (q.1, q.2) >= (2, 29))
-                };
-                if leap { 366.0 } else { 365.0 }
-            } else {
-                let years = f64::from(q.0 - p.0 + 1);
-                (days_from_civil(q.0 + 1, 1, 1) - days_from_civil(p.0, 1, 1)) as f64 / years
-            };
-            (b - a) / len
-        }
+        1 => (b - a) / year_length(a, b, sys)?,
         2 => (b - a) / 360.0,
         3 => (b - a) / 365.0,
         4 => days_eu(a, b, sys)? / 360.0,
