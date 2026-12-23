@@ -120,6 +120,10 @@ impl Index {
         .map(|(_, d)| d)
     }
     pub fn route(&self, c: &Connector) -> Route {
+        self.traced(c, &mut vec![])
+    }
+    /// 経路と、経路を探すときに見た範囲（この範囲に重なる障害物だけが経路に効く）。
+    fn traced(&self, c: &Connector, areas: &mut Vec<Rect>) -> Route {
         let a = self.endpoint(c.start);
         let b = self.endpoint(c.end);
         if c.curved {
@@ -182,7 +186,7 @@ impl Index {
         let mut points = vec![a];
         let mut resolved = true;
         for pair in anchors.windows(2) {
-            let (path, ok) = self.between(pair[0], pair[1], &ignore);
+            let (path, ok) = self.between(pair[0], pair[1], &ignore, areas);
             points.extend(path);
             resolved &= ok;
         }
@@ -194,7 +198,13 @@ impl Index {
             curve: vec![],
         }
     }
-    fn between(&self, a: Point, b: Point, ignore: &[Rect]) -> (Vec<Point>, bool) {
+    fn between(
+        &self,
+        a: Point,
+        b: Point,
+        ignore: &[Rect],
+        areas: &mut Vec<Rect>,
+    ) -> (Vec<Point>, bool) {
         let bounds = Rect {
             x: a.x.min(b.x),
             y: a.y.min(b.y),
@@ -203,6 +213,12 @@ impl Index {
         };
         for margin in [32., 256., 2048.] {
             let area = bounds.expand(margin);
+            // 広げた範囲は前の範囲を含むので、最後に見た範囲だけを覚えればよい
+            if margin == 32. {
+                areas.push(area);
+            } else if let Some(last) = areas.last_mut() {
+                *last = area;
+            }
             let mut obstacles = self.nearby(area);
             obstacles.retain(|r| !ignore.contains(r));
             let clear = |p: &[Point]| {
@@ -253,6 +269,120 @@ impl Index {
             }
         }
         (vec![a, Point::new(b.x, a.y), b], false)
+    }
+}
+
+/// 文書が変わるたびに全体の経路を求める（`Router::all` と同じ結果）が、前回から経路が変わり得ない線は
+/// 前回の経路を使う。線の経路は、両端の図形と、経路を探した範囲に重なる障害物だけで決まる。
+#[derive(Default)]
+pub struct Incremental {
+    /// 図形ごとの接続点の計算に使う形と、障害物の範囲
+    nodes: HashMap<Id, (Node, Option<Rect>)>,
+    /// 障害物になる図形の順（同じ費用の経路の選び方が順に依存するため、順が変わったら作り直す）
+    order: Vec<Id>,
+    routes: HashMap<Id, Traced>,
+}
+struct Traced {
+    connector: Connector,
+    ends: Vec<(Id, Node)>,
+    areas: Vec<Rect>,
+    route: Route,
+}
+/// 線の経路に関わるところだけを比べる（色・文字などは経路に効かない）。
+fn same_path(a: &Connector, b: &Connector) -> bool {
+    a.start == b.start
+        && a.end == b.end
+        && a.orthogonal == b.orthogonal
+        && a.curved == b.curved
+        && a.waypoints == b.waypoints
+}
+fn attached(c: &Connector) -> impl Iterator<Item = Id> {
+    [c.start, c.end].into_iter().filter_map(|e| match e {
+        Endpoint::Attached { node, .. } => Some(node),
+        Endpoint::Free(_) => None,
+    })
+}
+impl Incremental {
+    pub fn all(&mut self, doc: &Document) -> Vec<Route> {
+        // 障害物の索引は、求め直す線があるときだけ作る
+        let index = std::cell::OnceCell::new();
+        let obstacle = |n: &Node| {
+            (!matches!(n.shape, Shape::Text | Shape::Frame | Shape::Junction))
+                .then(|| n.rect.expand(8.))
+        };
+        // 前回から変わった障害物の範囲（前の位置と今の位置）
+        let mut changed: Vec<Rect> = vec![];
+        let mut nodes: HashMap<Id, (Node, Option<Rect>)> = HashMap::with_capacity(doc.nodes.len());
+        for n in &doc.nodes {
+            let entry = (port_frame(n), obstacle(n));
+            match self.nodes.get(&n.id) {
+                Some((_, old)) if *old == entry.1 => {}
+                Some((_, old)) => changed.extend(old.iter().chain(entry.1.iter()).copied()),
+                None => changed.extend(entry.1),
+            }
+            nodes.insert(n.id, entry);
+        }
+        for (id, (_, old)) in &self.nodes {
+            if !nodes.contains_key(id) {
+                changed.extend(*old);
+            }
+        }
+        let order: Vec<Id> = doc
+            .nodes
+            .iter()
+            .filter(|n| obstacle(n).is_some())
+            .map(|n| n.id)
+            .collect();
+        // 前回からある障害物の並び順が変わっていれば、すべて求め直す
+        let kept_old = self
+            .order
+            .iter()
+            .filter(|id| nodes.contains_key(id) && nodes[id].1.is_some());
+        let kept_new = order
+            .iter()
+            .filter(|id| self.nodes.get(id).is_some_and(|n| n.1.is_some()));
+        if !kept_old.eq(kept_new) {
+            self.routes.clear();
+        }
+        let routes: Vec<Route> = doc
+            .connectors
+            .iter()
+            .map(|c| {
+                let reuse = self.routes.get(&c.id).filter(|t| {
+                    same_path(&t.connector, c)
+                        && t.ends
+                            .iter()
+                            .all(|(id, old)| nodes.get(id).is_some_and(|n| n.0 == *old))
+                        && attached(c).count() == t.ends.len()
+                        && !t
+                            .areas
+                            .iter()
+                            .any(|a| changed.iter().any(|r| overlap(*r, *a)))
+                });
+                if let Some(t) = reuse {
+                    return t.route.clone();
+                }
+                let mut areas = vec![];
+                let route = index.get_or_init(|| Index::new(doc)).traced(c, &mut areas);
+                self.routes.insert(
+                    c.id,
+                    Traced {
+                        connector: c.clone(),
+                        ends: attached(c)
+                            .filter_map(|id| nodes.get(&id).map(|n| (id, n.0.clone())))
+                            .collect(),
+                        areas,
+                        route: route.clone(),
+                    },
+                );
+                route
+            })
+            .collect();
+        let ids: HashSet<Id> = doc.connectors.iter().map(|c| c.id).collect();
+        self.routes.retain(|id, _| ids.contains(id));
+        self.nodes = nodes;
+        self.order = order;
+        routes
     }
 }
 

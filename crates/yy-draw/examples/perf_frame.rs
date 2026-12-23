@@ -1,6 +1,7 @@
 //! 画面 1 枚の描画（UI の draw_frame と同じ流れ）を段階ごとに測る。
 //! アイコン（色の変更を含む）・Markdown の文字・曲線・複数のレイヤー・グループを含む図。
 //! `cargo run --release -p yy-draw --example perf_frame`
+//! `SYMBOLS=1` で、同梱の字体にない記号を文字に足す。
 use std::time::Instant;
 use yy_draw::{
     render::{Export, Renderer},
@@ -36,6 +37,10 @@ fn main() {
             let n = d.nodes.last_mut().unwrap();
             if std::env::var_os("NO_LABEL").is_none() {
                 n.label = format!("**処理 {i}**\n- 説明 *{i}*");
+                // 同梱の字体にない記号（システムの字体で描く）
+                if std::env::var_os("SYMBOLS").is_some() {
+                    n.label.push_str(" ✅ ⭐");
+                }
             }
             n.text.markdown = true;
             id
@@ -69,6 +74,10 @@ fn main() {
         let _ = d.group_objects(&[ids[g * 6], ids[g * 6 + 1]]);
     }
     let bytes = format::encode(&d).unwrap();
+    // `SAVE=ファイル名` で測る図を保存する（アプリで開いて確かめるため）
+    if let Some(path) = std::env::var_os("SAVE") {
+        std::fs::write(path, &bytes).unwrap();
+    }
     println!(
         "nodes={} connectors={} assets={} yyd_kb={}",
         d.nodes.len(),
@@ -81,8 +90,14 @@ fn main() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(20);
     // 描画だけを測るとき（命令数の比較）は前段の計測を 1 回にする
-    let only = std::env::var_os("PERF_COLD_ONLY").is_some()
-        || std::env::var_os("PERF_EDIT_ONLY").is_some();
+    let only = [
+        "PERF_COLD_ONLY",
+        "PERF_EDIT_ONLY",
+        "PERF_PAN_ONLY",
+        "PERF_DROP_ONLY",
+    ]
+    .iter()
+    .any(|v| std::env::var_os(v).is_some());
     let pre = if only { 1 } else { n };
     let t = Instant::now();
     for _ in 0..pre {
@@ -147,36 +162,63 @@ fn main() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(33)];
     let idx = d.nodes.iter().position(|x| x.id == k).unwrap();
+    let skip = ["PERF_PAN_ONLY", "PERF_DROP_ONLY", "PERF_ZOOM_ONLY"]
+        .iter()
+        .any(|v| std::env::var_os(v).is_some());
+    let edits = if skip { 0 } else { n };
     let t = Instant::now();
-    for i in 0..n {
+    for i in 0..edits {
         d.nodes[idx].rect.w = 120. + i as f64 * 2.;
         renderer.raster(&d, &viewport, 1.).unwrap();
     }
-    println!("edit_frame_ms={:.1}", ms(t, n));
+    println!("edit_frame_ms={:.1}", ms(t, edits.max(1)));
     if std::env::var_os("PERF_EDIT_ONLY").is_some() {
         return;
     }
     let mut pan = viewport.clone();
+    let pans = if std::env::var_os("PERF_DROP_ONLY").is_some()
+        || std::env::var_os("PERF_ZOOM_ONLY").is_some()
+    {
+        0
+    } else {
+        n
+    };
     let t = Instant::now();
-    for i in 0..n {
+    for i in 0..pans {
         pan.bounds.x = -60. + i as f64 * 7.;
         renderer.raster(&d, &pan, 1.).unwrap();
     }
-    println!("pan_frame_ms={:.1}", ms(t, n));
+    println!("pan_frame_ms={:.1}", ms(t, pans.max(1)));
+    if std::env::var_os("PERF_PAN_ONLY").is_some() {
+        return;
+    }
     let mut sel = viewport.clone();
     sel.selected = ids[..40].to_vec();
     let t = Instant::now();
-    for _ in 0..n {
+    for _ in 0..pans {
         renderer.raster(&d, &sel, 1.).unwrap();
     }
-    println!("selected40_frame_ms={:.1}", ms(t, n));
+    println!("selected40_frame_ms={:.1}", ms(t, pans.max(1)));
     let moved: Vec<_> = ids[60..100].to_vec();
     let t = Instant::now();
-    for i in 0..5 {
+    let drops = if std::env::var_os("PERF_ZOOM_ONLY").is_some() {
+        0
+    } else {
+        5
+    };
+    for i in 0..drops {
         d.translate(&moved, 3. + i as f64, 0.);
         renderer.raster(&d, &viewport, 1.).unwrap();
     }
     println!("drop40_frame_ms={:.1}", ms(t, 5));
+    // 拡大・縮小（倍率が毎回変わるので、断片ごとの画像は使えない）
+    let t = Instant::now();
+    for i in 0..5 {
+        renderer
+            .raster(&d, &viewport, 1. + (i + 1) as f64 * 0.1)
+            .unwrap();
+    }
+    println!("zoom_frame_ms={:.1}", ms(t, 5));
     let group = d.nodes[0].group.unwrap();
     let t = Instant::now();
     for _ in 0..n {
