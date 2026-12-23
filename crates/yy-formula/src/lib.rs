@@ -228,6 +228,11 @@ pub trait Grid {
         None
     }
 
+    /// セルの式（データベース関数の式の条件を、行ごとに計算する）。
+    fn formula(&self, _sheet: usize, _row: u64, _col: u32) -> Option<Arc<Expr>> {
+        None
+    }
+
     /// `OFFSET`・`INDIRECT` などで、計算して初めて分かった範囲を読むことを知らせる（計算の順を決める側が
     /// 使う）。
     fn reads(&self, _sheet: usize, _area: &Area) {}

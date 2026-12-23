@@ -17,7 +17,7 @@ type R = Result<Val, Error>;
 const END: f64 = 2_958_466.0;
 
 /// 日付の引数（時刻を切り捨てたシリアル値）。
-fn day(v: &[Val], i: usize, cx: &Context<'_>) -> Result<f64, Error> {
+pub(super) fn day(v: &[Val], i: usize, cx: &Context<'_>) -> Result<f64, Error> {
     let x = n(v, i, cx)?.floor();
     if (0.0..END).contains(&x) {
         Ok(x)
@@ -297,32 +297,50 @@ fn is_leap(y: i32) -> bool {
     valid_date(y, 2, 29)
 }
 
-pub(super) fn yearfrac(v: &[Val], cx: &Context<'_>) -> R {
-    let (mut a, mut b) = (day(v, 0, cx)?, day(v, 1, cx)?);
-    let basis = n_or(v, 2, 0.0, cx)?.trunc();
-    if a > b {
-        std::mem::swap(&mut a, &mut b);
+/// 米国（NASD）の 360 日の日数（どちらも 2 月の末日なら終わりも 30 日）。
+pub(super) fn days_us(a: f64, b: f64, sys: DateSystem) -> Result<f64, Error> {
+    let (mut p, mut q) = (ymd(a, sys)?, ymd(b, sys)?);
+    let feb = |d: (i32, u32, u32)| d.1 == 2 && d.2 == last_day(d.0, 2);
+    if feb(p) && feb(q) {
+        q.2 = 30;
     }
-    let (p, q) = (ymd(a, cx.sys)?, ymd(b, cx.sys)?);
-    Ok(Val::Num(match basis as i64 {
-        0 => {
-            // 米国（NASD）: どちらも 2 月の末日なら終わりも 30 日
-            let feb = |d: (i32, u32, u32)| d.1 == 2 && d.2 == last_day(d.0, 2);
-            let (mut p, mut q) = (p, q);
-            if feb(p) && feb(q) {
-                q.2 = 30;
-            }
-            if feb(p) {
-                p.2 = 30;
-            }
-            if q.2 == 31 && p.2 >= 30 {
-                q.2 = 30;
-            }
-            p.2 = p.2.min(30);
-            f64::from((q.0 - p.0) * 360 + (q.1 as i32 - p.1 as i32) * 30 + q.2 as i32 - p.2 as i32)
-                / 360.0
-        }
+    if feb(p) {
+        p.2 = 30;
+    }
+    if q.2 == 31 && p.2 >= 30 {
+        q.2 = 30;
+    }
+    p.2 = p.2.min(30);
+    Ok(f64::from(
+        (q.0 - p.0) * 360 + (q.1 as i32 - p.1 as i32) * 30 + q.2 as i32 - p.2 as i32,
+    ))
+}
+
+/// ヨーロッパの 360 日の日数。
+pub(super) fn days_eu(a: f64, b: f64, sys: DateSystem) -> Result<f64, Error> {
+    Ok(diff360(ymd(a, sys)?, ymd(b, sys)?, true))
+}
+
+/// `k` か月後の日（月末の日は月末のまま）。
+pub(super) fn month_after(d: f64, k: i32, sys: DateSystem) -> Result<f64, Error> {
+    let (y, m, day) = ymd(d, sys)?;
+    let t = y * 12 + m as i32 - 1 + k;
+    let (y1, m1) = (t.div_euclid(12), t.rem_euclid(12) as u32 + 1);
+    let last = last_day(y1, m1);
+    let day = if day == last_day(y, m) {
+        last
+    } else {
+        day.min(last)
+    };
+    serial_from_date(sys, y1, m1, day).ok_or(Error::Num)
+}
+
+/// `a`〜`b`（`a <= b`）の年数。
+pub(super) fn year_fraction(a: f64, b: f64, basis: u8, sys: DateSystem) -> Result<f64, Error> {
+    Ok(match basis {
+        0 => days_us(a, b, sys)? / 360.0,
         1 => {
+            let (p, q) = (ymd(a, sys)?, ymd(b, sys)?);
             let year_or_less = p.0 == q.0 || (p.0 + 1 == q.0 && (p.1, p.2) >= (q.1, q.2));
             let len = if year_or_less {
                 let leap = if p.0 == q.0 {
@@ -340,9 +358,18 @@ pub(super) fn yearfrac(v: &[Val], cx: &Context<'_>) -> R {
         }
         2 => (b - a) / 360.0,
         3 => (b - a) / 365.0,
-        4 => diff360(p, q, true) / 360.0,
+        4 => days_eu(a, b, sys)? / 360.0,
         _ => return Err(Error::Num),
-    }))
+    })
+}
+
+pub(super) fn yearfrac(v: &[Val], cx: &Context<'_>) -> R {
+    let (a, b) = (day(v, 0, cx)?, day(v, 1, cx)?);
+    let basis = n_or(v, 2, 0.0, cx)?.trunc();
+    if !(0.0..=4.0).contains(&basis) {
+        return Err(Error::Num);
+    }
+    year_fraction(a.min(b), a.max(b), basis as u8, cx.sys).map(Val::Num)
 }
 
 /// 週末の曜日（0 = 日曜）の指定。

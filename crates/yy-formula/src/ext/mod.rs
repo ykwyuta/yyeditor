@@ -4,7 +4,11 @@
 //! 評価・エラーの伝播・配列の要素ごとの計算をここでまとめて行う。範囲を受け取る関数（[`Kind::Raw`]）は
 //! 引数の式をそのまま受け取る。
 
+mod bond;
+mod complex;
 mod date;
+mod db;
+mod dist;
 mod finance;
 mod info;
 mod lambda;

@@ -700,6 +700,18 @@ impl Grid for BookGrid<'_> {
             .map(|n| n.formula.expr.clone())
     }
 
+    fn formula(&self, sheet: usize, row: u64, col: u32) -> Option<Arc<Expr>> {
+        let f = &self.book.sheets.get(sheet)?.formulas;
+        if let Some(x) = f.cells.get(&(row, col)) {
+            return Some(x.expr.clone());
+        }
+        let s = &f.shared[f.shared_at(row, col)?];
+        Some(Arc::new(yy_formula::shift(
+            &s.formula.expr,
+            (row - s.r0) as i64,
+        )))
+    }
+
     fn is_subtotal(&self, sheet: usize, row: u64, col: u32) -> bool {
         let f = &self.book.sheets[sheet].formulas;
         match f.cells.get(&(row, col)) {

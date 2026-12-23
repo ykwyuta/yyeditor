@@ -18,7 +18,7 @@ fn due(v: &[Val], i: usize, cx: &Context<'_>) -> Result<f64, Error> {
 }
 
 /// 定期支払額。
-fn pmt_of(rate: f64, nper: f64, pv: f64, fv: f64, due: f64) -> Result<f64, Error> {
+pub(super) fn pmt_of(rate: f64, nper: f64, pv: f64, fv: f64, due: f64) -> Result<f64, Error> {
     if nper == 0.0 {
         return Err(Error::Num);
     }
@@ -30,7 +30,7 @@ fn pmt_of(rate: f64, nper: f64, pv: f64, fv: f64, due: f64) -> Result<f64, Error
 }
 
 /// 将来価値。
-fn fv_of(rate: f64, nper: f64, pmt: f64, pv: f64, due: f64) -> f64 {
+pub(super) fn fv_of(rate: f64, nper: f64, pmt: f64, pv: f64, due: f64) -> f64 {
     if rate == 0.0 {
         return -(pv + pmt * nper);
     }
@@ -125,7 +125,7 @@ pub(super) fn sln(v: &[Val], cx: &Context<'_>) -> R {
 }
 
 /// `f` が 0 になる利率を、ニュートン法（だめなら区間を分けて二分法）で求める。
-fn solve(f: &dyn Fn(f64) -> f64, guess: f64) -> Result<f64, Error> {
+pub(super) fn solve(f: &dyn Fn(f64) -> f64, guess: f64) -> Result<f64, Error> {
     let mut x = guess;
     for _ in 0..60 {
         let y = f(x);
@@ -201,7 +201,7 @@ pub(super) fn npv(args: &[Expr], cx: &Context<'_>) -> Val {
 }
 
 /// 引数の数値を行の順に。
-fn ordered(args: &[Expr], cx: &Context<'_>) -> Result<Vec<f64>, Error> {
+pub(super) fn ordered(args: &[Expr], cx: &Context<'_>) -> Result<Vec<f64>, Error> {
     let mut out = Vec::new();
     for e in args {
         match crate::eval::arg(e, cx) {

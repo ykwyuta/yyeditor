@@ -438,6 +438,62 @@ pub(super) fn forecast(args: &[Expr], cx: &Context<'_>) -> Val {
     })
 }
 
+/// 回帰直線の標準誤差。
+pub(super) fn steyx(args: &[Expr], cx: &Context<'_>) -> Val {
+    done(
+        pairs(&args[1], &args[0], cx)
+            .and_then(|p| {
+                if p.n < 3.0 {
+                    return Err(Error::Div0);
+                }
+                Ok(((p.syy - div(p.sxy * p.sxy, p.sxx)?).max(0.0) / (p.n - 2.0)).sqrt())
+            })
+            .map(Val::Num),
+    )
+}
+
+/// 平均からの差を標準偏差で割った値の `k` 乗の合計。
+fn moment(v: &[f64], sample: bool, k: i32) -> N {
+    let s = variance(v, sample)?.sqrt();
+    if s == 0.0 {
+        return Err(Error::Div0);
+    }
+    let m = mean(v)?;
+    Ok(v.iter().map(|x| ((x - m) / s).powi(k)).sum())
+}
+
+pub(super) fn skew(args: &[Expr], cx: &Context<'_>) -> Val {
+    done(numbers(args, cx).and_then(|v| {
+        let n = v.len() as f64;
+        if n < 3.0 {
+            return Err(Error::Div0);
+        }
+        Ok(Val::Num(moment(&v, true, 3)? * n / ((n - 1.0) * (n - 2.0))))
+    }))
+}
+
+pub(super) fn skew_p(args: &[Expr], cx: &Context<'_>) -> Val {
+    done(numbers(args, cx).and_then(|v| {
+        let n = v.len() as f64;
+        if n < 3.0 {
+            return Err(Error::Div0);
+        }
+        Ok(Val::Num(moment(&v, false, 3)? / n))
+    }))
+}
+
+pub(super) fn kurt(args: &[Expr], cx: &Context<'_>) -> Val {
+    done(numbers(args, cx).and_then(|v| {
+        let n = v.len() as f64;
+        if n < 4.0 {
+            return Err(Error::Div0);
+        }
+        let a = n * (n + 1.0) / ((n - 1.0) * (n - 2.0) * (n - 3.0));
+        let b = 3.0 * (n - 1.0) * (n - 1.0) / ((n - 2.0) * (n - 3.0));
+        Ok(Val::Num(a * moment(&v, true, 4)? - b))
+    }))
+}
+
 pub(super) fn covariance_p(args: &[Expr], cx: &Context<'_>) -> Val {
     done(pairs(&args[0], &args[1], cx).map(|p| Val::Num(p.sxy / p.n)))
 }
