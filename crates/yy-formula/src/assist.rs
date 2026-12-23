@@ -390,6 +390,16 @@ pub fn typing(text: &str, caret: usize) -> Typing {
             match c {
                 '"' => in_str = true,
                 '\'' => in_quote = true,
+                '[' => {
+                    // テーブルの列の名前の中では、関数も参照も補わない
+                    let end = close_bracket(&chars, i);
+                    if end > caret || chars[end - 1] != ']' {
+                        in_quote = true;
+                        break;
+                    }
+                    i = end;
+                    continue;
+                }
                 '(' => {
                     let s = name_start(&chars, i);
                     let name: String = chars[s..i].iter().collect();
@@ -450,6 +460,46 @@ pub fn typing(text: &str, caret: usize) -> Typing {
         call,
         can_ref,
     }
+}
+
+/// `[` に対する `]` の次の位置（`'` は次の文字を打ち消す。閉じていなければ終わり）。
+fn close_bracket(chars: &[char], start: usize) -> usize {
+    let mut depth = 0;
+    let mut i = start;
+    while i < chars.len() {
+        match chars[i] {
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return i + 1;
+                }
+            }
+            '\'' => i += 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    chars.len()
+}
+
+/// `!` の前の `Sheet1`・`Sheet1:Sheet3` の終わり（`!` が続かなければ 1 つ目の名前の終わり）。
+fn sheet_word(chars: &[char], start: usize) -> usize {
+    let word = |i: usize| {
+        i + chars[i.min(chars.len())..]
+            .iter()
+            .take_while(|c| is_name_char(**c))
+            .count()
+    };
+    let end = word(start);
+    if end > start && chars.get(end) == Some(&':') {
+        let k = word(end + 1);
+        let plain = !matches!(part(chars, start), Some((_, e)) if e == end);
+        if k > end + 1 && chars.get(k) == Some(&'!') && plain {
+            return k;
+        }
+    }
+    end
 }
 
 /// 式の中の参照（位置・シート名・範囲）。
@@ -559,12 +609,26 @@ pub fn refs_in(text: &str) -> Vec<RefSpan> {
             }
             continue;
         }
+        // テーブルの列（`表1[金額]`）は飛ばす。`[Book2.xlsx]Sheet1!` はシートの名前の一部
+        if c == '[' {
+            let end = close_bracket(&chars, i);
+            let k = sheet_word(&chars, end);
+            if k > end && chars.get(k) == Some(&'!') {
+                sheet = Some((chars[i..k].iter().collect(), i));
+                i = k + 1;
+            } else if chars.get(end) == Some(&'!') {
+                i = sheet_word(&chars, end + 1);
+            } else {
+                i = end;
+            }
+            continue;
+        }
         let boundary = i == 1 || !(is_name_char(chars[i - 1]) || chars[i - 1] == '$');
         if !(boundary || sheet.as_ref().is_some_and(|s| s.1 < i)) {
             i += 1;
             continue;
         }
-        if !(c == '$' || c.is_ascii_alphanumeric()) {
+        if !(c == '$' || c == '_' || c.is_alphanumeric()) {
             sheet = None;
             i += 1;
             continue;
@@ -573,6 +637,11 @@ pub fn refs_in(text: &str) -> Vec<RefSpan> {
         let mut j = i;
         while j < chars.len() && is_name_char(chars[j]) {
             j += 1;
+        }
+        // `Sheet1:Sheet3!A1`
+        let k = sheet_word(&chars, i);
+        if chars.get(k) == Some(&'!') && chars[i] != '$' {
+            j = k;
         }
         if chars.get(j) == Some(&'!') && chars[i] != '$' {
             sheet = Some((chars[i..j].iter().collect(), i));
@@ -661,15 +730,23 @@ pub fn refs_in(text: &str) -> Vec<RefSpan> {
 /// シート名を参照の前に付ける形に（`Sheet2!`。名前に記号・空白がある、数字で始まる、参照に見える
 /// ときは `'売上 2026'!`。`'` は `''`）。
 pub fn sheet_prefix(name: &str) -> String {
-    let chars: Vec<char> = name.chars().collect();
-    let plain = chars
-        .first()
-        .is_some_and(|c| c.is_alphabetic() || *c == '_')
-        && chars.iter().all(|c| c.is_alphanumeric() || *c == '_')
-        && !matches!(part(&chars, 0), Some((_, end)) if end == chars.len())
-        && !name.eq_ignore_ascii_case("TRUE")
-        && !name.eq_ignore_ascii_case("FALSE");
-    if plain {
+    let plain = |name: &str| {
+        let chars: Vec<char> = name.chars().collect();
+        chars
+            .first()
+            .is_some_and(|c| c.is_alphabetic() || *c == '_')
+            && chars.iter().all(|c| c.is_alphanumeric() || *c == '_')
+            && !matches!(part(&chars, 0), Some((_, end)) if end == chars.len())
+            && !name.eq_ignore_ascii_case("TRUE")
+            && !name.eq_ignore_ascii_case("FALSE")
+    };
+    let (book, first, last) = crate::parse::split_sheet(name);
+    if (first.is_empty() && !book.is_empty() || plain(first))
+        && last.is_none_or(plain)
+        && book
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '[' | ']'))
+    {
         format!("{name}!")
     } else {
         format!("'{}'!", name.replace('\'', "''"))

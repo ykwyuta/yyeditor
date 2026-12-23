@@ -635,9 +635,9 @@ fn names_clock_and_implicit_intersection() {
 #[test]
 fn keeps_what_it_cannot_read() {
     for s in [
-        "=表1[[#This Row],[金額]]*2",
+        "=表1[@金額]*2",
         "=[1]Sheet1!$A$1+1",
-        "=SUM(Sheet1:Sheet3!A1)",
+        "=表1[[#Foo],[金額]]",
         "=LET(x,1,x+y)",
         "=FOO(A1,1,0)",
         "=売上高*2",

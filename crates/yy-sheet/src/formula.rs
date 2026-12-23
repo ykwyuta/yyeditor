@@ -98,8 +98,22 @@ impl Name {
     }
 }
 
+/// 計算に使える名前（定義された名前・テーブル・ほかのブックのシート `[Book2.xlsx]Sheet1`）か。
+pub(crate) fn known(book: &Workbook, sheet: usize, name: &str) -> bool {
+    if name.starts_with('[') && !name.contains("]!") {
+        return crate::links::find_sheet(&book.links, name).is_some();
+    }
+    // 値を持たないほかのブックの名前は、`#REF!` と保存されている
+    find_name(book, sheet, name).is_some_and(|n| {
+        n.usable() && !(name.starts_with('[') && matches!(*n.formula.expr, Expr::Err(_)))
+    }) || crate::tables::find_table(book, name).is_some()
+}
+
 /// `sheet` の式から見える名前（シートの名前が、ブックの名前に優先する）。
 pub fn find_name<'a>(book: &'a Workbook, sheet: usize, name: &str) -> Option<&'a Name> {
+    if name.starts_with('[') {
+        return crate::links::find_name(&book.links, name);
+    }
     let hit = |list: &'a [Name]| list.iter().find(|n| yy_formula::eq_text(&n.name, name));
     hit(&book.sheets[sheet].names).or_else(|| hit(&book.names))
 }
@@ -358,6 +372,13 @@ pub fn adjust_refs(book: &mut Workbook, sheet: usize, edit: Edit) {
                 .iter_mut()
                 .for_each(|sh| fix(&mut sh.formula));
         }
+        if !s.tables.is_empty() {
+            Arc::make_mut(&mut s.tables)
+                .iter_mut()
+                .flat_map(|t| &mut t.info)
+                .filter_map(|c| c.formula.as_mut())
+                .for_each(fix);
+        }
     }
     if !book.names.is_empty() {
         let hits = |r: Option<&str>| r.is_some_and(|n| yy_formula::eq_text(n, &name));
@@ -482,6 +503,11 @@ impl Hidden {
 }
 
 impl BookGrid<'_> {
+    /// ほかのブックのシート（番号は、このブックのシートの後ろに続く）。
+    fn link(&self, sheet: usize) -> Option<&crate::links::LinkSheet> {
+        crate::links::sheet(&self.book.links, sheet.checked_sub(self.book.sheets.len())?)
+    }
+
     /// 共有式の結果（範囲に入っていれば。計算前なら空）。
     fn shared_value(&self, sheet: usize, row: u64, col: u32) -> Option<Value> {
         let list = &self.book.sheets[sheet].formulas.shared;
@@ -636,10 +662,24 @@ impl BookGrid<'_> {
 
 impl Grid for BookGrid<'_> {
     fn reads(&self, sheet: usize, area: &yy_formula::Area) {
-        self.reads.borrow_mut().push((sheet, *area));
+        if self.link(sheet).is_none() {
+            self.reads.borrow_mut().push((sheet, *area));
+        }
+    }
+
+    fn table(&self, name: &str) -> Option<(usize, &yy_formula::Table)> {
+        crate::tables::find_table(self.book, name).map(|(i, t)| (i, &t.table))
+    }
+
+    fn table_at(&self, sheet: usize, row: u64, col: u32) -> Option<&yy_formula::Table> {
+        let s = self.book.sheets.get(sheet)?;
+        s.table_at(row, col).map(|t| &t.table)
     }
 
     fn spill(&self, sheet: usize, row: u64, col: u32) -> Option<(u64, u32)> {
+        if sheet >= self.book.sheets.len() {
+            return None;
+        }
         // 1 つの値の配列の式も `A1#` で参照できる
         self.spills[sheet].get(&(row, col)).copied().or_else(|| {
             let f = self.book.sheets[sheet].formulas.cells.get(&(row, col))?;
@@ -648,9 +688,10 @@ impl Grid for BookGrid<'_> {
     }
 
     fn is_hidden(&self, sheet: usize, row: u64) -> bool {
-        self.hidden[sheet]
-            .get_or_init(|| Hidden::new(&self.book.sheets[sheet]))
-            .contains(row)
+        sheet < self.hidden.len()
+            && self.hidden[sheet]
+                .get_or_init(|| Hidden::new(&self.book.sheets[sheet]))
+                .contains(row)
     }
 
     fn cobol_move(&self, src: (usize, yy_formula::Area), dst: (usize, yy_formula::Area)) -> Val {
@@ -658,6 +699,9 @@ impl Grid for BookGrid<'_> {
     }
 
     fn stable(&self, sheet: usize, a: &yy_formula::Area) -> bool {
+        if sheet >= self.book.sheets.len() {
+            return true;
+        }
         if self.book.sheets[sheet]
             .formulas
             .shared
@@ -689,6 +733,9 @@ impl Grid for BookGrid<'_> {
         {
             return Some(ix.clone());
         }
+        if sheet >= self.book.sheets.len() {
+            return None;
+        }
         let ix = self.exact_index_uncached(sheet, col, rows.clone())?;
         self.memo.borrow_mut().index = Some(((sheet, col, rows), ix.clone()));
         Some(ix)
@@ -713,7 +760,10 @@ impl Grid for BookGrid<'_> {
     }
 
     fn is_subtotal(&self, sheet: usize, row: u64, col: u32) -> bool {
-        let f = &self.book.sheets[sheet].formulas;
+        let Some(s) = self.book.sheets.get(sheet) else {
+            return false;
+        };
+        let f = &s.formulas;
         match f.cells.get(&(row, col)) {
             Some(x) => yy_formula::has_subtotal(&x.expr),
             None => f
@@ -727,9 +777,15 @@ impl Grid for BookGrid<'_> {
             .sheets
             .iter()
             .position(|s| yy_formula::eq_text(&s.name, name))
+            .or_else(|| {
+                crate::links::find_sheet(&self.book.links, name).map(|i| self.book.sheets.len() + i)
+            })
     }
 
     fn get(&self, sheet: usize, row: u64, col: u32) -> Val {
+        if let Some(s) = self.link(sheet) {
+            return s.cells.get(&(col, row)).map(to_val).unwrap_or_default();
+        }
         if let Some(v) = self.results[sheet].get(&(col, row)) {
             return to_val(v);
         }
@@ -743,6 +799,9 @@ impl Grid for BookGrid<'_> {
         if let Some(u) = self.memo.borrow().used.get(&sheet) {
             return *u;
         }
+        if let Some(s) = self.link(sheet) {
+            return s.used;
+        }
         let s = &self.book.sheets[sheet];
         let (mut rows, mut cols) = s.source_extent();
         for &(c, r) in self.results[sheet].keys() {
@@ -754,6 +813,16 @@ impl Grid for BookGrid<'_> {
     }
 
     fn scan(&self, sheet: usize, col: u32, rows: Range<u64>, f: &mut dyn FnMut(u64, Cell<'_>)) {
+        if let Some(s) = self.link(sheet) {
+            let mut next = rows.start;
+            for (&(_, r), v) in s.cells.range((col, rows.start)..(col, rows.end)) {
+                (next..r).for_each(|r| f(r, Cell::Empty));
+                f(r, to_val(v).cell());
+                next = r + 1;
+            }
+            (next..rows.end).for_each(|r| f(r, Cell::Empty));
+            return;
+        }
         // 共有式の範囲は結果の列から、それ以外はふつうに読む
         let list = &self.book.sheets[sheet].formulas.shared;
         let mut parts: Vec<usize> = (0..list.len())
@@ -823,28 +892,52 @@ fn with_names(e: &Expr, sheet: usize, book: &Workbook, f: &mut dyn FnMut(&Expr))
     }
 }
 
-/// 式の参照する範囲（シートの番号・範囲）。
+/// 式の参照する範囲（シートの番号・範囲）。`row` は式のある行（共有式など、決まらなければ `None`）。
 pub(crate) fn refs(
     e: &Expr,
     sheet: usize,
+    row: Option<u64>,
     book: &Workbook,
     out: &mut Vec<(usize, yy_formula::Area)>,
 ) {
-    with_names(e, sheet, book, &mut |x| own_refs(x, sheet, book, out));
+    with_names(e, sheet, book, &mut |x| {
+        own_refs(x, sheet, book, out);
+        let mut add = |r: &yy_formula::TableRef| {
+            if let Some((s, t)) = r
+                .table
+                .as_ref()
+                .and_then(|n| crate::tables::find_table(book, n))
+            {
+                out.extend(t.table.area_of(r, row).ok().map(|a| (s, a)));
+            }
+        };
+        yy_formula::tables_in(x, &mut add);
+        yy_formula::names_in(x, &mut |n| {
+            if let Some((_, t)) = crate::tables::find_table(book, n) {
+                add(&yy_formula::TableRef::data(&t.table.name));
+            }
+        });
+    });
 }
 
 fn own_refs(e: &Expr, sheet: usize, book: &Workbook, out: &mut Vec<(usize, yy_formula::Area)>) {
     match e {
         Expr::Ref(r) => {
-            let s = match &r.sheet {
-                None => Some(sheet),
-                Some(n) => book
-                    .sheets
+            let find = |n: &str| {
+                book.sheets
                     .iter()
-                    .position(|x| yy_formula::eq_text(&x.name, n)),
+                    .position(|x| yy_formula::eq_text(&x.name, n))
             };
-            if let Some(s) = s {
-                out.push((s, r.area));
+            // `Sheet1:Sheet3!A1` は間のシートすべて（ほかのブックの値は変わらないので入れない）
+            let ends = match r.sheet.as_deref() {
+                None => Some((sheet, sheet)),
+                Some(n) => find(n).map(|s| (s, s)).or_else(|| {
+                    let (a, b) = n.split_once(':')?;
+                    find(a).zip(find(b))
+                }),
+            };
+            if let Some((a, b)) = ends {
+                out.extend((a.min(b)..=a.max(b)).map(|s| (s, r.area)));
             }
         }
         Expr::Neg(x) | Expr::Plus(x) | Expr::Percent(x) | Expr::Paren(x) | Expr::At(x) => {
@@ -1151,7 +1244,8 @@ fn recalc_once(book: &mut Workbook, ctx: &Context) -> bool {
     for (i, node) in list.iter().enumerate() {
         let mut rs = Vec::new();
         if node.kept.is_none() {
-            refs(&node.expr, node.sheet, book, &mut rs);
+            let row = node.shared.is_none().then_some(node.row);
+            refs(&node.expr, node.sheet, row, book, &mut rs);
         }
         if let Some((_, rows)) = node.shared {
             for r in rs.iter_mut() {

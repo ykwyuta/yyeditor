@@ -15,14 +15,15 @@ use yy_numfmt::DateSystem;
 
 use super::xml::{esc, escape};
 use super::zip::{EntryWriter, ZipWriter};
-use super::{Lost, MAX_COLS, MAX_ROWS, Progress, cancelled, draw, styles};
+use super::{Lost, MAX_COLS, MAX_ROWS, Progress, cancelled, draw, parts, styles};
 use crate::formula::{Formula, find_name};
 use crate::style::{Layer, Style};
+use crate::tables::{TableDef, find_table};
 use crate::{CellError, Context, Sheet, Value, Workbook};
 
 pub(super) const HEAD: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n";
-const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
-const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+pub(super) const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+pub(super) const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const PKG: &str = "http://schemas.openxmlformats.org/package/2006";
 
 /// セルの文字数の上限（UTF-16 で数える）。
@@ -193,6 +194,7 @@ fn save_to(
     let mut zip = ZipWriter::new(File::create(path)?);
     let mut types = String::new();
     let mut drawings = 0;
+    let mut tables = 0;
     let mut charts = 0;
     for (i, s) in book.sheets.iter().enumerate() {
         let n = i + 1;
@@ -203,18 +205,36 @@ fn save_to(
             types,
             "<Override PartName=\"/xl/worksheets/sheet{n}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>"
         );
+        // シートの関連: 図形、テーブルの順（`Saver::sheet` の番号と合わせる）
+        let mut links = Vec::new();
+        if !s.charts.is_empty() {
+            links.push((
+                "drawing".to_owned(),
+                format!("../drawings/drawing{}.xml", drawings + 1),
+            ));
+        }
+        for d in s.tables.iter() {
+            tables += 1;
+            zip.add(
+                &format!("xl/tables/table{tables}.xml"),
+                w.table(i, d, tables)?.as_bytes(),
+            )?;
+            links.push(("table".to_owned(), format!("../tables/table{tables}.xml")));
+            let _ = write!(
+                types,
+                "<Override PartName=\"/xl/tables/table{tables}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml\"/>"
+            );
+        }
+        if !links.is_empty() {
+            zip.add(
+                &format!("xl/worksheets/_rels/sheet{n}.xml.rels"),
+                relations(&links).as_bytes(),
+            )?;
+        }
         if s.charts.is_empty() {
             continue;
         }
         drawings += 1;
-        zip.add(
-            &format!("xl/worksheets/_rels/sheet{n}.xml.rels"),
-            relations(&[(
-                "drawing".to_owned(),
-                format!("../drawings/drawing{drawings}.xml"),
-            )])
-            .as_bytes(),
-        )?;
         zip.add(
             &format!("xl/drawings/drawing{drawings}.xml"),
             draw::drawing(s).as_bytes(),
@@ -253,6 +273,25 @@ fn save_to(
     let mut links: Vec<(String, String)> = (1..=book.sheets.len())
         .map(|n| ("worksheet".to_owned(), format!("worksheets/sheet{n}.xml")))
         .collect();
+    for (k, l) in book.links.iter().filter(|l| !l.name.is_empty()).enumerate() {
+        let k = k + 1;
+        links.push((
+            "externalLink".into(),
+            format!("externalLinks/externalLink{k}.xml"),
+        ));
+        zip.add(
+            &format!("xl/externalLinks/externalLink{k}.xml"),
+            parts::link_xml(l).as_bytes(),
+        )?;
+        zip.add(
+            &format!("xl/externalLinks/_rels/externalLink{k}.xml.rels"),
+            relations(&[(EXTERNAL.to_owned(), l.target.to_string())]).as_bytes(),
+        )?;
+        let _ = write!(
+            types,
+            "<Override PartName=\"/xl/externalLinks/externalLink{k}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.externalLink+xml\"/>"
+        );
+    }
     links.push(("styles".into(), "styles.xml".into()));
     links.push(("sharedStrings".into(), "sharedStrings.xml".into()));
     links.push(("theme".into(), "theme/theme1.xml".into()));
@@ -278,13 +317,22 @@ fn save_to(
     })
 }
 
+/// ほかのブックの場所の関連の種類。
+const EXTERNAL: &str = "externalLinkPath";
+
 fn relations(list: &[(String, String)]) -> String {
     let mut o = format!("{HEAD}<Relationships xmlns=\"{PKG}/relationships\">");
     for (i, (kind, target)) in list.iter().enumerate() {
         let _ = write!(
             o,
-            "<Relationship Id=\"rId{}\" Type=\"{REL}/{kind}\" Target=\"{target}\"/>",
-            i + 1
+            "<Relationship Id=\"rId{}\" Type=\"{REL}/{kind}\" Target=\"{}\"{}/>",
+            i + 1,
+            esc(target),
+            if kind == EXTERNAL {
+                " TargetMode=\"External\""
+            } else {
+                ""
+            }
         );
     }
     o.push_str("</Relationships>");
@@ -494,15 +542,101 @@ fn block_rows(cols: u32) -> u64 {
 }
 
 impl Saver<'_> {
+    /// ほかのブックの名前を番号（`[1]Sheet1!A1`）に、なくなったテーブル・列の参照を `#REF!` にする。
+    /// 計算できない式（`kept`）では、`#REF!` にせず値だけを残す。
+    fn linked(&self, e: &Expr, kept: bool) -> Result<Expr, yy_formula::FileError> {
+        let missing = std::cell::Cell::new(false);
+        if let Expr::Opaque(t) = e {
+            // 解釈できない式の中の番号は直せない。リンクがそろっているときだけ、そのまま書く
+            let links = &self.book.links;
+            let all = !links.is_empty() && links.iter().all(|l| !l.name.is_empty());
+            return if t.contains('[') && !all {
+                Err(yy_formula::FileError::Missing)
+            } else {
+                Ok(e.clone())
+            };
+        }
+        let own = |n: &str| {
+            self.book
+                .sheets
+                .iter()
+                .any(|s| yy_formula::eq_text(&s.name, n))
+        };
+        let e = crate::links::rename_books(e, &own, &|n| {
+            let k = self
+                .book
+                .links
+                .iter()
+                .filter(|l| !l.name.is_empty())
+                .position(|l| yy_formula::eq_text(&l.name, n));
+            match k {
+                Some(k) => Some(Some((k + 1).to_string().into())),
+                None => {
+                    missing.set(true);
+                    None
+                }
+            }
+        });
+        if missing.get() {
+            return Err(yy_formula::FileError::Missing);
+        }
+        let e = yy_formula::map_tables(&e, &|e| match e {
+            Expr::Table(r) => {
+                let t = &find_table(self.book, r.table.as_deref()?)
+                    .filter(|(_, d)| d.table.area_of(r, None).is_ok());
+                if t.is_none() {
+                    missing.set(true);
+                    return Some(Expr::Err(yy_formula::Error::Ref));
+                }
+                None
+            }
+            Expr::Name(n) => find_table(self.book, n)
+                .map(|(_, d)| Expr::Table(Arc::new(yy_formula::TableRef::data(&d.table.name)))),
+            _ => None,
+        });
+        if kept && missing.get() {
+            return Err(yy_formula::FileError::Missing);
+        }
+        Ok(e)
+    }
+
+    /// テーブルの部品。
+    fn table(&self, si: usize, d: &TableDef, id: usize) -> io::Result<String> {
+        let s = &self.book.sheets[si];
+        let t = &d.table;
+        let mut totals = Vec::new();
+        for c in t.c0..=t.c1() {
+            totals.push(if !t.totals {
+                parts::Total::None
+            } else if let Some(f) = s.formulas.cells.get(&(t.r1, c)) {
+                self.text(f, false)
+                    .map_or(parts::Total::None, parts::Total::Formula)
+            } else {
+                match s.get_source(self.ctx, t.r1, c)? {
+                    Value::Text(x) if !x.is_empty() => parts::Total::Label(x),
+                    _ => parts::Total::None,
+                }
+            });
+        }
+        let formulas: Vec<Option<String>> = d
+            .info
+            .iter()
+            .map(|c| self.text(c.formula.as_ref()?, false).ok())
+            .collect();
+        Ok(parts::table_xml(d, id, &totals, &formulas))
+    }
+
     /// 式を、シートの名前を直してファイルの書き方にする。
     fn text(&self, f: &Formula, array: bool) -> Result<String, yy_formula::FileError> {
         let known = |n: &str| {
             let hit = |x: &crate::formula::Name| yy_formula::eq_text(&x.name, n);
-            self.book.names.iter().any(hit)
+            find_table(self.book, n).is_some()
+                || self.book.names.iter().any(hit)
                 || self.book.sheets.iter().any(|s| s.names.iter().any(hit))
         };
+        let expr = self.linked(&f.expr, f.kept.is_some())?;
         if !self.renamed {
-            return yy_formula::for_file(&f.expr, array, &known);
+            return yy_formula::for_file(&expr, array, &known);
         }
         let map = |n: &str| {
             self.book
@@ -510,8 +644,9 @@ impl Saver<'_> {
                 .iter()
                 .position(|s| yy_formula::eq_text(&s.name, n))
                 .map(|i| self.names[i].clone())
+                .or_else(|| n.starts_with('[').then(|| n.into()))
         };
-        yy_formula::for_file(&yy_formula::rename_sheets(&f.expr, &map), array, &known)
+        yy_formula::for_file(&yy_formula::rename_sheets(&expr, &map), array, &known)
     }
 
     fn reference(&self, f: &Formula) -> String {
@@ -520,7 +655,8 @@ impl Saver<'_> {
     }
 
     fn workbook(&mut self, active: usize) -> String {
-        let mut o = format!("{HEAD}<workbook xmlns=\"{MAIN}\" xmlns:r=\"{REL}\"><workbookPr");
+        let mut o = format!("{HEAD}<workbook xmlns=\"{MAIN}\" xmlns:r=\"{REL}\">");
+        o.push_str("<workbookPr");
         if self.book.date_system == DateSystem::D1904 {
             o.push_str(" date1904=\"1\"");
         }
@@ -539,6 +675,20 @@ impl Saver<'_> {
             );
         }
         o.push_str("</sheets>");
+        let links = self
+            .book
+            .links
+            .iter()
+            .filter(|l| !l.name.is_empty())
+            .count();
+        if links > 0 {
+            o.push_str("<externalReferences>");
+            for k in 1..=links {
+                let id = self.names.len() + k;
+                let _ = write!(o, "<externalReference r:id=\"rId{id}\"/>");
+            }
+            o.push_str("</externalReferences>");
+        }
         let mut names = String::new();
         let lists = std::iter::once((None, &self.book.names)).chain(
             self.book
@@ -625,6 +775,14 @@ impl Saver<'_> {
         o.push_str("<pageMargins left=\"0.7\" right=\"0.7\" top=\"0.75\" bottom=\"0.75\" header=\"0.3\" footer=\"0.3\"/>");
         if !s.charts.is_empty() {
             o.push_str("<drawing r:id=\"rId1\"/>");
+        }
+        if !s.tables.is_empty() {
+            let _ = write!(o, "<tableParts count=\"{}\">", s.tables.len());
+            for k in 0..s.tables.len() {
+                let id = k + 1 + usize::from(!s.charts.is_empty());
+                let _ = write!(o, "<tablePart r:id=\"rId{id}\"/>");
+            }
+            o.push_str("</tableParts>");
         }
         o.push_str("</worksheet>");
         if s.view.rows.is_some() || !s.view.is_empty() {
@@ -802,6 +960,9 @@ impl Saver<'_> {
                     yy_formula::FileError::Cobol => "CBL. の関数の式（値だけを保存します）",
                     yy_formula::FileError::OutOfGrid => {
                         "Excel の範囲の外を参照する式（値だけを保存します）"
+                    }
+                    yy_formula::FileError::Missing => {
+                        "参照先のないほかのブック・テーブルを使う式（値だけを保存します）"
                     }
                     yy_formula::FileError::Limit => {
                         "Excel で使えない長さ・引数の式（値だけを保存します）"
@@ -988,7 +1149,7 @@ fn has_sheet(e: &Expr) -> bool {
         }
         Expr::Bin(_, l, r) => has_sheet(l) || has_sheet(r),
         Expr::Call(_, args) => args.iter().any(has_sheet),
-        Expr::Opaque(_) | Expr::Name(_) => true,
+        Expr::Opaque(_) | Expr::Name(_) | Expr::Table(_) => true,
         _ => false,
     }
 }
@@ -1038,7 +1199,7 @@ fn columns(s: &Sheet, styles: &[(u32, u32, u32)], o: &mut String) {
 }
 
 /// `B12`。
-fn cell_name(r: u64, c: u32) -> String {
+pub(super) fn cell_name(r: u64, c: u32) -> String {
     let mut col = [0u8; 3];
     let mut n = c + 1;
     let mut i = 3;

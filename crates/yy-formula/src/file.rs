@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use crate::ext::Since;
-use crate::parse::{Area, AreaKind, Expr, Func, Ref};
+use crate::parse::{Area, AreaKind, Expr, Func, Ref, split_sheet};
 use crate::{Error, FuncInfo, MAX_COL};
 
 /// Excel の行の数。
@@ -23,6 +23,8 @@ pub enum FileError {
     OutOfGrid,
     /// 引数の数・式の長さ・入れ子など、Excel が受け付けない形
     Limit,
+    /// ファイルにないもの（ほかのブックへのリンクなど）を参照する
+    Missing,
 }
 
 /// 引数・式の場所。
@@ -74,6 +76,15 @@ fn multi(a: &Area) -> bool {
     a.r0 != a.r1 || a.c0 != a.c1
 }
 
+/// 1 つのセルの参照か。
+fn one_cell(e: &Expr) -> bool {
+    match e {
+        Expr::Ref(r) => !multi(&r.area),
+        Expr::Table(t) => t.is_cell(),
+        _ => false,
+    }
+}
+
 /// 複数のセルの参照を返すことがある式（Excel が古い形式の式に `@` を付けるもの）か。
 fn may_spread(e: &Expr) -> bool {
     let nonzero = |a: Option<&Expr>| matches!(a, Some(Expr::Num(n)) if n.trunc() != 0.0);
@@ -81,9 +92,7 @@ fn may_spread(e: &Expr) -> bool {
         Expr::Call(Func::Range, _) => true,
         Expr::Call(Func::Lib(l), args) => match l.name() {
             "INDIRECT" => true,
-            "OFFSET" => {
-                args.len() > 3 || !matches!(args.first(), Some(Expr::Ref(r)) if !multi(&r.area))
-            }
+            "OFFSET" => args.len() > 3 || !args.first().is_some_and(one_cell),
             "INDEX" => {
                 let line = matches!(args.first(), Some(Expr::Ref(r)) if r.area.r0 == r.area.r1 || r.area.c0 == r.area.c1);
                 !(nonzero(args.get(1)) && (nonzero(args.get(2)) || (args.len() < 3 && line)))
@@ -114,7 +123,9 @@ fn children(e: &Expr, place: Place, f: &mut dyn FnMut(&Expr, Place)) {
             }
         }
         // `@` の中の範囲は 1 つの値になる
-        Expr::At(x) if !matches!(**x, Expr::Ref(_) | Expr::Name(_)) => f(x, Place::Range),
+        Expr::At(x) if !matches!(**x, Expr::Ref(_) | Expr::Name(_) | Expr::Table(_)) => {
+            f(x, Place::Range)
+        }
         _ => {}
     }
 }
@@ -124,17 +135,26 @@ fn children(e: &Expr, place: Place, f: &mut dyn FnMut(&Expr, Place)) {
 pub fn needs_array(e: &Expr, is_range: &dyn Fn(&str) -> bool) -> bool {
     fn go(e: &Expr, place: Place, is_range: &dyn Fn(&str) -> bool) -> bool {
         match e {
-            Expr::Ref(r) => return place == Place::Scalar && multi(&r.area),
+            Expr::Ref(r) => {
+                let sheets = r
+                    .sheet
+                    .as_deref()
+                    .is_some_and(|s| split_sheet(s).2.is_some());
+                return place == Place::Scalar && (sheets || multi(&r.area));
+            }
             Expr::Name(n) => return place == Place::Scalar && is_range(n),
+            Expr::Table(t) => return place == Place::Scalar && !t.is_cell(),
             e if place == Place::Scalar && may_spread(e) => return true,
             Expr::Call(Func::Spilled, _) => return place == Place::Scalar,
             // ふつうの式では、Excel が `OFFSET(A1,@{0;1},0)` のように `@` を付ける
             Expr::Array(_) => return place == Place::Scalar,
             Expr::Call(Func::Invoke | Func::Unknown(_), _) => return true,
             Expr::Call(Func::Row, args)
-                if args
-                    .iter()
-                    .any(|a| matches!(a, Expr::Ref(r) if r.area.r0 != r.area.r1)) =>
+                if args.iter().any(|a| match a {
+                    Expr::Ref(r) => r.area.r0 != r.area.r1,
+                    Expr::Table(t) => !t.is_cell(),
+                    _ => false,
+                }) =>
             {
                 return true;
             }
@@ -144,9 +164,11 @@ pub fn needs_array(e: &Expr, is_range: &dyn Fn(&str) -> bool) -> bool {
                 if (l.returns_array() && !matches!(l.name(), "INDIRECT" | "OFFSET"))
                     || l.name() == "SWITCH"
                     || (matches!(l.name(), "COLUMN")
-                        && args
-                            .iter()
-                            .any(|a| matches!(a, Expr::Ref(r) if r.area.c0 != r.area.c1))) =>
+                        && args.iter().any(|a| match a {
+                            Expr::Ref(r) => r.area.c0 != r.area.c1,
+                            Expr::Table(t) => !t.is_cell(),
+                            _ => false,
+                        })) =>
             {
                 return true;
             }
@@ -172,6 +194,9 @@ pub fn from_legacy(e: Expr, is_range: &dyn Fn(&str) -> bool) -> Expr {
         match e {
             Expr::Ref(r) if place == Place::Scalar && multi(&r.area) => {
                 Expr::At(Box::new(Expr::Ref(r)))
+            }
+            Expr::Table(t) if place == Place::Scalar && !t.is_cell() => {
+                Expr::At(Box::new(Expr::Table(t)))
             }
             Expr::Name(n) if place == Place::Scalar && is_range(&n) => {
                 Expr::At(Box::new(Expr::Name(n)))
@@ -352,6 +377,14 @@ pub fn evaluable(e: &Expr, known: &dyn Fn(&str) -> bool) -> bool {
             Expr::Call(Func::Unknown(n), _) => is_local(locals, n) || known(n),
             Expr::Name(n) => is_local(locals, n) || known(n) || is_function(n),
             Expr::Opaque(_) => false,
+            Expr::Table(t) => t.table.as_deref().is_none_or(known),
+            // ほかのブックは、保存されている値があるときだけ計算できる
+            Expr::Ref(r) => r.sheet.as_deref().is_none_or(|s| {
+                let (book, a, b) = split_sheet(s);
+                book.is_empty()
+                    || known(&format!("{book}{a}"))
+                        && b.is_none_or(|b| known(&format!("{book}{b}")))
+            }),
             _ => true,
         }
     });
@@ -402,12 +435,53 @@ pub fn has_subtotal(e: &Expr) -> bool {
     )
 }
 
+/// 3 次元の参照は両端を付け替える。
+fn map_sheet(s: &str, map: &dyn Fn(&str) -> Option<Arc<str>>) -> Option<Arc<str>> {
+    let (book, a, b) = split_sheet(s);
+    let Some(b) = b else {
+        return map(s);
+    };
+    if let Some(n) = map(s) {
+        return Some(n);
+    }
+    let a = map(&format!("{book}{a}"))?;
+    let b = map(&format!("{book}{b}"))?;
+    Some(format!("{a}:{}", split_sheet(&b).1).into())
+}
+
+/// 式の中のテーブルの参照を渡す。
+pub fn tables_in(e: &Expr, f: &mut dyn FnMut(&crate::TableRef)) {
+    walk(e, &mut Vec::new(), &mut |x, _| {
+        if let Expr::Table(t) = x {
+            f(t);
+        }
+    });
+}
+
+/// 式の中のテーブルの参照と、ほかの名前（テーブルの名前だけの参照も）を `f` で置き換える。
+pub fn map_tables(e: &Expr, f: &dyn Fn(&Expr) -> Option<Expr>) -> Expr {
+    let sub = |x: &Expr| Box::new(map_tables(x, f));
+    match e {
+        Expr::Table(_) | Expr::Name(_) => f(e).unwrap_or_else(|| e.clone()),
+        Expr::Neg(x) => Expr::Neg(sub(x)),
+        Expr::Plus(x) => Expr::Plus(sub(x)),
+        Expr::Percent(x) => Expr::Percent(sub(x)),
+        Expr::Paren(x) => Expr::Paren(sub(x)),
+        Expr::At(x) => Expr::At(sub(x)),
+        Expr::Bin(op, l, r) => Expr::Bin(*op, sub(l), sub(r)),
+        Expr::Call(c, args) => {
+            Expr::Call(c.clone(), args.iter().map(|a| map_tables(a, f)).collect())
+        }
+        e => e.clone(),
+    }
+}
+
 /// 参照のシート名を付け替える（`map` が `None` を返したシートへの参照は `#REF!`）。
 pub fn rename_sheets(e: &Expr, map: &dyn Fn(&str) -> Option<Arc<str>>) -> Expr {
     let sub = |x: &Expr| Box::new(rename_sheets(x, map));
     match e {
         Expr::Ref(r) => match &r.sheet {
-            Some(s) => match map(s) {
+            Some(s) => match map_sheet(s, map) {
                 Some(n) => Expr::Ref(Ref {
                     sheet: Some(n),
                     area: r.area,
@@ -478,6 +552,10 @@ pub fn for_file(e: &Expr, array: bool, known: &dyn Fn(&str) -> bool) -> Result<S
                 }
                 e.clone()
             }
+            Expr::Table(t) => Expr::Table(Arc::new(crate::TableRef {
+                file: true,
+                ..(**t).clone()
+            })),
             Expr::Text(s) if s.encode_utf16().count() > 255 => return Err(FileError::Limit),
             Expr::Neg(x) => Expr::Neg(sub(x)?),
             Expr::Plus(x) => Expr::Plus(sub(x)?),

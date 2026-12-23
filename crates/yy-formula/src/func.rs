@@ -48,6 +48,144 @@ pub(crate) fn call(f: &Func, args: &[Expr], cx: &Context<'_>) -> Val {
     }
 }
 
+/// 3 次元の参照（`Sheet1:Sheet3!A1`）を含む呼び出し。集計の関数ではシートごとの範囲に分けて渡す。
+pub(crate) fn over_sheets(f: &Func, args: &[Expr], cx: &Context<'_>) -> Raw {
+    use crate::eval::{Bound, Scope};
+    let name = f.name();
+    let name = name.strip_suffix(".INC").unwrap_or(name);
+    // 範囲をいくつでも受け取る関数
+    let many = matches!(
+        name,
+        "SUM"
+            | "AVERAGE"
+            | "AVERAGEA"
+            | "COUNT"
+            | "COUNTA"
+            | "MAX"
+            | "MAXA"
+            | "MIN"
+            | "MINA"
+            | "PRODUCT"
+            | "STDEV"
+            | "STDEVA"
+            | "STDEVP"
+            | "STDEVPA"
+            | "STDEV.S"
+            | "STDEV.P"
+            | "VAR"
+            | "VARA"
+            | "VARP"
+            | "VARPA"
+            | "VAR.S"
+            | "VAR.P"
+            | "SUMSQ"
+            | "DEVSQ"
+            | "AVEDEV"
+            | "GEOMEAN"
+            | "HARMEAN"
+            | "MEDIAN"
+            | "KURT"
+            | "SKEW"
+            | "SKEW.P"
+            | "AND"
+            | "OR"
+            | "XOR"
+            | "CONCAT"
+            | "TEXTJOIN"
+            | "VSTACK"
+            | "HSTACK"
+            | "NPV"
+    );
+    // 範囲を 1 つ受け取る関数（すべてのシートの値を縦に並べて渡す）
+    let one = matches!(
+        name,
+        "LARGE"
+            | "SMALL"
+            | "RANK"
+            | "RANK.EQ"
+            | "RANK.AVG"
+            | "PERCENTILE"
+            | "PERCENTILE.EXC"
+            | "QUARTILE"
+            | "QUARTILE.EXC"
+            | "FREQUENCY"
+            | "Z.TEST"
+            | "ZTEST"
+            | "TOCOL"
+            | "TOROW"
+    );
+    // `LET(x,Sheet1:Sheet3!A1,…)` は参照のまま名前に付ける
+    if matches!(name, "LET") {
+        return match f {
+            Func::Lib(l) => l.resolve(args, cx),
+            _ => Raw::err(Error::Value),
+        };
+    }
+    if !many && !one {
+        let scalar = match f {
+            Func::Lib(l) => args.iter().enumerate().all(|(i, a)| {
+                l.arg_place(i) == crate::ext::ArgPlace::Scalar || !matches!(a, Expr::Ref(_))
+            }),
+            Func::Sumifs | Func::Countifs | Func::Xlookup | Func::Row => false,
+            _ => true,
+        };
+        return Raw::err(if scalar { Error::Ref } else { Error::Value });
+    }
+    let mut scope = cx.scope.cloned();
+    let mut out: Vec<Expr> = Vec::with_capacity(args.len());
+    for a in args {
+        if !crate::eval::is_span(a, cx) {
+            out.push(a.clone());
+            continue;
+        }
+        let mut push = |v: Raw| {
+            let n: Arc<str> = Arc::from(format!("\u{2}{}", out.len()));
+            scope = Scope::push(scope.as_ref(), n.clone(), Bound::Raw(v));
+            out.push(Expr::Name(n));
+            scope.is_some()
+        };
+        let (s0, s1, area) = match resolve(a, cx) {
+            Raw::Span(s0, s1, area) => (s0, s1, area),
+            // ないシート・1 枚だけのシート
+            v => {
+                if !push(v) {
+                    return Raw::err(Error::Num);
+                }
+                continue;
+            }
+        };
+        let ok = if many {
+            (s0..=s1).all(|s| push(Raw::R(s, area)))
+        } else {
+            let mut data = Vec::new();
+            for s in s0..=s1 {
+                let a = Raw::R(s, area).arg(cx);
+                if let Arg::R(_, Some(x)) = &a
+                    && data.len() as u64 + x.rows().saturating_mul(x.cols().into()) > MAX_ARRAY
+                {
+                    return Raw::err(Error::Calc);
+                }
+                each_cell(&a, cx, &mut |c| data.push(Val::of(c)));
+            }
+            push(Raw::V(Val::Array(Arc::new(Array::new(
+                data.len(),
+                1,
+                data,
+            )))))
+        };
+        if !ok {
+            return Raw::err(Error::Num);
+        }
+    }
+    resolve(
+        &Expr::Call(f.clone(), out),
+        &Context {
+            scope: scope.as_ref(),
+            ..*cx
+        },
+    )
+}
+
 pub(crate) fn missing(args: &[Expr], i: usize) -> bool {
     matches!(args.get(i), None | Some(Expr::Missing))
 }

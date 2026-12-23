@@ -8,6 +8,7 @@
 //! [`Loaded::lost`] で返すので、上書きの前に利用者に知らせる。
 
 mod draw;
+mod parts;
 mod read;
 mod sheet;
 mod styles;

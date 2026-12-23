@@ -218,12 +218,15 @@ fn reads_formulas_with_saved_values() {
     assert_eq!(at(&ctx, &d.book, 0, 0, 6), 56.0.into());
     // 書き戻しても、式と値が残る
     let (l, lost) = round(&ctx, &d.book);
-    assert!(lost.is_empty(), "{lost:?}");
-    assert_eq!(l.kept, 3);
+    // （ファイルにないテーブル・リンクを参照する式は、Excel が「修復」してしまうので値だけにする）
+    assert_eq!(
+        lost,
+        ["参照先のないほかのブック・テーブルを使う式（値だけを保存します）（2 か所）"]
+    );
+    assert_eq!(l.kept, 1);
     assert_eq!(text_of(&l.book, 0, 0, 2), "=CUBESETCOUNT(A1)&\"x\"");
-    assert_eq!(text_of(&l.book, 0, 0, 3), "=SUM(表1[金額])");
-    assert_eq!(text_of(&l.book, 0, 0, 4), "=[1]Sheet1!$A$1*2");
     assert_eq!(at(&ctx, &l.book, 0, 0, 3), 55.0.into());
+    assert_eq!(at(&ctx, &l.book, 0, 0, 4), 66.0.into());
     assert_eq!(&*l.book.names[0].name, "率");
 }
 
@@ -305,10 +308,7 @@ fn reads_array_and_legacy_formulas() {
         x.contains("<c r=\"C1\" cm=\"1\"><f t=\"array\" ref=\"C1:C3\">A1:A3*2</f><v>2</v></c>"),
         "{x}"
     );
-    assert!(
-        x.contains("<f t=\"array\" ref=\"E1\">SUM(表1[a]*表1[b])</f><v>9</v>"),
-        "{x}"
-    );
+    assert!(x.contains("<c r=\"E1\"><v>9</v></c>"), "{x}");
     assert!(part(&p, "xl/metadata.xml").contains("XLDAPR"));
 }
 
@@ -800,5 +800,225 @@ fn whole_rows_and_columns_keep_their_styles() {
                 "{r},{c}"
             );
         }
+    }
+}
+
+/// テーブル・ほかのブックの値・3 次元の参照を持つブック（部品の形は Excel が書いたもの）。
+fn linked_book() -> Book {
+    let line = "表1[[#This Row],[単価]]*表1[[#This Row],[数量]]";
+    let mut b = Book::new(&format!(
+        r#"<row r="1"><c r="A1"><v>5</v></c></row>
+<row r="3"><c r="B3" t="str"><v>品名</v></c><c r="C3" t="str"><v>単価</v></c><c r="D3" t="str"><v>数量</v></c><c r="E3" t="str"><v>金額</v></c></row>
+<row r="4"><c r="B4" t="str"><v>りんご</v></c><c r="C4"><v>100</v></c><c r="D4"><v>3</v></c><c r="E4"><f>{line}</f><v>300</v></c></row>
+<row r="5"><c r="B5" t="str"><v>みかん</v></c><c r="C5"><v>50</v></c><c r="D5"><v>10</v></c><c r="E5"><f>{line}</f><v>500</v></c></row>
+<row r="6"><c r="B6" t="str"><v>もも</v></c><c r="C6"><v>300</v></c><c r="D6"><v>2</v></c><c r="E6"><f>{line}</f><v>600</v></c></row>
+<row r="7"><c r="B7" t="str"><v>集計</v></c><c r="E7"><f>SUBTOTAL(109,表1[金額])</f><v>1400</v></c></row>"#
+    ));
+    b.parts[0].1 = b.parts[0].1.replace(
+        "</worksheet>",
+        r#"<tableParts count="1"><tablePart r:id="rId1"/></tableParts></worksheet>"#,
+    );
+    b.sheet(
+        "Sheet2",
+        r#"<sheetData><row r="1"><c r="A1"><v>21</v></c><c r="B1"><f>SUM(表1[金額])</f><v>1400</v></c></row>
+<row r="2"><c r="B2"><f>SUM(Sheet1:Sheet2!A1)</f><v>26</v></c></row>
+<row r="3"><c r="B3"><f>SUM('[1]売上 1'!A1:A3)*[1]!率</f><v>750</v></c></row>
+<row r="4"><c r="B4"><f>SUM(表1[])</f><v>1865</v></c></row>
+<row r="5"><c r="B5"><f>SUM([1]!範囲)</f><v>300</v></c></row>
+<row r="6"><c r="B6"><f>'[1]売上 1'!B1</f><v>k1</v></c></row></sheetData>"#,
+    );
+    let rel = |id: &str, kind: &str, rest: &str| {
+        format!(
+            r#"<Relationships><Relationship Id="{id}" Type="{REL}/{kind}" {rest}/></Relationships>"#
+        )
+    };
+    b.part(
+        "xl/worksheets/_rels/sheet1.xml.rels",
+        &rel("rId1", "table", r#"Target="../tables/table1.xml""#),
+    );
+    b.part(
+        "xl/tables/table1.xml",
+        &format!(
+            r#"<table {NS} id="1" name="表1" displayName="表1" ref="B3:E7" totalsRowCount="1"><autoFilter ref="B3:E6"/><tableColumns count="4"><tableColumn id="1" name="品名" totalsRowLabel="集計"/><tableColumn id="2" name="単価"/><tableColumn id="3" name="数量"/><tableColumn id="4" name="金額" totalsRowFunction="sum"><calculatedColumnFormula>{line}</calculatedColumnFormula></tableColumn></tableColumns><tableStyleInfo name="TableStyleMedium2" showRowStripes="1"/></table>"#
+        ),
+    );
+    b.linked(
+        "externalLink",
+        "externalLinks/externalLink1.xml",
+        &format!(
+            r##"<externalLink {NS}><externalBook r:id="rId9"><sheetNames><sheetName val="売上 1"/></sheetNames><definedNames><definedName name="範囲" refersTo="='売上 1'!$A$1:$A$2"/><definedName name="率" refersTo="#REF!"/></definedNames><sheetDataSet><sheetData sheetId="0"><row r="1"><cell r="A1"><v>100</v></cell><cell r="B1" t="str"><v>k1</v></cell></row><row r="2"><cell r="A2"><v>200</v></cell></row><row r="3"><cell r="A3" t="b"><v>1</v></cell></row></sheetData></sheetDataSet></externalBook></externalLink>"##
+        ),
+    );
+    b.part(
+        "xl/externalLinks/_rels/externalLink1.xml.rels",
+        &rel(
+            "rId9",
+            "externalLinkPath",
+            r#"Target="file:///C:\x\Book%202.xlsx" TargetMode="External""#,
+        ),
+    );
+    // シート 2 枚の次の関連
+    b.after = r#"<externalReferences><externalReference r:id="rId3"/></externalReferences>"#.into();
+    b
+}
+
+#[test]
+fn tables_external_books_and_sheet_ranges_round_trip() {
+    let (ctx, l) = linked_book().open();
+    assert!(l.lost.is_empty(), "{:?}", l.lost);
+    // 値を持たない名前（率）を使う式だけは計算できない
+    assert_eq!(l.kept, 1);
+    let check = |b: &Workbook| {
+        assert_eq!(text_of(b, 0, 3, 4), "=表1[@単価]*表1[@数量]");
+        assert_eq!(text_of(b, 1, 1, 1), "=SUM(Sheet1:Sheet2!A1)");
+        assert_eq!(
+            text_of(b, 1, 2, 1),
+            "=SUM('[Book 2.xlsx]売上 1'!A1:A3)*'[Book 2.xlsx]'!率"
+        );
+        assert_eq!(text_of(b, 1, 3, 1), "=SUM(表1)");
+        assert_eq!(text_of(b, 1, 4, 1), "=SUM('[Book 2.xlsx]'!範囲)");
+        assert_eq!(&*b.links[0].target, "file:///C:\\x\\Book%202.xlsx");
+        let t = &b.sheets[0].tables[0];
+        assert_eq!((t.table.r0, t.table.c0, t.table.r1), (2, 1, 6));
+        assert!(t.table.totals && t.filter);
+        assert_eq!(t.info[3].total.as_deref(), Some("sum"));
+        assert_eq!(
+            &*t.info[3].formula.as_ref().unwrap().text,
+            "=表1[@単価]*表1[@数量]"
+        );
+    };
+    check(&l.book);
+    let mut b = l.book;
+    b.sheets.iter_mut().for_each(|s| s.formulas.touch_all());
+    crate::formula::recalc(&mut b, &ctx);
+    let values = |b: &Workbook| -> Vec<Value> { (0..6).map(|r| at(&ctx, b, 1, r, 1)).collect() };
+    let want: Vec<Value> = vec![
+        1400.0.into(),
+        26.0.into(),
+        750.0.into(),
+        1865.0.into(),
+        300.0.into(),
+        "k1".into(),
+    ];
+    assert_eq!(values(&b), want);
+    let (l, lost) = round(&ctx, &b);
+    assert!(
+        lost.is_empty() && l.lost.is_empty(),
+        "{lost:?} {:?}",
+        l.lost
+    );
+    check(&l.book);
+    assert_eq!(values(&l.book), want);
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("t.xlsx");
+    save(&ctx, &b, 0, &p, &mut |_, _| true).unwrap();
+    let x = part(&p, "xl/tables/table1.xml");
+    for want in [
+        r#"ref="B3:E7" totalsRowCount="1"><autoFilter ref="B3:E6"/>"#,
+        r#"name="品名" totalsRowLabel="集計"/>"#,
+        r#"totalsRowFunction="sum"><calculatedColumnFormula>表1[[#This Row],[単価]]*表1[[#This Row],[数量]]<"#,
+    ] {
+        assert!(x.contains(want), "{want}\n{x}");
+    }
+    let x = part(&p, "xl/worksheets/sheet2.xml");
+    for want in ["SUM(表1[])", "'[1]売上 1'!B1", "SUM([1]!範囲)", "[1]!率"] {
+        assert!(x.replace("&apos;", "'").contains(want), "{want}\n{x}");
+    }
+    // yysheet の形式でも残る
+    let p = dir.path().join("t.yys");
+    let mut d = Document::with_book(ctx.clone(), b);
+    crate::yys::save(&mut d, &p, &mut |_, _| true).unwrap();
+    let d = crate::yys::open(ctx.clone(), &p).unwrap();
+    check(&d.book);
+    assert_eq!(values(&d.book), want);
+}
+
+#[test]
+fn table_references_follow_edits() {
+    let (ctx, l) = linked_book().open();
+    let mut d = Document::with_book(ctx.clone(), l.book);
+    let total = |d: &Document| at(&ctx, &d.book, 1, 0, 1);
+    let t = |d: &Document| d.book.sheets[0].tables[0].table.clone();
+    d.edit(|b, ctx| b.sheets[0].set(ctx, 3, 3, 4.0.into()))
+        .unwrap();
+    assert_eq!(total(&d), 1500.0.into());
+    // 見出しを変えると、列の名前と式も変わる。重なる名前・空・数値は直してセルに書く
+    d.edit(|b, ctx| b.sheets[0].set(ctx, 2, 4, "合計 [円]".into()))
+        .unwrap();
+    assert_eq!(text_of(&d.book, 1, 0, 1), "=SUM(表1[合計 '[円']])");
+    assert_eq!(total(&d), 1500.0.into());
+    d.edit(|b, ctx| b.sheets[0].set(ctx, 2, 2, "数量".into()))
+        .unwrap();
+    assert_eq!(at(&ctx, &d.book, 0, 2, 2), "数量2".into());
+    assert_eq!(text_of(&d.book, 0, 4, 4), "=表1[@数量2]*表1[@数量]");
+    d.edit(|b, ctx| b.sheets[0].set(ctx, 2, 2, Value::Empty))
+        .unwrap();
+    assert_eq!(at(&ctx, &d.book, 0, 2, 2), "数量2".into());
+    d.edit(|b, ctx| b.sheets[0].set(ctx, 2, 2, 2026.0.into()))
+        .unwrap();
+    assert_eq!(at(&ctx, &d.book, 0, 2, 2), "2026".into());
+    // 行・列の挿入と削除
+    d.edit(|b, ctx| b.edit_rows_cols(ctx, 0, Edit::InsertRows(4, 2)))
+        .unwrap();
+    assert_eq!((t(&d).r0, t(&d).r1), (2, 8));
+    d.edit(|b, ctx| b.sheets[0].set(ctx, 4, 4, 1000.0.into()))
+        .unwrap();
+    assert_eq!(total(&d), 2500.0.into());
+    d.edit(|b, ctx| b.edit_rows_cols(ctx, 0, Edit::DeleteRows(3, 2)))
+        .unwrap();
+    assert_eq!(total(&d), 1100.0.into());
+    d.edit(|b, ctx| b.edit_rows_cols(ctx, 0, Edit::InsertCols(2, 1)))
+        .unwrap();
+    assert_eq!(at(&ctx, &d.book, 0, 2, 2), "列1".into());
+    assert_eq!(total(&d), 1100.0.into());
+    d.edit(|b, ctx| b.edit_rows_cols(ctx, 0, Edit::DeleteCols(5, 1)))
+        .unwrap();
+    assert_eq!(t(&d).columns.len(), 4);
+    assert_eq!(total(&d), Value::Error(CellError::Ref));
+    assert!(d.undo());
+    assert_eq!(total(&d), 1100.0.into());
+    // テーブルの中では、テーブルの名前を省いて書ける
+    d.edit(|b, ctx| {
+        b.sheets[0]
+            .set_formula(ctx, 4, 2, "=[@数量]*2")
+            .map_err(std::io::Error::other)
+    })
+    .unwrap();
+    assert_eq!(text_of(&d.book, 0, 4, 2), "=表1[@数量]*2");
+    // なくなったテーブルを使う式は、`#REF!` として保存する
+    d.edit(|b, ctx| b.edit_rows_cols(ctx, 0, Edit::DeleteRows(0, 20)))
+        .unwrap();
+    assert!(d.book.sheets[0].tables.is_empty());
+    let (l, _) = round(&ctx, &d.book);
+    assert_eq!(text_of(&l.book, 1, 0, 1), "=SUM(#REF!)");
+}
+
+#[test]
+fn malformed_tables_and_links_do_not_fail() {
+    for (part, from, to) in [
+        ("table1", "ref=\"B3:E7\"", "ref=\"B3\""),
+        ("table1", "ref=\"B3:E7\"", "ref=\"A1:XFD1048577\""),
+        ("table1", "count=\"4\"", "count=\"x\""),
+        ("table1", "ref=\"B3:E7\"", "ref=\"B3:E3\""),
+        ("table1", "name=\"単価\"", "name=\"品名\""),
+        ("table1.xml", "</table>", ""),
+        ("externalLink1.xml", "sheetId=\"0\"", "sheetId=\"99\""),
+        ("externalLink1.xml", "r=\"A1\"", "r=\"ZZZ0\""),
+        ("externalLink1.xml", "externalBook", "ddeLink"),
+        ("externalLink1.xml.rels", "rId9", "rId8"),
+        ("sheet2.xml", "Sheet1:Sheet2!", "Sheet1:Sheet9!"),
+        ("sheet2.xml", "[1]", "[7]"),
+        ("sheet2.xml", "表1[]", "表1[[#Foo],[x]"),
+    ] {
+        let mut b = linked_book();
+        for p in b.parts.iter_mut().filter(|p| p.0.contains(part)) {
+            p.1 = p.1.replace(from, to);
+        }
+        let Ok((ctx, l)) = b.try_open() else { continue };
+        let mut book = l.book;
+        book.sheets.iter_mut().for_each(|s| s.formulas.touch_all());
+        crate::formula::recalc(&mut book, &ctx);
+        let (l, _) = round(&ctx, &book);
+        assert_eq!(l.book.sheets.len(), 2, "{part} {to}");
     }
 }

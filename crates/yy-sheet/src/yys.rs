@@ -24,10 +24,12 @@ use crate::chart::{Chart, ChartKind, Corner, Legend, RawChart, Series, SeriesNam
 use crate::chunk::{Chunk, Stats};
 use crate::column::{Column, Piece};
 use crate::formula::{Formula, Name};
+use crate::links::{Link, LinkSheet};
 use crate::query::{ColFilter, SortKey};
 use crate::sheet::{Document, Sheet, Table, Workbook};
 use crate::store::{Region, Store};
 use crate::style::{Layer, Styles};
+use crate::tables::{ColumnInfo, TableDef};
 use crate::value::Value;
 
 pub const MAGIC: &[u8; 8] = b"YYSHEET\0";
@@ -255,6 +257,154 @@ impl ChartDir {
                 .collect(),
         }
     }
+}
+
+/// 10 個目の追加の記録: テーブルと、ほかのブックへのリンク（保存されていた値）。
+#[derive(Serialize, Deserialize, Default)]
+struct Ext10 {
+    /// （シートの番号, テーブル）
+    tables: Vec<(u32, TableDir)>,
+    links: Vec<LinkDir>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct TableDir {
+    name: String,
+    /// 始めの行・列、終わりの行
+    at: (u64, u32, u64),
+    header: bool,
+    totals: bool,
+    filter: bool,
+    style: crate::tables::TableStyle,
+    /// 列の名前・集計の種類・列の式
+    columns: Vec<(String, Option<String>, Option<String>)>,
+}
+
+impl TableDir {
+    fn def(self) -> Option<TableDef> {
+        if self.columns.is_empty() || self.at.2 < self.at.0 {
+            return None;
+        }
+        Some(TableDef {
+            table: yy_formula::Table {
+                name: self.name.into(),
+                r0: self.at.0,
+                c0: self.at.1,
+                r1: self.at.2,
+                header: self.header,
+                totals: self.totals,
+                columns: self.columns.iter().map(|c| c.0.as_str().into()).collect(),
+            },
+            info: self
+                .columns
+                .into_iter()
+                .map(|(_, total, formula)| ColumnInfo {
+                    total: total.map(Arc::from),
+                    formula: formula.map(|f| Formula::parse_kept(&f)),
+                })
+                .collect(),
+            style: self.style,
+            filter: self.filter,
+        })
+    }
+}
+
+/// シートの名前・（行, 列, 値）。
+type LinkSheetDir = (String, Vec<(u64, u32, Value)>);
+
+#[derive(Serialize, Deserialize)]
+struct LinkDir {
+    name: String,
+    target: String,
+    sheets: Vec<LinkSheetDir>,
+    /// 名前・式
+    names: Vec<(String, String)>,
+}
+
+impl LinkDir {
+    fn link(self) -> Link {
+        Link {
+            name: self.name.into(),
+            target: self.target.into(),
+            sheets: self
+                .sheets
+                .into_iter()
+                .map(|(name, cells)| {
+                    let mut s = LinkSheet {
+                        name: name.into(),
+                        ..LinkSheet::default()
+                    };
+                    for (r, c, v) in cells {
+                        s.put(r, c, v);
+                    }
+                    s
+                })
+                .collect(),
+            names: self
+                .names
+                .into_iter()
+                .map(|(n, f)| Name {
+                    name: n.into(),
+                    formula: Formula::parse_kept(&f),
+                    hidden: false,
+                })
+                .collect(),
+        }
+    }
+}
+
+fn ext10(book: &Workbook) -> Ext10 {
+    let mut tables = Vec::new();
+    for (i, s) in book.sheets.iter().enumerate() {
+        for d in s.tables.iter() {
+            let t = &d.table;
+            tables.push((
+                i as u32,
+                TableDir {
+                    name: t.name.to_string(),
+                    at: (t.r0, t.c0, t.r1),
+                    header: t.header,
+                    totals: t.totals,
+                    filter: d.filter,
+                    style: d.style.clone(),
+                    columns: t
+                        .columns
+                        .iter()
+                        .zip(&d.info)
+                        .map(|(n, c)| {
+                            (
+                                n.to_string(),
+                                c.total.as_deref().map(str::to_owned),
+                                c.formula.as_ref().map(|f| f.text.to_string()),
+                            )
+                        })
+                        .collect(),
+                },
+            ));
+        }
+    }
+    let links = book
+        .links
+        .iter()
+        .map(|l| LinkDir {
+            name: l.name.to_string(),
+            target: l.target.to_string(),
+            sheets: l
+                .sheets
+                .iter()
+                .map(|s| {
+                    let cells = s.cells.iter().map(|(&(c, r), v)| (r, c, v.clone()));
+                    (s.name.to_string(), cells.collect())
+                })
+                .collect(),
+            names: l
+                .names
+                .iter()
+                .map(|n| (n.name.to_string(), n.formula.text.to_string()))
+                .collect(),
+        })
+        .collect();
+    Ext10 { tables, links }
 }
 
 fn ext9(book: &Workbook) -> Ext9 {
@@ -694,6 +844,7 @@ fn write_into(
     };
     bytes.extend(postcard::to_allocvec(&ext8).map_err(|e| invalid(&e.to_string()))?);
     bytes.extend(postcard::to_allocvec(&ext9(book)).map_err(|e| invalid(&e.to_string()))?);
+    bytes.extend(postcard::to_allocvec(&ext10(book)).map_err(|e| invalid(&e.to_string()))?);
     let dir_off = store.append(&bytes)?;
     let mut trailer = Vec::with_capacity(TRAILER as usize);
     trailer.extend_from_slice(&dir_off.to_le_bytes());
@@ -711,7 +862,7 @@ fn write_into(
 }
 
 /// 末尾を探して目次を読む（末尾が壊れていれば、前の末尾を後ろから探す）。
-type Exts = (Ext, Ext2, Ext3, Ext4, Ext5, Ext6, Ext7, Ext8, Ext9);
+type Exts = (Ext, Ext2, Ext3, Ext4, Ext5, Ext6, Ext7, Ext8, Ext9, Ext10);
 
 fn read_dir(store: &Store) -> io::Result<(Dir, Exts, u64)> {
     let len = store.len();
@@ -752,10 +903,11 @@ fn read_dir(store: &Store) -> io::Result<(Dir, Exts, u64)> {
         let (ext6, rest): (Ext6, &[u8]) = postcard::take_from_bytes(rest).unwrap_or_default();
         let (ext7, rest): (Ext7, &[u8]) = postcard::take_from_bytes(rest).unwrap_or_default();
         let (ext8, rest): (Ext8, &[u8]) = postcard::take_from_bytes(rest).unwrap_or_default();
-        let (ext9, _): (Ext9, &[u8]) = postcard::take_from_bytes(rest).unwrap_or_default();
+        let (ext9, rest): (Ext9, &[u8]) = postcard::take_from_bytes(rest).unwrap_or_default();
+        let (ext10, _): (Ext10, &[u8]) = postcard::take_from_bytes(rest).unwrap_or_default();
         Some((
             d,
-            (ext, ext2, ext3, ext4, ext5, ext6, ext7, ext8, ext9),
+            (ext, ext2, ext3, ext4, ext5, ext6, ext7, ext8, ext9, ext10),
             off,
         ))
     };
@@ -795,7 +947,8 @@ fn read_dir(store: &Store) -> io::Result<(Dir, Exts, u64)> {
 /// 開く。
 pub fn open(ctx: Arc<Context>, path: &Path) -> io::Result<Document> {
     let store = Store::open(path)?;
-    let (dir, (ext, ext2, ext3, ext4, ext5, ext6, ext7, ext8, ext9), dir_off) = read_dir(&store)?;
+    let (dir, (ext, ext2, ext3, ext4, ext5, ext6, ext7, ext8, ext9, ext10), dir_off) =
+        read_dir(&store)?;
     let chunks: Vec<Arc<Chunk>> = dir
         .chunks
         .iter()
@@ -955,9 +1108,17 @@ pub fn open(ctx: Arc<Context>, path: &Path) -> io::Result<Document> {
             Some(None) => {}
         }
     }
+    for (i, t) in ext10.tables {
+        if let Some(s) = sheets.get_mut(i as usize)
+            && let Some(t) = t.def()
+        {
+            Arc::make_mut(&mut s.tables).push(t);
+        }
+    }
     let book = Workbook {
         sheets,
         names: Arc::new(names),
+        links: Arc::new(ext10.links.into_iter().map(LinkDir::link).collect()),
         date_system: if dir.date1904 {
             DateSystem::D1904
         } else {
@@ -1011,6 +1172,7 @@ mod tests {
             sheets: vec![s, Sheet::new("空")],
             date_system: DateSystem::D1900,
             names: Default::default(),
+            links: Default::default(),
         }
     }
 

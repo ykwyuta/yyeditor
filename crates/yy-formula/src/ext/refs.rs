@@ -142,6 +142,21 @@ pub(super) fn indirect(args: &[Expr], cx: &Context<'_>) -> Raw {
             };
             return Ok((sheet, r.area));
         }
+        if a1
+            && text.contains('[')
+            && let Ok(crate::Expr::Table(t)) = crate::parse(&format!("={text}"))
+        {
+            return crate::table::locate(&t, cx);
+        }
+        if let Some((s, t)) = cx.grid.table(&text) {
+            let r = crate::TableRef {
+                table: None,
+                items: 0,
+                cols: None,
+                file: false,
+            };
+            return Ok((s, t.area_of(&r, None)?));
+        }
         // 定義された名前（範囲を指すものだけ）
         match cx.named(&text) {
             Some((x, c)) if c.depth <= crate::eval::MAX_DEPTH => match resolve(&x, &c) {

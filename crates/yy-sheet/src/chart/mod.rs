@@ -256,7 +256,7 @@ fn read(
     }
     let mut areas = Vec::new();
     match &*f.expr {
-        Expr::Ref(_) | Expr::Name(_) => crate::formula::refs(&f.expr, here, book, &mut areas),
+        Expr::Ref(_) | Expr::Name(_) => crate::formula::refs(&f.expr, here, None, book, &mut areas),
         _ => return,
     }
     let Some(&(si, a)) = areas.first() else {

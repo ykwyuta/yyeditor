@@ -77,7 +77,13 @@ impl fmt::Display for Expr {
             Expr::Paren(e) => write!(f, "({e})"),
             Expr::Missing => Ok(()),
             Expr::At(e) => write!(f, "@{e}"),
-            Expr::Name(n) => f.write_str(n),
+            Expr::Name(n) => match n.strip_prefix('[').and_then(|x| x.split_once("]!")) {
+                Some((book, name)) => {
+                    write!(f, "{}{name}", crate::sheet_prefix(&format!("[{book}]")))
+                }
+                None => f.write_str(n),
+            },
+            Expr::Table(t) => write!(f, "{t}"),
             Expr::Opaque(t) => f.write_str(t),
         }
     }

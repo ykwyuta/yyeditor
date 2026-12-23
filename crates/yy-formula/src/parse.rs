@@ -64,7 +64,9 @@ impl Area {
 /// 参照。
 #[derive(Clone, Debug, PartialEq)]
 pub struct Ref {
-    /// シートの名前（`None` は式のあるシート）
+    /// シートの名前（`None` は式のあるシート）。`Sheet1:Sheet3` は 3 次元の参照、`[Book2.xlsx]Sheet1` は
+    /// ほかのブックのシート（同じ名前のシートが
+    /// あれば、そのシート）
     pub sheet: Option<Arc<str>>,
     pub area: Area,
 }
@@ -299,6 +301,27 @@ pub(crate) fn plain_name(up: &str) -> &str {
     s.strip_prefix("_XLWS.").unwrap_or(s)
 }
 
+/// セル・列・行の参照に見える文字列か。
+fn looks_like_ref(s: &str) -> bool {
+    let letters = s.chars().take_while(char::is_ascii_alphabetic).count();
+    let (l, d) = s.split_at(letters);
+    d.chars().all(|c| c.is_ascii_digit()) && (l.is_empty() || parse_col(l).is_some())
+}
+
+/// 3 次元の参照・ほかのブックの参照のシート名を分ける: ブック（`[Book2.xlsx]` か空）・始めのシート・
+/// 終わりのシート。
+pub(crate) fn split_sheet(name: &str) -> (&str, &str, Option<&str>) {
+    let k = match name.strip_prefix('[') {
+        Some(_) => name.find(']').map_or(0, |k| k + 1),
+        None => 0,
+    };
+    let (book, rest) = name.split_at(k);
+    match rest.split_once(':') {
+        Some((a, b)) => (book, a, Some(b)),
+        None => (book, rest, None),
+    }
+}
+
 /// 式。
 #[derive(Clone, Debug, PartialEq)]
 pub enum Expr {
@@ -323,7 +346,9 @@ pub enum Expr {
     At(Box<Expr>),
     /// 定義された名前（なければ `#NAME?`）
     Name(Arc<str>),
-    /// 解釈できない式（`.xlsx` の構造化参照・外部参照など。`=` を除いた書いたままの文字列）
+    /// テーブルの参照（`表1[金額]`）
+    Table(Arc<crate::TableRef>),
+    /// 解釈できない式（`.xlsx` の読めない書き方。`=` を除いた書いたままの文字列）
     Opaque(Arc<str>),
 }
 
@@ -579,7 +604,10 @@ impl Parser<'_> {
                     self.grow(0)?;
                     e = Expr::Call(Func::Spilled, vec![e]);
                 }
-                (Some(':'), Expr::Ref(_) | Expr::Call(..) | Expr::Name(_) | Expr::Paren(_)) => {
+                (
+                    Some(':'),
+                    Expr::Ref(_) | Expr::Call(..) | Expr::Name(_) | Expr::Paren(_) | Expr::Table(_),
+                ) => {
                     self.i += 1;
                     let h = self.height;
                     self.height = 1;
@@ -589,9 +617,16 @@ impl Parser<'_> {
                         r = self.nested(|p| p.postfix(r))?;
                     }
                     let ok = match (&e, &r) {
-                        // 3 次元の参照（`Sheet1:Sheet3!A1`）は読めない
+                        // シートの名前がセルに見える 3 次元の参照（`S1:S3!A1`）は、引用符がないと読めない
                         (Expr::Name(_), Expr::Ref(x)) => x.sheet.is_none(),
-                        (_, Expr::Ref(_) | Expr::Call(..) | Expr::Name(_) | Expr::Paren(_)) => true,
+                        (
+                            _,
+                            Expr::Ref(_)
+                            | Expr::Call(..)
+                            | Expr::Name(_)
+                            | Expr::Paren(_)
+                            | Expr::Table(_),
+                        ) => true,
                         _ => false,
                     };
                     if !ok {
@@ -614,16 +649,14 @@ impl Parser<'_> {
                 self.skip_ws();
                 if matches!(self.peek(), Some(',') | Some(')')) {
                     args.push(Expr::Missing);
-                } else if params && self.peek() == Some('[') {
+                } else if params && self.optional_param() {
                     let start = self.i;
                     self.i += 1;
                     while matches!(self.peek(), Some(c) if c.is_alphanumeric() || matches!(c, '_' | '.'))
                     {
                         self.i += 1;
                     }
-                    if self.i == start + 1 || !self.eat(']') {
-                        return Err(self.err("引数の名前の書き方が正しくありません"));
-                    }
+                    self.i += 1;
                     let t: String = self.s[start..self.i].iter().collect();
                     args.push(Expr::Name(Arc::from(t)));
                 } else {
@@ -646,6 +679,23 @@ impl Parser<'_> {
         self.height = 0;
         self.grow(tallest)?;
         Ok(args)
+    }
+
+    /// `LAMBDA` の省略できる引数（`[y],`）か。
+    fn optional_param(&self) -> bool {
+        let mut rest = self.s[self.i..].iter().copied();
+        if rest.next() != Some('[') {
+            return false;
+        }
+        let mut n = 0;
+        for c in rest.by_ref() {
+            match c {
+                ']' => break,
+                c if c.is_alphanumeric() || matches!(c, '_' | '.') => n += 1,
+                _ => return false,
+            }
+        }
+        n > 0 && rest.find(|c| !c.is_whitespace()) == Some(',')
     }
 
     fn primary(&mut self) -> Result<Expr, ParseError> {
@@ -688,8 +738,14 @@ impl Parser<'_> {
                     .ok_or_else(|| self.err("エラー値の書き方が正しくありません"))
             }
             _ => {
+                if let Some(n) = self.external_name() {
+                    return Ok(Expr::Name(n));
+                }
                 if let Some(r) = self.reference()? {
                     return Ok(Expr::Ref(r));
+                }
+                if c == '[' {
+                    return self.table_spec(None);
                 }
                 if c.is_ascii_digit() || c == '.' {
                     return self.number();
@@ -794,6 +850,9 @@ impl Parser<'_> {
                     break;
                 }
             }
+        }
+        if self.peek() == Some('[') {
+            return self.table_spec(Some(Arc::from(name)));
         }
         if self.eat('(') {
             let up = name.to_ascii_uppercase();
@@ -930,7 +989,136 @@ impl Parser<'_> {
         Ok(Some(Ref { sheet, area }))
     }
 
-    /// `Sheet1!`・`'売上 2026'!`。
+    /// ほかのブックの名前（`[Book2.xlsx]!名前`・`'[Book 2.xlsx]'!名前`）。
+    fn external_name(&mut self) -> Option<Arc<str>> {
+        let start = self.i;
+        let quoted = self.peek() == Some('\'');
+        let from = start + usize::from(quoted);
+        if self.s.get(from) != Some(&'[') {
+            return None;
+        }
+        let end = from + self.s[from..].iter().position(|c| *c == ']')? + 1;
+        let mut j = end;
+        if quoted {
+            if self.s.get(j) != Some(&'\'') {
+                return None;
+            }
+            j += 1;
+        }
+        if self.s.get(j) != Some(&'!') {
+            return None;
+        }
+        let name = j + 1;
+        j = name;
+        while matches!(self.s.get(j), Some(c) if c.is_alphanumeric() || matches!(c, '_' | '.' | '\\'))
+        {
+            j += 1;
+        }
+        if j == name || matches!(self.s.get(j), Some('(' | '!' | '[')) {
+            return None;
+        }
+        self.i = j;
+        let mut out: String = self.s[from..end].iter().collect();
+        out.push('!');
+        out.extend(&self.s[name..j]);
+        Some(Arc::from(out))
+    }
+
+    /// テーブルの参照の `[…]`。
+    fn table_spec(&mut self, table: Option<Arc<str>>) -> Result<Expr, ParseError> {
+        use crate::table::{THIS_ROW, item, valid_items};
+        let bad = "テーブルの参照の書き方が正しくありません";
+        let mut items = 0;
+        let mut cols = None;
+        self.i += 1;
+        self.skip_ws();
+        match self.peek() {
+            Some(']') => {}
+            Some('@') => {
+                self.i += 1;
+                items = THIS_ROW;
+                self.skip_ws();
+                match self.peek() {
+                    Some(']') => {}
+                    Some('[') => cols = Some(self.table_columns()?),
+                    _ => cols = Some((self.table_word()?, None)),
+                }
+            }
+            Some('#') => {
+                let w = self.table_word()?;
+                items = item(&w).ok_or_else(|| self.err(bad))?;
+            }
+            Some('[') => loop {
+                if self.peek() != Some('[') || cols.is_some() {
+                    return Err(self.err(bad));
+                }
+                if self.peek_at(1) == Some('#') {
+                    self.i += 1;
+                    let w = self.table_word()?;
+                    self.i += 1;
+                    items |= item(&w).ok_or_else(|| self.err(bad))?;
+                } else {
+                    cols = Some(self.table_columns()?);
+                }
+                if !self.eat(',') {
+                    break;
+                }
+                self.skip_ws();
+            },
+            _ => cols = Some((self.table_word()?, None)),
+        }
+        if !self.eat(']') || !valid_items(items) {
+            return Err(self.err(bad));
+        }
+        Ok(Expr::Table(Arc::new(crate::TableRef {
+            table,
+            items,
+            cols,
+            file: false,
+        })))
+    }
+
+    /// `[列]`・`[列1]:[列2]`。
+    fn table_columns(&mut self) -> Result<crate::table::Columns, ParseError> {
+        self.i += 1;
+        let a = self.table_word()?;
+        self.i += 1;
+        if !self.eat(':') {
+            return Ok((a, None));
+        }
+        if !self.eat('[') {
+            return Err(self.err("テーブルの参照の書き方が正しくありません"));
+        }
+        let b = self.table_word()?;
+        self.i += 1;
+        Ok((a, Some(b)))
+    }
+
+    /// `]` の前までの名前（`'` は次の文字を打ち消す）。
+    fn table_word(&mut self) -> Result<Arc<str>, ParseError> {
+        let mut out = String::new();
+        loop {
+            match self.peek() {
+                Some('\'') => {
+                    let c = self
+                        .peek_at(1)
+                        .ok_or_else(|| self.err("テーブルの参照が閉じていません"))?;
+                    out.push(c);
+                    self.i += 2;
+                }
+                Some(']') if !out.is_empty() => return Ok(Arc::from(out)),
+                None | Some('[' | ']') => {
+                    return Err(self.err("テーブルの参照の書き方が正しくありません"));
+                }
+                Some(c) => {
+                    out.push(c);
+                    self.i += 1;
+                }
+            }
+        }
+    }
+
+    /// `Sheet1!`・`'売上 2026'!`・`[Book2.xlsx]Sheet1!`・`Sheet1:Sheet3!`。
     fn sheet_prefix(&mut self) -> Result<Option<Arc<str>>, ParseError> {
         let start = self.i;
         if self.peek() == Some('\'') {
@@ -957,13 +1145,40 @@ impl Parser<'_> {
                 return Err(self.err("シート名のあとに ! がありません"));
             }
             self.i += 1;
+            // `'C:\\フォルダー\\[Book2.xlsx]Sheet1'!` のフォルダーは持たない
+            let name = match name.find('[') {
+                Some(k) if name[k..].contains(']') && name[..k].ends_with(['\\', '/']) => {
+                    name[k..].to_owned()
+                }
+                _ => name,
+            };
             return Ok(Some(Arc::from(name)));
         }
-        let mut j = self.i;
-        while matches!(self.s.get(j), Some(c) if c.is_alphanumeric() || *c == '_' || *c == '.') {
-            j += 1;
+        let word = |mut j: usize| {
+            while matches!(self.s.get(j), Some(c) if c.is_alphanumeric() || *c == '_' || *c == '.')
+            {
+                j += 1;
+            }
+            j
+        };
+        let mut from = self.i;
+        if self.peek() == Some('[') {
+            // `[Book2.xlsx]Sheet1!`
+            match self.s[from..].iter().position(|c| *c == ']') {
+                Some(k) if !self.s[from + 1..from + k].contains(&'[') => from += k + 1,
+                _ => return Ok(None),
+            }
         }
-        if j > self.i && self.s.get(j) == Some(&'!') {
+        let mut j = word(from);
+        // `Sheet1:Sheet3!`（始めがセルや列に見えれば範囲。`S1:S3!A1` は Excel も読まない）
+        if j > from && self.s.get(j) == Some(&':') {
+            let first: String = self.s[from..j].iter().collect();
+            let k = word(j + 1);
+            if k > j + 1 && self.s.get(k) == Some(&'!') && !looks_like_ref(&first) {
+                j = k;
+            }
+        }
+        if j > from && self.s.get(j) == Some(&'!') {
             let name: String = self.s[self.i..j].iter().collect();
             self.i = j + 1;
             return Ok(Some(Arc::from(name)));

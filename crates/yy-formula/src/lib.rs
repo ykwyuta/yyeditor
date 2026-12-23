@@ -20,6 +20,7 @@ mod opaque;
 mod parse;
 mod print;
 mod rows;
+mod table;
 #[cfg(test)]
 mod tests;
 
@@ -30,12 +31,13 @@ pub use assist::{
 pub use eval::{Context, Lambda, Scope, eval};
 pub use file::{
     FileError, evaluable, for_file, from_legacy, has_lambda, has_subtotal, is_dynamic, is_volatile,
-    names_in, needs_array, parse_file, parse_kept, rename_sheets,
+    map_tables, names_in, needs_array, parse_file, parse_kept, rename_sheets, tables_in,
 };
 pub use index::{Cache, ExactIndex};
 pub use parse::{Area, AreaKind, BinOp, Expr, Func, ParseError, Ref, Rounding, parse};
 pub use print::formula_text;
 pub use rows::{eval_rows, shift, shift_by, spread};
+pub use table::{ALL, DATA, HEADERS, THIS_ROW, TOTALS, Table, TableRef};
 
 /// `CBL.LOW-VALUE()` の値（印の文字列。固定長の項目の列では項目をすべて X'00' にし、そのほかの列では
 /// `#VALUE!` にする。比べると `CBL.LOW-VALUE()` どうしは等しい）。
@@ -195,7 +197,7 @@ pub enum Cell<'a> {
 
 /// セルの読み方。行・列は 0 始まりの格子の位置。
 pub trait Grid {
-    /// シートの名前 → 番号（大文字・小文字を区別しない）。
+    /// シートの名前 → 番号（大文字・小文字を区別しない。`[Book2.xlsx]Sheet1` はほかのブックのシート）。
     fn sheet(&self, name: &str) -> Option<usize>;
 
     /// セルの値（式なら計算の結果）。
@@ -225,6 +227,16 @@ pub trait Grid {
 
     /// 定義された名前の中身（`sheet` は式のあるシート）。
     fn name(&self, _sheet: usize, _name: &str) -> Option<Arc<Expr>> {
+        None
+    }
+
+    /// テーブル（シートの番号も）。
+    fn table(&self, _name: &str) -> Option<(usize, &Table)> {
+        None
+    }
+
+    /// セルを含むテーブル。
+    fn table_at(&self, _sheet: usize, _row: u64, _col: u32) -> Option<&Table> {
         None
     }
 

@@ -77,6 +77,7 @@ fn main() {
             sheets: vec![sheet],
             date_system: Default::default(),
             names: Default::default(),
+            links: Default::default(),
         },
     );
     let out = dir.join("out.yys");

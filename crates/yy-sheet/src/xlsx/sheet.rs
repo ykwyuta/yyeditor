@@ -298,9 +298,7 @@ struct Runs<'a> {
 
 impl Runs<'_> {
     fn evaluable(&self, e: &Expr) -> bool {
-        yy_formula::evaluable(e, &|n| {
-            find_name(self.book, self.index, n).is_some_and(|n| n.usable())
-        })
+        yy_formula::evaluable(e, &|n| crate::formula::known(self.book, self.index, n))
     }
 
     /// 計算できなければ、保存されていた値を持たせる。
@@ -416,7 +414,7 @@ impl Runs<'_> {
 
     fn uses_col(&self, e: &Expr, col: u32) -> bool {
         let mut rs = Vec::new();
-        refs(e, self.index, self.book, &mut rs);
+        refs(e, self.index, None, self.book, &mut rs);
         rs.iter()
             .any(|(s, a)| *s == self.index && (a.c0..=a.c1).contains(&col))
     }
@@ -727,7 +725,11 @@ impl Reader<'_> {
     fn cell(&mut self, c: Cell, sys: yy_numfmt::DateSystem) -> io::Result<()> {
         let v = self.value(&c, sys)?;
         let (row, col) = (c.row, c.col);
-        let Some(f) = c.formula else {
+        // 再計算のたびに変わる式があふれたセルには、中身のない `<f ca="1"/>` が付く
+        let formula = c
+            .formula
+            .filter(|f| f.kind != FormulaKind::Normal || !f.text.trim().is_empty());
+        let Some(f) = formula else {
             // 配列の式の結果
             if let Some(a) = self.arrays.iter_mut().find(|a| a.area.contains(row, col)) {
                 let i = (row - a.area.r0) as usize * a.area.cols() as usize
@@ -748,7 +750,8 @@ impl Reader<'_> {
                 })
             })
         };
-        let parse = |t: &str| yy_formula::parse_file(t);
+        let links = self.runs.book.links.clone();
+        let parse = |t: &str| super::read::localize(yy_formula::parse_file(t), &links);
         match f.kind {
             FormulaKind::DataTable => {
                 self.tables += 1;

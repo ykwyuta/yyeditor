@@ -37,7 +37,9 @@ pub(crate) fn map_refs(
         area,
     } in refs_in(&src)
     {
-        if start < at || inside[start] {
+        // `[1]Sheet1!A1` は `[` から始まる
+        let link = sheet.as_deref().is_some_and(|s| s.starts_with('['));
+        if start < at || (inside[start] && !(link && chars[start] == '[')) {
             continue;
         }
         // `[1]Sheet1!A1`・`'[1]Sheet 1'!A1`（シートの名前を読めなければ、参照の直前が `!` になる）

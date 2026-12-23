@@ -5,13 +5,16 @@ use std::io::{self, Read as _, Seek as _};
 use std::path::Path;
 use std::sync::Arc;
 
+use yy_formula::Expr;
 use yy_numfmt::DateSystem;
 
 use super::styles::{Theme, Xfs};
 use super::xml::{Event, Xml, decode_x, unescape};
 use super::zip::{Zip, invalid};
-use super::{Loaded, Lost, Progress, cancelled, draw, sheet, styles};
+use super::{Loaded, Lost, Progress, cancelled, draw, parts, sheet, styles};
 use crate::formula::{Formula, Name};
+use crate::links::Link;
+use crate::tables::find_table;
 use crate::{Context, Sheet, Workbook};
 
 /// シートの数の上限。
@@ -52,6 +55,7 @@ pub(super) fn rels(zip: &Zip, part: &str) -> io::Result<Vec<Rel>> {
         match x.next()? {
             Event::Start(t) if t.name == "Relationship" => {
                 let target = t.attr("Target").unwrap_or_default();
+                let external = t.raw("TargetMode") == Some("External");
                 out.push(Rel {
                     id: t.attr("Id").unwrap_or_default().into_owned(),
                     kind: t
@@ -61,8 +65,12 @@ pub(super) fn rels(zip: &Zip, part: &str) -> io::Result<Vec<Rel>> {
                         .next()
                         .unwrap_or_default()
                         .to_owned(),
-                    target: resolve(dir, &target),
-                    external: t.raw("TargetMode") == Some("External"),
+                    target: if external {
+                        target.into_owned()
+                    } else {
+                        resolve(dir, &target)
+                    },
+                    external,
                 });
             }
             Event::Eof => return Ok(out),
@@ -246,7 +254,7 @@ pub fn open(ctx: &Context, path: &Path, progress: Progress<'_>) -> io::Result<Lo
             .map(|r| r.target.clone())
     };
     let mut lost = Lost::default();
-    let (sheets, names, date1904, full_calc) = workbook(&b, &mut lost)?;
+    let (sheets, names, externals, date1904, full_calc) = workbook(&b, &mut lost)?;
     let theme = match part("theme").map(|p| zip.read(&p, MAX_PART)).transpose()? {
         Some(Some(b)) => Theme::read(&b)?,
         _ => Theme::default(),
@@ -286,7 +294,6 @@ pub fn open(ctx: &Context, path: &Path, progress: Progress<'_>) -> io::Result<Lo
     }
     for r in &links {
         match r.kind.as_str() {
-            "externalLink" => lost.add("ほかのブックへのリンク"),
             "pivotCacheDefinition" => lost.add("ピボットテーブル"),
             "connections" => lost.add("外部データの接続"),
             "customXml" | "powerPivotData" => {}
@@ -315,6 +322,18 @@ pub fn open(ctx: &Context, path: &Path, progress: Progress<'_>) -> io::Result<Lo
         Some(p) => strings(&zip, p, &mut meter)?,
         None => Strings::default(),
     };
+    // ほかのブックの値（式の中の番号は、ブックに書かれた順）
+    let mut books = Vec::new();
+    let mut left = parts::LINK_CELLS;
+    for id in externals {
+        let rel = links
+            .iter()
+            .find(|r| r.id == id && r.kind == "externalLink" && !r.external);
+        books.push(match rel {
+            Some(r) => parts::link(&zip, &r.target, &books, &mut left, &mut lost)?,
+            None => Link::default(),
+        });
+    }
     // 名前の番号は、読めないシートも数えた番号
     let mut map = Vec::new();
     let mut book = Workbook {
@@ -325,6 +344,7 @@ pub fn open(ctx: &Context, path: &Path, progress: Progress<'_>) -> io::Result<Lo
             DateSystem::D1900
         },
         names: Arc::default(),
+        links: Arc::new(books),
     };
     let mut kept_parts = Vec::new();
     for (s, p) in parts {
@@ -341,6 +361,26 @@ pub fn open(ctx: &Context, path: &Path, progress: Progress<'_>) -> io::Result<Lo
         return Err(invalid("開けるシートがありません"));
     }
     add_names(&mut book, names, &map, &mut lost);
+    let mut sheet_rels = Vec::new();
+    for (i, p) in kept_parts.iter().enumerate() {
+        let rels = rels(&zip, p)?;
+        for r in rels.iter().filter(|r| r.kind == "table" && !r.external) {
+            let def = match zip.read(&r.target, MAX_PART)? {
+                Some(b) => parts::table(&b, &mut lost)?,
+                None => None,
+            };
+            match def {
+                Some(mut d) if find_table(&book, &d.table.name).is_none() => {
+                    for f in d.info.iter_mut().filter_map(|c| c.formula.as_mut()) {
+                        *f = Formula::from_expr(localize((*f.expr).clone(), &book.links));
+                    }
+                    Arc::make_mut(&mut book.sheets[i].tables).push(d);
+                }
+                _ => lost.add("テーブルの一部（値と書式は残ります）"),
+            }
+        }
+        sheet_rels.push(rels);
+    }
     let mut used = vec![false; xfs.list.len()];
     let mut kept = 0;
     let mut stale = full_calc;
@@ -366,18 +406,18 @@ pub fn open(ctx: &Context, path: &Path, progress: Progress<'_>) -> io::Result<Lo
         meter.at(0)?;
         kept += out.kept;
         stale |= out.stale;
-        for r in rels(&zip, p)? {
+        for r in std::mem::take(&mut sheet_rels[i]) {
             match r.kind.as_str() {
                 "drawing" if out.drawing.as_deref() == Some(r.id.as_str()) => {
                     drawings.push((i, r.target));
                 }
                 "comments" | "threadedComment" => lost.add("コメント・メモ"),
-                "table" => lost.add("テーブル（値と書式は残ります）"),
                 "pivotTable" => lost.add("ピボットテーブル"),
                 _ => {}
             }
         }
         out.sheet.names = book.sheets[i].names.clone();
+        out.sheet.tables = book.sheets[i].tables.clone();
         book.sheets[i] = out.sheet;
     }
     for (i, target) in drawings {
@@ -385,6 +425,7 @@ pub fn open(ctx: &Context, path: &Path, progress: Progress<'_>) -> io::Result<Lo
         book.sheets[i].charts = Arc::new(charts);
     }
     xfs.lost(&used, &mut lost);
+    crate::tables::sync(&mut book, ctx)?;
     if stale {
         for s in &mut book.sheets {
             s.formulas.touch_all();
@@ -408,12 +449,25 @@ pub fn open(ctx: &Context, path: &Path, progress: Progress<'_>) -> io::Result<Lo
     })
 }
 
-type BookInfo = (Vec<SheetEntry>, Vec<NameEntry>, bool, bool);
+type BookInfo = (Vec<SheetEntry>, Vec<NameEntry>, Vec<String>, bool, bool);
+
+/// 式の中のほかのブックの番号（`[1]Sheet1!A1`）を名前（`[Book2.xlsx]Sheet1!A1`）にする。`[0]` はこの
+/// ブック。
+pub(super) fn localize(e: Expr, links: &[Link]) -> Expr {
+    crate::links::rename_books(&e, &|_| false, &|n| match n.parse::<usize>().ok()? {
+        0 => Some(None),
+        i => links
+            .get(i - 1)
+            .filter(|l| !l.name.is_empty())
+            .map(|l| Some(l.name.clone())),
+    })
+}
 
 /// `workbook.xml` を読む（シート・名前・1904 年から数えるか・開くときに計算し直すか）。
 fn workbook(b: &[u8], lost: &mut Lost) -> io::Result<BookInfo> {
     let mut sheets: Vec<SheetEntry> = Vec::new();
     let mut names = Vec::new();
+    let mut links = Vec::new();
     let mut date1904 = false;
     let mut full = false;
     let mut x = Xml::new(b);
@@ -441,6 +495,9 @@ fn workbook(b: &[u8], lost: &mut Lost) -> io::Result<BookInfo> {
                         hidden: t.raw("state").is_some_and(|s| s != "visible"),
                     });
                 }
+                "externalReference" if links.len() < parts::MAX_LINKS => {
+                    links.push(t.rel("id").unwrap_or_default().into_owned());
+                }
                 "definedName" => {
                     let mut n = NameEntry {
                         name: t.attr("name").unwrap_or_default().into_owned(),
@@ -465,7 +522,7 @@ fn workbook(b: &[u8], lost: &mut Lost) -> io::Result<BookInfo> {
     if !top {
         return Err(invalid("Excel のブックではありません"));
     }
-    Ok((sheets, names, date1904, full))
+    Ok((sheets, names, links, date1904, full))
 }
 
 fn add_names(book: &mut Workbook, names: Vec<NameEntry>, map: &[Option<usize>], lost: &mut Lost) {
@@ -483,7 +540,7 @@ fn add_names(book: &mut Workbook, names: Vec<NameEntry>, map: &[Option<usize>], 
         }
         let v = Name {
             name: n.name.as_str().into(),
-            formula: Formula::from_expr(yy_formula::parse_file(&n.text)),
+            formula: Formula::from_expr(localize(yy_formula::parse_file(&n.text), &book.links)),
             hidden: n.hidden,
         };
         match n.sheet {

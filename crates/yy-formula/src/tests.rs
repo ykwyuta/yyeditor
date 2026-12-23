@@ -81,6 +81,7 @@ fn arr(rows: usize, cols: usize, v: Vec<Val>) -> Val {
     Val::Array(Arc::new(Array::new(rows, cols, v)))
 }
 
+mod excel;
 mod ext;
 mod refs;
 
