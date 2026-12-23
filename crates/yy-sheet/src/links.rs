@@ -142,6 +142,10 @@ pub(crate) fn rename_books(
     });
     yy_formula::map_tables(&e, &|e| {
         let Expr::Name(n) = e else { return None };
+        // `LAMBDA(x,[y],…)` の `[y]` はブックではない
+        if !n.contains("]!") {
+            return None;
+        }
         Some(Expr::Name(match split(n)? {
             (Some(b), k) => format!("[{b}]{}", &n[k..]).into(),
             (None, k) => n[k..].trim_start_matches('!').into(),

@@ -97,7 +97,11 @@ impl TableDef {
                 } else if at <= t.c1() {
                     let i = (at - t.c0) as usize;
                     for k in 0..n as usize {
-                        let name = unique("列1", &|x| t.columns.iter().any(|c| eq_text(c, x)));
+                        let name = (1..)
+                            .map(|k| format!("列{k}"))
+                            .find(|x| !t.columns.iter().any(|c| eq_text(c, x)))
+                            .unwrap_or_default()
+                            .into();
                         t.columns.insert(i + k, name);
                         self.info.insert(i + k, ColumnInfo::default());
                     }

@@ -1174,7 +1174,10 @@ impl Parser<'_> {
         if j > from && self.s.get(j) == Some(&':') {
             let first: String = self.s[from..j].iter().collect();
             let k = word(j + 1);
-            if k > j + 1 && self.s.get(k) == Some(&'!') && !looks_like_ref(&first) {
+            if k > j + 1
+                && self.s.get(k) == Some(&'!')
+                && (from > self.i || !looks_like_ref(&first))
+            {
                 j = k;
             }
         }

@@ -129,7 +129,18 @@ pub(crate) fn over_sheets(f: &Func, args: &[Expr], cx: &Context<'_>) -> Raw {
             Func::Sumifs | Func::Countifs | Func::Xlookup | Func::Row => false,
             _ => true,
         };
-        return Raw::err(if scalar { Error::Ref } else { Error::Value });
+        if !scalar {
+            return Raw::err(Error::Value);
+        }
+        // 1 つの値を取る関数には `#REF!` を渡す（`IFERROR` などはそれを扱える）
+        let args = args
+            .iter()
+            .map(|a| match crate::eval::is_span(a, cx) {
+                true => Expr::Err(Error::Ref),
+                false => a.clone(),
+            })
+            .collect();
+        return resolve(&Expr::Call(f.clone(), args), cx);
     }
     let mut scope = cx.scope.cloned();
     let mut out: Vec<Expr> = Vec::with_capacity(args.len());

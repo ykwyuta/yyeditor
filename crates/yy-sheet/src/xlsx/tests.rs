@@ -199,7 +199,8 @@ fn reads_formulas_with_saved_values() {
          <c r=\"D1\"><f>SUM(表1[金額])</f><v>55</v></c>\
          <c r=\"E1\"><f>[1]Sheet1!$A$1*2</f><v>66</v></c>\
          <c r=\"F1\"><f>_xlfn.XLOOKUP(1,A1:A3,A1:A3)</f><v>1</v></c>\
-         <c r=\"G1\"><f>D1+1</f><v>56</v></c></row>",
+         <c r=\"G1\"><f>D1+1</f><v>56</v></c>\
+         <c r=\"H1\"><f>_xlfn.LAMBDA(_xlpm.x,_xlop.y,_xlpm.x)(3)</f><v>3</v></c></row>",
     );
     b.after = "<definedNames><definedName name=\"率\">Sheet1!$A$1</definedName><definedName name=\"_xlnm.Print_Area\" localSheetId=\"0\">Sheet1!$A$1</definedName></definedNames>".into();
     let (ctx, l) = b.open();
@@ -227,6 +228,7 @@ fn reads_formulas_with_saved_values() {
     assert_eq!(text_of(&l.book, 0, 0, 2), "=CUBESETCOUNT(A1)&\"x\"");
     assert_eq!(at(&ctx, &l.book, 0, 0, 3), 55.0.into());
     assert_eq!(at(&ctx, &l.book, 0, 0, 4), 66.0.into());
+    assert_eq!(text_of(&l.book, 0, 0, 7), "=LAMBDA(x,[y],x)(3)");
     assert_eq!(&*l.book.names[0].name, "率");
 }
 

@@ -25,6 +25,10 @@ CSV取り込み・固定長レイアウト・クエリ・数式・`.yys`保存�
 計算できない式は`Kept`として式と値を残します（[formula](../../crates/yy-sheet/src/formula.rs)）。
 Excelのファイルの中だけの書き方（`_xlfn.`、配列の式、日本語版で名前の違う`YEN`・`DOLLAR`・`JIS`）は
 [file](../../crates/yy-formula/src/file.rs)が変換します。
+[tables](../../crates/yy-sheet/src/tables.rs)は`.xlsx`のテーブル（`表1[金額]`）で、見出しのセルと列の名前を編集のたびに
+そろえます（違うとExcelが修復するため）。[links](../../crates/yy-sheet/src/links.rs)はほかのブックの保存済みの値で、評価では
+このブックのシートの後ろに続く番号のシートとして読みます。3次元の参照は集計の関数だけがシートごとの範囲に分けて受け取ります。
+`yy-formula/src/tests/excel.tsv`は本物のExcelの答えで、財務・分布・複素数・データベースの関数と突き合わせます。
 関数を足すときは[ext/table](../../crates/yy-formula/src/ext/table.rs)に説明と引数を書き、ヘルプの関数の表にも加えます
 （`help.rs`の試験が照合します）。
 [chart](../../crates/yy-sheet/src/chart/mod.rs)は参照だけを持つグラフのモデル、

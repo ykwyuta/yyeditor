@@ -238,7 +238,11 @@ fn references_over_sheets() {
     }
     let e = parse("=SUM(Sheet1:Sheet3!A1,'S 2:Sheet3'!B2)").unwrap();
     assert_eq!(formula_text(&e), "=SUM(Sheet1:Sheet3!A1,'S 2:Sheet3'!B2)");
-    let map = |n: &str| Some(Arc::from(if n == "S 2" { "二" } else { n }));
+    // その名前のシートがなければ、両端の名前を付け替える
+    let map = |n: &str| match n {
+        "S 2" => Some(Arc::from("二")),
+        n => (!n.contains(':')).then(|| Arc::from(n)),
+    };
     assert_eq!(
         formula_text(&rename_sheets(&e, &map)),
         "=SUM(Sheet1:Sheet3!A1,二:Sheet3!B2)"
@@ -249,7 +253,7 @@ fn references_over_sheets() {
         "='[Book 2.xlsx]売上 1'!$A$1:$B$2",
         "='[Book 2.xlsx]'!率*2",
         "=[1]Sheet1!A1",
-        "=SUM([1]a:b!A1)",
+        "=SUM('[1]a:b'!A1)",
     ] {
         let e = parse(s).unwrap();
         assert_eq!(formula_text(&e), s);
