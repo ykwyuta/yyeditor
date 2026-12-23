@@ -106,26 +106,24 @@ pub fn needs_array(e: &Expr, is_range: &dyn Fn(&str) -> bool) -> bool {
         match e {
             Expr::Ref(r) => return place == Place::Scalar && multi(&r.area),
             Expr::Name(n) => return place == Place::Scalar && is_range(n),
-            Expr::Call(Func::Row, args) => {
+            Expr::Call(Func::Row, args)
                 if args
                     .iter()
-                    .any(|a| matches!(a, Expr::Ref(r) if r.area.r0 != r.area.r1))
-                {
-                    return true;
-                }
+                    .any(|a| matches!(a, Expr::Ref(r) if r.area.r0 != r.area.r1)) =>
+            {
+                return true;
             }
             // `IFS`・`SWITCH` は、配列の式にしないと Excel が `@` を付ける
             Expr::Call(Func::Textsplit | Func::Ifs, _) => return true,
-            Expr::Call(Func::Lib(l), args) => {
+            Expr::Call(Func::Lib(l), args)
                 if l.returns_array()
                     || l.name() == "SWITCH"
                     || (matches!(l.name(), "COLUMN")
                         && args
                             .iter()
-                            .any(|a| matches!(a, Expr::Ref(r) if r.area.c0 != r.area.c1)))
-                {
-                    return true;
-                }
+                            .any(|a| matches!(a, Expr::Ref(r) if r.area.c0 != r.area.c1))) =>
+            {
+                return true;
             }
             _ => {}
         }

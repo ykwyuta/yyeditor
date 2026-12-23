@@ -251,13 +251,11 @@ fn color(t: &Tag<'_>, theme: &Theme, palette: &[Rgb]) -> Option<Option<Rgb>> {
         Some(hex(c)?)
     } else if let Some(i) = t.num::<usize>("theme") {
         Some(theme.numbered(i)?)
-    } else if let Some(i) = t.num::<usize>("indexed") {
-        match i {
+    } else {
+        match t.num::<usize>("indexed")? {
             64.. => None,
             i => Some(*palette.get(if i < 8 { i } else { i - 8 })?),
         }
-    } else {
-        return None;
     };
     Some(base.map(|c| tint(c, t.num("tint").unwrap_or(0.0))))
 }

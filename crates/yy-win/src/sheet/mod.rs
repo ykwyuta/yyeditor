@@ -830,6 +830,19 @@ fn is_formula(text: &str) -> bool {
     text.len() > 1 && text.starts_with('=')
 }
 
+/// 日付・時刻を返す関数の式に付ける表示形式。
+fn formula_format(text: &str) -> Option<&'static str> {
+    let yy_formula::Expr::Call(f, _) = yy_formula::parse(text).ok()? else {
+        return None;
+    };
+    match f.name() {
+        "TODAY" | "DATE" => Some("yyyy/m/d"),
+        "NOW" => Some("yyyy/m/d h:mm"),
+        "TIME" => Some("h:mm"),
+        _ => None,
+    }
+}
+
 /// 入力された文字列をセルの値にする。
 fn parse_entry(text: &str, sys: DateSystem) -> Value {
     if text.is_empty() {
@@ -1823,10 +1836,26 @@ impl App {
         let res = if is_formula(text) {
             let mut bad = None;
             let res = self.doc.edit(|b, ctx| {
-                b.sheets[sheet].set_formula(ctx, r, c, text).map_err(|e| {
+                let s = &mut b.sheets[sheet];
+                s.set_formula(ctx, r, c, text).map_err(|e| {
                     bad = Some(e.clone());
                     std::io::Error::other(e)
-                })
+                })?;
+                // 日付・時刻を返す式には、表示形式がなければ付ける（Excel と同じ）
+                if let Some(f) = formula_format(text)
+                    && s.fixed.is_none()
+                    && s.format_at(r, c).is_none()
+                {
+                    let r = s.source_row(r);
+                    s.styles.set(
+                        yy_sheet::style::Rect::new(r, c, r, c),
+                        yy_sheet::style::Style {
+                            num_fmt: Some(f.into()),
+                            ..Default::default()
+                        },
+                    );
+                }
+                Ok(())
             });
             if let Some(e) = bad {
                 error_box(self.frame, &format!("式に誤りがあります。\n{e}"));
@@ -4204,6 +4233,15 @@ mod tests {
             vec![vec![s("=A1*2")], vec![s("x\ty")]]
         );
         assert!(transpose_rows(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn date_formulas_get_a_format() {
+        assert_eq!(formula_format("=today()"), Some("yyyy/m/d"));
+        assert_eq!(formula_format("=NOW()"), Some("yyyy/m/d h:mm"));
+        assert_eq!(formula_format("=YEAR(TODAY())"), None);
+        assert_eq!(formula_format("=TODAY()+1"), None);
+        assert_eq!(formula_format("=("), None);
     }
 
     #[test]
