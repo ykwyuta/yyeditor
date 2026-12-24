@@ -62,17 +62,19 @@ By default, transfers use the host's SFTP / SCP facilities without deploying yy-
 
 ## yysheet — Spreadsheet for Large Datasets
 
-A spreadsheet application that reads and writes CSV / TSV, its native `.yys` format, and fixed-length files defined by COBOL layouts. Data is stored by column and loaded as needed to handle large numbers of rows.
+A spreadsheet application that reads and writes CSV / TSV, Excel `.xlsx`, its native `.yys` format, and fixed-length files defined by COBOL layouts. Data is stored by column and loaded as needed to handle large numbers of rows.
 
 - **Table editing**: Cell and formula-bar input, IME, multiple sheets, copy and paste, row and column insertion and deletion, undo / redo, fill handles, search and replace, and transposed paste.
 - **Data processing**: Filtering by multiple conditions, sorting by multiple keys, duplicate removal, and column types. Manually entered or pasted ranges can be converted to tables for filtering and sorting.
-- **Formulas**: Arithmetic, cell references, `SUM`, `COUNT`, `SUMIFS`, `COUNTIFS`, `XLOOKUP`, `ROW`, `AND`, `OR`, `IFS`, `POWER`, string functions, and more. Supports dynamic-array spills and dependency-based recalculation.
+- **Formulas**: Arithmetic, cell references, and about 510 Excel-compatible functions for lookup, aggregation, text, dates, statistics, finance, databases, engineering, complex numbers, and regular expressions (functions that need the web or an external connection are not calculated; values saved in `.xlsx` files are kept). Table references (`Table1[Amount]`), 3-D references (`Sheet1:Sheet3!A1`), and saved values of external workbooks work in `.xlsx` files. Supports dynamic-array spills and dependency-based recalculation.
 - **Formatting**: Excel-compatible number, date, time, and Japanese-era formats, text colors, fills, bold and italic text, alignment, and borders.
+- **Excel files**: Open, edit, and save `.xlsx`, keeping values, formulas, number formats, basic formatting, defined names, and charts. Items that are not carried over, such as merged cells, conditional formatting, images, and macros, are listed on opening and confirmed before overwriting.
+- **Charts**: Insert column, bar, line, area, pie, doughnut, and scatter charts; move, resize, and change them.
 - **Delimited data**: Import with inferred encoding, delimiter, headers, and column types. Supports quoted fields and embedded line breaks, as well as delimiters based on control characters such as US / RS.
 - **Fixed-length data**: Display COBOL copybook fields as columns. Edit text, zoned decimal, packed decimal (COMP-3), binary numbers, and other field types, and export in MS932 / EBCDIC. Supports multiple layouts, layout catalogs, and COBOL MOVE-style conversions.
 - **Remote files**: Open and save spreadsheet data on SSH hosts through shared workspaces. Uses SFTP by default, with optional agent support.
 
-The native `.yys` format saves changes by appending modified data. The application implements a subset of Excel formulas and display formats; its supported file formats are `.yys`, delimited data, and fixed-length data.
+The native `.yys` format saves changes by appending modified data. The application implements a subset of Excel. The help lists the `.xlsx` content and functions that are not supported. `.xls` and `.xlsb` files cannot be opened.
 
 See the [yysheet help](../../crates/yy-win/help/sheet.md) (Japanese), or press F1 in the application, for instructions and the function reference.
 

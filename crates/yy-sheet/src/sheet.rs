@@ -111,6 +111,8 @@ pub struct Sheet {
     /// 行の高さ（既定の行の高さの何倍か。キーは絞り込み・並べ替えをしないときの格子の行。書いていない
     /// 行は 1）
     pub row_heights: Arc<BTreeMap<u64, f32>>,
+    /// ふりがな
+    pub rubies: Arc<crate::ruby::Rubies>,
     /// 固定する行・列の数
     pub frozen: (u32, u32),
     /// 絞り込み・並べ替え
@@ -121,6 +123,12 @@ pub struct Sheet {
     pub formulas: Formulas,
     /// 固定長ファイルの設定（コピーブックのレイアウト・文字コード）
     pub fixed: Option<Arc<crate::fixed::FixedSpec>>,
+    /// このシートだけの定義された名前
+    pub names: Arc<Vec<crate::formula::Name>>,
+    /// テーブル（`.xlsx` から読んだもの。`表1[金額]` の参照に使う）
+    pub tables: Arc<Vec<crate::tables::TableDef>>,
+    /// グラフ（後ろのものが手前）
+    pub charts: Arc<Vec<crate::chart::Chart>>,
 }
 
 impl Sheet {
@@ -193,6 +201,27 @@ impl Sheet {
         match self.place(row, col) {
             Place::Data(_, c) => self.table.columns[c as usize].format.clone(),
             _ => None,
+        }
+    }
+
+    /// 絞り込みをしないときの格子の位置の表示形式。
+    pub fn format_source(&self, row: u64, col: u32) -> Option<Arc<str>> {
+        if !self.styles.is_empty()
+            && let Some(f) = self.styles.at(row, col).num_fmt
+        {
+            return Some(f);
+        }
+        match self.place_source(row, col) {
+            Place::Data(_, c) => self.table.columns[c as usize].format.clone(),
+            _ => None,
+        }
+    }
+
+    /// 行・列の挿入と削除に、グラフの置き場所とテーブルを合わせる。
+    fn shift_objects(&mut self, edit: yy_formula::Edit) {
+        self.shift_tables(edit);
+        if !self.charts.is_empty() {
+            Arc::make_mut(&mut self.charts).retain_mut(|c| c.shift(edit));
         }
     }
 
@@ -299,10 +328,11 @@ impl Sheet {
         let count = bottom - top + 1;
         for col in c0..=c1 {
             match self.formula_at(top, col) {
-                Some(f) => {
+                Some(mut f) => {
                     if matches!(self.place_source(top, col), Place::Header(_)) {
                         continue;
                     }
+                    f.kept = None;
                     // 自分の範囲を参照する式（前の行を足していくなど）は共有式にしない
                     let own = yy_formula::Area {
                         r0: top,
@@ -314,12 +344,13 @@ impl Sheet {
                     let mut rs = Vec::new();
                     collect_refs(&f.expr, &mut rs);
                     let name = self.name.clone();
-                    let self_ref = rs.iter().any(|(sheet, a)| {
-                        sheet
-                            .as_deref()
-                            .is_none_or(|n| yy_formula::eq_text(n, &name))
-                            && yy_formula::spread(a, count).intersects(&own)
-                    });
+                    let self_ref = self.uses_table_col(&f.expr, &own)
+                        || rs.iter().any(|(sheet, a)| {
+                            sheet
+                                .as_deref()
+                                .is_none_or(|n| yy_formula::eq_text(n, &name))
+                                && yy_formula::spread(a, count).intersects(&own)
+                        });
                     // CBL.MOVE は受け取り範囲に値を置くので、共有式にしない（行ごとの式に）
                     if count >= SHARED_MIN && !self_ref && !crate::formula::contains_move(&f.expr) {
                         self.clear_range(ctx, top + 1, bottom, col)
@@ -382,6 +413,16 @@ impl Sheet {
             }
         }
         self.formulas.touch(r0, col, r1, col);
+        Ok(())
+    }
+
+    /// 1 行の値と式を消す（書式は残す）。
+    fn blank_row(&mut self, ctx: &Context, row: u64) -> io::Result<()> {
+        for c in 0..self.source_extent().1 {
+            self.formulas.remove(row, c);
+            self.formulas.split_shared(row, c);
+            self.clear_range(ctx, row, row, c)?;
+        }
         Ok(())
     }
 
@@ -487,7 +528,13 @@ impl Sheet {
     }
 
     /// 絞り込みをしないときの格子の位置に値を入れる。
-    fn set_source(&mut self, ctx: &Context, row: u64, col: u32, v: Value) -> io::Result<()> {
+    pub(crate) fn set_source(
+        &mut self,
+        ctx: &Context,
+        row: u64,
+        col: u32,
+        v: Value,
+    ) -> io::Result<()> {
         let saved = std::mem::take(&mut self.view.rows);
         let r = self.set(ctx, row, col, v);
         self.view.rows = saved;
@@ -523,6 +570,7 @@ impl Sheet {
         self.set(ctx, row, col, Value::Empty)
             .map_err(|e| e.to_string())?;
         let key = (self.source_row(row), col);
+        let f = self.name_tables(f, key.0, col);
         Arc::make_mut(&mut self.formulas.cells).insert(key, f);
         self.formulas.touch(key.0, col, key.0, col);
         Ok(())
@@ -689,6 +737,7 @@ impl Sheet {
         self.shift_heights(at, n, true);
         self.styles.insert_rows(at, n);
         self.formulas.shift(yy_formula::Edit::InsertRows(at, n));
+        self.shift_objects(yy_formula::Edit::InsertRows(at, n));
         Ok(())
     }
 
@@ -714,6 +763,7 @@ impl Sheet {
         self.shift_heights(at, n, false);
         self.styles.delete_rows(at, n);
         self.formulas.shift(yy_formula::Edit::DeleteRows(at, n));
+        self.shift_objects(yy_formula::Edit::DeleteRows(at, n));
         Ok(())
     }
 
@@ -734,6 +784,7 @@ impl Sheet {
             .remap_cols(|c| Some(if c >= at { c + n } else { c }));
         self.styles.insert_cols(at, n);
         self.formulas.shift(yy_formula::Edit::InsertCols(at, n));
+        self.shift_objects(yy_formula::Edit::InsertCols(at, n));
         let w = std::mem::take(Arc::make_mut(&mut self.col_widths));
         self.col_widths = Arc::new(
             w.into_iter()
@@ -773,6 +824,7 @@ impl Sheet {
         }
         self.styles.delete_cols(at, n);
         self.formulas.shift(yy_formula::Edit::DeleteCols(at, n));
+        self.shift_objects(yy_formula::Edit::DeleteCols(at, n));
         let w = std::mem::take(Arc::make_mut(&mut self.col_widths));
         self.col_widths = Arc::new(
             w.into_iter()
@@ -925,16 +977,23 @@ impl Sheet {
         map: impl Fn(u64, u32) -> (u64, u32),
         keep: impl Fn(u64, u32) -> bool,
     ) {
-        if self.cells.is_empty() {
-            return;
+        fn go<V: Clone>(
+            all: &mut Arc<BTreeMap<(u64, u32), V>>,
+            map: impl Fn(u64, u32) -> (u64, u32),
+            keep: impl Fn(u64, u32) -> bool,
+        ) {
+            if all.is_empty() {
+                return;
+            }
+            let moved = std::mem::take(Arc::make_mut(all))
+                .into_iter()
+                .filter(|((r, c), _)| keep(*r, *c))
+                .map(|((r, c), v)| (map(r, c), v))
+                .collect();
+            *all = Arc::new(moved);
         }
-        let cells = std::mem::take(Arc::make_mut(&mut self.cells));
-        let moved = cells
-            .into_iter()
-            .filter(|((r, c), _)| keep(*r, *c))
-            .map(|((r, c), v)| (map(r, c), v))
-            .collect();
-        self.cells = Arc::new(moved);
+        go(&mut self.cells, &map, &keep);
+        go(&mut self.rubies, &map, &keep);
     }
 }
 
@@ -943,6 +1002,12 @@ impl Sheet {
 pub struct Workbook {
     pub sheets: Vec<Sheet>,
     pub date_system: DateSystem,
+    /// ブック全体の定義された名前
+    pub names: Arc<Vec<crate::formula::Name>>,
+    /// ほかのブックへのリンク（保存されていた値）
+    pub links: Arc<Vec<crate::links::Link>>,
+    /// ファイルの場所（保存していなければ `None`。`CELL("filename")` 用）
+    pub file: Option<Arc<str>>,
 }
 
 /// 行の高さの下限・上限（既定の行の高さの何倍か）
@@ -959,7 +1024,9 @@ fn collect_refs(e: &yy_formula::Expr, out: &mut Vec<(Option<Arc<str>>, yy_formul
     use yy_formula::Expr;
     match e {
         Expr::Ref(r) => out.push((r.sheet.clone(), r.area)),
-        Expr::Neg(x) | Expr::Plus(x) | Expr::Percent(x) | Expr::Paren(x) => collect_refs(x, out),
+        Expr::Neg(x) | Expr::Plus(x) | Expr::Percent(x) | Expr::Paren(x) | Expr::At(x) => {
+            collect_refs(x, out)
+        }
         Expr::Bin(_, l, r) => {
             collect_refs(l, out);
             collect_refs(r, out);
@@ -972,6 +1039,37 @@ fn collect_refs(e: &yy_formula::Expr, out: &mut Vec<(Option<Arc<str>>, yy_formul
 impl Workbook {
     /// シートの行・列を挿入・削除し、ブックのすべての式の参照を付け替える。
     pub fn edit_rows_cols(
+        &mut self,
+        ctx: &Context,
+        sheet: usize,
+        edit: yy_formula::Edit,
+    ) -> io::Result<()> {
+        if let yy_formula::Edit::DeleteRows(at, n) = edit {
+            // テーブルのデータの行をすべて消すときは、Excel と同じく空の行を 1 行残す
+            let kept = self.sheets[sheet].emptied_tables(at, n);
+            if !kept.is_empty() {
+                let mut end = at + n;
+                for &r in kept.iter().rev() {
+                    self.sheets[sheet].blank_row(ctx, r)?;
+                    if end > r + 1 {
+                        self.shift_rows_cols(
+                            ctx,
+                            sheet,
+                            yy_formula::Edit::DeleteRows(r + 1, end - r - 1),
+                        )?;
+                    }
+                    end = r;
+                }
+                if end > at {
+                    self.shift_rows_cols(ctx, sheet, yy_formula::Edit::DeleteRows(at, end - at))?;
+                }
+                return Ok(());
+            }
+        }
+        self.shift_rows_cols(ctx, sheet, edit)
+    }
+
+    fn shift_rows_cols(
         &mut self,
         ctx: &Context,
         sheet: usize,
@@ -994,6 +1092,9 @@ impl Default for Workbook {
         Workbook {
             sheets: vec![Sheet::new("Sheet1")],
             date_system: DateSystem::D1900,
+            names: Arc::default(),
+            links: Arc::default(),
+            file: None,
         }
     }
 }
@@ -1051,10 +1152,13 @@ impl Document {
         f: impl FnOnce(&mut Workbook, &Context) -> io::Result<()>,
     ) -> io::Result<()> {
         let before = self.book.clone();
-        if let Err(e) = f(&mut self.book, &self.ctx) {
+        let r = f(&mut self.book, &self.ctx)
+            .and_then(|()| crate::tables::sync(&mut self.book, &self.ctx));
+        if let Err(e) = r {
             self.book = before;
             return Err(e);
         }
+        self.sync_path();
         if self.defer_recalc {
             self.recalc_pending |= self.book.sheets.iter().any(|s| !s.formulas.is_empty());
         } else {
@@ -1068,6 +1172,24 @@ impl Document {
         self.redo.clear();
         self.dirty = true;
         Ok(())
+    }
+
+    /// 絞り込み・並べ替えの表示を入れ替える（編集として記録しない）。`SUBTOTAL` は計算し直す。
+    pub fn set_view(&mut self, sheet: usize, view: View) {
+        let s = &mut self.book.sheets[sheet];
+        s.view = view;
+        s.formulas.touch_view();
+        self.sync_path();
+        if self.defer_recalc {
+            self.recalc_pending |= self.book.sheets.iter().any(|s| !s.formulas.is_empty());
+        } else {
+            crate::formula::recalc(&mut self.book, &self.ctx);
+        }
+    }
+
+    /// `CELL("filename")` が返すファイルの場所を、文書に合わせる。
+    fn sync_path(&mut self) {
+        self.book.file = self.path.as_ref().map(|p| p.to_string_lossy().into());
     }
 
     /// 任された再計算を引き取る（計算するブックの写し。計算したら [`Document::put_recalc`]）。
@@ -1242,6 +1364,9 @@ mod tests {
         let mut book = Workbook {
             sheets: vec![s],
             date_system: DateSystem::D1900,
+            names: Arc::default(),
+            links: Arc::default(),
+            file: None,
         };
         crate::formula::recalc(&mut book, &ctx);
         let s = &book.sheets[0];
@@ -1282,6 +1407,9 @@ mod tests {
             Workbook {
                 sheets: vec![sheet(&ctx)],
                 date_system: DateSystem::D1900,
+                names: Arc::default(),
+                links: Arc::default(),
+                file: None,
             },
         );
         let s = &doc.book.sheets[0];

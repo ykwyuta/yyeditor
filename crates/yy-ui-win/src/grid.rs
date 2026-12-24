@@ -11,6 +11,7 @@ use windows::core::{HSTRING, Result, w};
 use windows_numerics::Vector2;
 
 use crate::util::Context;
+use yy_sheet::chart::layout::{Anchor, Shape};
 
 /// デバイスが失われた（描き直すときに作り直す）
 const D2DERR_RECREATE_TARGET: windows::core::HRESULT =
@@ -31,6 +32,7 @@ const TABLE_HEAD_BG: (u8, u8, u8) = (231, 238, 233);
 /// 絞り込み・並べ替えの表示中の行番号
 const VIEW_ROW_FG: (u8, u8, u8) = (0, 84, 166);
 const BUTTON_BG: (u8, u8, u8) = (252, 252, 252);
+const CHART_EDGE: (u8, u8, u8) = (191, 191, 191);
 const BUTTON_ON_BG: (u8, u8, u8) = (0, 84, 166);
 
 /// 列見出しのボタンの状態。
@@ -115,6 +117,19 @@ pub const MARK_COLORS: [(u8, u8, u8); 7] = [
     (176, 48, 128),
 ];
 
+/// 格子の上に置くグラフ。
+pub struct ChartBox {
+    /// 左・上・右・下（DIP。ウィンドウの左上が原点）
+    pub at: (f32, f32, f32, f32),
+    /// 描く図形（座標はグラフの左上が原点）
+    pub shapes: std::sync::Arc<Vec<Shape>>,
+    /// 枠とつまみを出す
+    pub selected: bool,
+}
+
+/// グラフのつまみの大きさ（DIP）。
+pub const CHART_HANDLE: f32 = 8.0;
+
 /// フィルハンドルの大きさ（DIP）。
 pub const HANDLE: f32 = 7.0;
 
@@ -154,6 +169,8 @@ pub struct GridPainter {
     /// 数字 1 文字の幅と行の高さ（DIP）
     pub char_w: f32,
     pub row_h: f32,
+    /// 格子の上に置くグラフ（後のものほど上）
+    pub charts: Vec<ChartBox>,
     target: Option<(ID2D1HwndRenderTarget, ID2D1SolidColorBrush)>,
 }
 
@@ -178,6 +195,7 @@ impl GridPainter {
                 dash: None,
                 char_w: 7.0,
                 row_h: 20.0,
+                charts: Vec::new(),
                 target: None,
             };
             p.make_formats()?;
@@ -829,6 +847,169 @@ impl GridPainter {
                 brush.SetColor(&rgb_f(ACTIVE));
                 rt.DrawRectangle(&r, brush, 2.0, None);
             }
+        }
+        self.draw_charts(rt, brush, rect(hw, hh, w, h));
+    }
+}
+
+impl GridPainter {
+    /// グラフを描く（見出しの上には出さない）。
+    fn draw_charts(
+        &self,
+        rt: &ID2D1HwndRenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        area: D2D_RECT_F,
+    ) {
+        for c in &self.charts {
+            let (l, t, r, b) = c.at;
+            let frame = rect(l, t, r, b);
+            unsafe { rt.PushAxisAlignedClip(&area, D2D1_ANTIALIAS_MODE_ALIASED) };
+            self.fill(rt, brush, frame, BG);
+            unsafe { rt.PushAxisAlignedClip(&frame, D2D1_ANTIALIAS_MODE_ALIASED) };
+            for s in c.shapes.iter() {
+                self.shape(rt, brush, (l, t), s);
+            }
+            unsafe {
+                rt.PopAxisAlignedClip();
+                brush.SetColor(&rgb_f(if c.selected { ACTIVE } else { CHART_EDGE }));
+                let w = if c.selected { 2.0 } else { 1.0 };
+                rt.DrawRectangle(&frame, brush, w, None);
+            }
+            if c.selected {
+                let (mx, my) = ((l + r) / 2.0, (t + b) / 2.0);
+                let h = CHART_HANDLE / 2.0;
+                for (x, y) in [
+                    (l, t),
+                    (mx, t),
+                    (r, t),
+                    (l, my),
+                    (r, my),
+                    (l, b),
+                    (mx, b),
+                    (r, b),
+                ] {
+                    let at = rect(x - h, y - h, x + h, y + h);
+                    self.fill(rt, brush, at, BG);
+                    unsafe {
+                        brush.SetColor(&rgb_f(ACTIVE));
+                        rt.DrawRectangle(&at, brush, 1.0, None);
+                    }
+                }
+            }
+            unsafe { rt.PopAxisAlignedClip() };
+        }
+    }
+
+    fn shape(
+        &self,
+        rt: &ID2D1HwndRenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        (ox, oy): (f32, f32),
+        s: &Shape,
+    ) {
+        let color = |c: u32| ((c >> 16) as u8, (c >> 8) as u8, c as u8);
+        match s {
+            Shape::Rect((l, t, r, b), c) => {
+                self.fill(rt, brush, rect(ox + l, oy + t, ox + r, oy + b), color(*c))
+            }
+            Shape::Line(p, w, c) => {
+                if let &[a, b] = p.as_slice() {
+                    unsafe {
+                        brush.SetColor(&rgb_f(color(*c)));
+                        rt.DrawLine(
+                            Vector2 {
+                                X: ox + a.0,
+                                Y: oy + a.1,
+                            },
+                            Vector2 {
+                                X: ox + b.0,
+                                Y: oy + b.1,
+                            },
+                            brush,
+                            *w,
+                            None,
+                        );
+                    }
+                } else if let Ok(g) = self.path(p, (ox, oy), false) {
+                    unsafe {
+                        brush.SetColor(&rgb_f(color(*c)));
+                        rt.DrawGeometry(&g, brush, *w, None);
+                    }
+                }
+            }
+            Shape::Polygon(p, c) => {
+                if let Ok(g) = self.path(p, (ox, oy), true) {
+                    unsafe {
+                        brush.SetColor(&rgb_f(color(*c)));
+                        rt.FillGeometry(&g, brush, None);
+                    }
+                }
+            }
+            Shape::Dot(x, y, r, c) => unsafe {
+                brush.SetColor(&rgb_f(color(*c)));
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2 {
+                            X: ox + x,
+                            Y: oy + y,
+                        },
+                        radiusX: *r,
+                        radiusY: *r,
+                    },
+                    brush,
+                );
+            },
+            Shape::Text {
+                at: (l, t, r, b),
+                text,
+                anchor,
+                bold,
+                color: c,
+            } => {
+                let a = match anchor {
+                    Anchor::Start => 0,
+                    Anchor::End => 1,
+                    Anchor::Middle => 2,
+                };
+                self.text(
+                    rt,
+                    brush,
+                    &one_line(text),
+                    if *bold { 4 + a } else { a },
+                    rect(ox + l, oy + t, ox + r, oy + b),
+                    color(*c),
+                );
+            }
+        }
+    }
+
+    /// 折れ線・多角形の形。
+    fn path(
+        &self,
+        p: &[(f32, f32)],
+        (ox, oy): (f32, f32),
+        filled: bool,
+    ) -> Result<ID2D1PathGeometry> {
+        let at = |p: &(f32, f32)| Vector2 {
+            X: ox + p.0,
+            Y: oy + p.1,
+        };
+        unsafe {
+            let g = self.d2d.CreatePathGeometry()?;
+            let sink = g.Open()?;
+            if let Some((first, rest)) = p.split_first() {
+                let (begin, end) = if filled {
+                    (D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED)
+                } else {
+                    (D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN)
+                };
+                sink.BeginFigure(at(first), begin);
+                let points: Vec<Vector2> = rest.iter().map(at).collect();
+                sink.AddLines(&points);
+                sink.EndFigure(end);
+            }
+            sink.Close()?;
+            Ok(g)
         }
     }
 }

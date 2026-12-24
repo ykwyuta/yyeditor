@@ -450,7 +450,7 @@ mod tests {
             found += 1;
         }
         assert!(found > 10, "{found}");
-        for f in yy_formula::FUNCTIONS {
+        for f in yy_formula::functions() {
             assert!(
                 SHEET_MD.contains(&format!("| `{}` |", f.name)),
                 "yysheet のヘルプの関数の表に {} がない",

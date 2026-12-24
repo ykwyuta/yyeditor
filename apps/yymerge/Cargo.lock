@@ -3012,6 +3012,7 @@ dependencies = [
 name = "yy-formula"
 version = "0.1.0"
 dependencies = [
+ "yy-encoding",
  "yy-numfmt",
 ]
 
@@ -3141,6 +3142,8 @@ dependencies = [
 name = "yy-sheet"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
+ "flate2",
  "memchr",
  "postcard",
  "rayon",

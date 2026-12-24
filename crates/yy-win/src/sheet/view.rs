@@ -143,10 +143,11 @@ fn set_view(sheet: usize, mut view: View, record: bool) {
         if record {
             let _ = a.doc.edit(|b, _| {
                 b.sheets[sheet].view = view;
+                b.sheets[sheet].formulas.touch_view();
                 Ok(())
             });
         } else {
-            a.doc.book.sheets[sheet].view = view;
+            a.doc.set_view(sheet, view);
         }
         if a.sheet == sheet {
             a.top = 0;
@@ -387,6 +388,7 @@ pub(super) fn clear() {
     with(|a| {
         let _ = a.doc.edit(|b, _| {
             b.sheets[sheet].view = View::default();
+            b.sheets[sheet].formulas.touch_view();
             Ok(())
         });
         a.top = 0;

@@ -127,6 +127,16 @@ glibcの版が合わないことはログで確認済み。`ubuntu-latest`がgli
 
 試験は一覧の出力を返すだけの接続に置き換え、Windowsでも実行するようにした。Linuxでの試験と、`cargo clippy --target x86_64-pc-windows-msvc -p yy-remote --all-targets`の成功を確認した。OS共通の試験を追加したときは、そのクレートもWindowsターゲットで`--all-targets`検査する。
 
+## 2026-12-24: 再帰する構文解析と、新しいRustでのスタック使用量
+
+[実行51511020802のLinuxジョブ](https://github.com/ykwyuta/yyeditor/actions/runs/51511020802/job/159192200353)と[Windowsジョブ](https://github.com/ykwyuta/yyeditor/actions/runs/51511020802/job/159195529489)（SHA `3314cf9`、#51）の`test`ステップで、`yy-formula`の`ext::xml::tests::broken_input_is_an_error`がスタックを使い切って異常終了した。後続の試験は実行されていない。
+
+原因は確認済み。`FILTERXML`のXPathの解析は、演算子の強さごとに関数を1段呼ぶため、かっこ1組で9段になっていた。段数の上限（1024）は、試験用スレッドの2 MBに対して余裕がなかった。ローカルではClippyだけを新しいRustで実行し、試験は1.92で実行していたため見落とした。Windowsの1.99で同じ失敗を再現した（1.92では2 MBで成功し、1 MBで失敗する）。
+
+試験のスタックは広げず、かっこ1組で1段になるよう解析を書き直し、入れ子の上限を128にした。長い連結をかっこで重ねると上限を超えて高い木ができたので、計算と破棄で再帰する木の高さも制限した。Windowsの1.92と1.99で、2 MBと1 MBのどちらでも同試験が成功した。Linuxと1.100.1での成功は修正後のCIで確認する。再帰の上限を決めるときは、CIと同じか近い版のデバッグビルドで、`RUST_MIN_STACK`を小さくした試験も実行する。
+
+この修正後の[実行51522343734](https://github.com/ykwyuta/yyeditor/actions/runs/51522343734/job/159232312350)（SHA `7f7b019`）では、Linux（1.100.1）は成功し、Windowsでも同試験は成功した。一方、Windowsで`tests::excel::functions_match_excel`が`Option::unwrap`で失敗した。原因は確認済みで、Excelの答えを入れた`excel.tsv`がチェックアウトでCRLFになり、空行を`\n\n`で探す処理が一致しなかった（Zstd参照CSVの改行変換と同じ種類）。`.gitattributes`で`crates/yy-formula/src/tests/*.tsv`をLFに固定した。`core.autocrlf=true`でチェックアウトし直し、修正前の失敗と修正後の成功を確認した。
+
 ## 2026-12-18: 表記をそろえる検索と、UI試験の期待値
 
 [実行50205803007のWindowsジョブ](https://github.com/ykwyuta/yyeditor/actions/runs/50205803007/job/154841982632)（SHA `b8f5d98`、#45）の`test`ステップで、`yy-win`の`draw::tests::yydraw_native_edit_connect_save_and_export`が失敗した（`assertion failed: a.palette_state.items[0].category.contains("「+」に一致")`）。

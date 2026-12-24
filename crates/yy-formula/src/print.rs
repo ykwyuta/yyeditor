@@ -52,8 +52,39 @@ impl fmt::Display for Expr {
                 };
                 write!(f, "{l}{o}{r}")
             }
+            Expr::Call(crate::Func::Range, args) if args.len() == 2 => {
+                write!(f, "{}:{}", args[0], args[1])
+            }
+            Expr::Call(crate::Func::Spilled, args) if args.len() == 1 => write!(f, "{}#", args[0]),
+            Expr::Call(crate::Func::Cross, args) if args.len() == 2 => {
+                write!(f, "{} {}", args[0], args[1])
+            }
+            Expr::Call(crate::Func::Union, args) => {
+                for (i, a) in args.iter().enumerate() {
+                    if i > 0 {
+                        f.write_char(',')?;
+                    }
+                    write!(f, "{a}")?;
+                }
+                Ok(())
+            }
+            Expr::Call(crate::Func::Trim(lead, tail), args) if matches!(&args[..], [Expr::Ref(r)] if r.area.kind != AreaKind::Cell) =>
+            {
+                // 最後の `:` に `.` を付ける（シートの名前にも `:` があり得る）
+                let t = args[0].to_string();
+                let (a, b) = t.rsplit_once(':').unwrap_or((&t, ""));
+                let dot = |on: bool| if on { "." } else { "" };
+                write!(f, "{a}{}:{}{b}", dot(*lead), dot(*tail))
+            }
             Expr::Call(func, args) => {
-                f.write_str(func.name())?;
+                let (func, args) = match (func, args.split_first()) {
+                    (crate::Func::Invoke, Some((x, rest))) => {
+                        write!(f, "{x}")?;
+                        ("", rest)
+                    }
+                    _ => (func.name(), &args[..]),
+                };
+                f.write_str(func)?;
                 f.write_char('(')?;
                 for (i, a) in args.iter().enumerate() {
                     if i > 0 {
@@ -65,6 +96,15 @@ impl fmt::Display for Expr {
             }
             Expr::Paren(e) => write!(f, "({e})"),
             Expr::Missing => Ok(()),
+            Expr::At(e) => write!(f, "@{e}"),
+            Expr::Name(n) => match n.strip_prefix('[').and_then(|x| x.split_once("]!")) {
+                Some((book, name)) => {
+                    write!(f, "{}{name}", crate::sheet_prefix(&format!("[{book}]")))
+                }
+                None => f.write_str(n),
+            },
+            Expr::Table(t) => write!(f, "{t}"),
+            Expr::Opaque(t) => f.write_str(t),
         }
     }
 }
@@ -72,13 +112,7 @@ impl fmt::Display for Expr {
 impl fmt::Display for Ref {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Some(s) = &self.sheet {
-            let plain = s.chars().all(|c| c.is_alphanumeric() || c == '_')
-                && !s.chars().next().is_some_and(|c| c.is_ascii_digit());
-            if plain {
-                write!(f, "{s}!")?;
-            } else {
-                write!(f, "'{}'!", s.replace('\'', "''"))?;
-            }
+            f.write_str(&crate::sheet_prefix(s))?;
         }
         write!(f, "{}", self.area)
     }

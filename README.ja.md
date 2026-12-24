@@ -11,7 +11,7 @@ Windows向けの編集・端末・転送・表計算・作図・DB・比較ツ�
 | **yyeditor** | 大容量テキスト、日本語/EBCDIC、CSV・固定長・バイナリ、ライブMarkdown編集 | [ガイド](crates/yy-win/help/help.md) |
 | **yyterm** | ローカル・SSH・3270、tmux/screen、マクロ、タブ別ログ | [ガイド](crates/yy-win/help/help.md) |
 | **yysftp** | SFTP/SCP、再開転送、SSHゲートウェイ、ホスト別一覧コマンド | [ガイド](demo/yysftp/README.md) |
-| **yysheet** | 大量CSV、数式、COBOL固定長、レコード長・レイアウト推定 | [ガイド](crates/yy-win/help/sheet.md) |
+| **yysheet** | 大量CSV、Excel（.xlsx）、数式、グラフ、COBOL固定長、レコード長・レイアウト推定 | [ガイド](crates/yy-win/help/sheet.md) |
 | **yyclip** | クリップボード・定型文・お気に入りとユーザーのファイル履歴 | [ガイド](apps/yyclip/README.md) |
 | **yytoolbox** | 正規表現、Base64、ハッシュ、JWT、JSON/SQL整形、パスワード・ダミーCSV、金額・日付の計算 | [ガイド](docs/user/yytoolbox.md) |
 | **yyfilemanager** | エクスプローラーの代わり（フラットビュー・一括リネーム・圧縮ファイルの中）、フォルダー同期、検索、重複・世代整理、復元 | [ガイド](crates/yy-win/help/filemanager.md) |

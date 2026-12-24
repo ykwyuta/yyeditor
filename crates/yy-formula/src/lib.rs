@@ -1,6 +1,5 @@
-//! 数式（15 章 7）: Excel と同じ文法の解析・評価と、`XLOOKUP`・`SUMIFS`・`COUNTIFS`・`SUM`・`COUNT`・
-//! `AVERAGE`・`MAX`・`MIN`・`MEDIAN`・`PERCENTILE`・`ROUND`・`ROUNDUP`・`ROUNDDOWN`・`IF`・`MOD`・`PI`・`TRUE`・`FALSE`・`PRODUCT`・`ABS`・`CONCAT`・
-//! `TEXTJOIN`・`TEXTSPLIT`・`IFERROR`・`CBL.LOW-VALUE`・`CBL.HIGH-VALUE`・四則演算・文字列の連結。
+//! 数式（15 章 7）: Excel と同じ文法の解析・評価と関数（一覧は [`functions`]）。よく使う関数は
+//! `Func` の項目として、そのほかは `ext` の表で持つ。
 //!
 //! セルの保管には依存しない: 評価はセルの読み方（[`Grid`]）を受け取って行う。列をまとめて読む
 //! [`Grid::scan`] を使うので、5000 万行の列に対する `SUMIFS` も列を 1 回読むだけで済む。
@@ -11,25 +10,37 @@ use std::sync::Arc;
 
 mod adjust;
 mod assist;
+mod collate;
 mod criteria;
 mod eval;
+mod ext;
+mod file;
 mod func;
 mod index;
+mod opaque;
 mod parse;
 mod print;
 mod rows;
+mod table;
 #[cfg(test)]
 mod tests;
 
 pub use adjust::{Edit, adjust};
 pub use assist::{
-    FUNCTIONS, FuncInfo, RefSpan, Typing, area_text, refs_in, sheet_prefix, toggle_abs, typing,
+    FuncInfo, RefSpan, Typing, area_text, functions, refs_in, sheet_prefix, toggle_abs, typing,
 };
-pub use eval::{Context, eval};
+pub use collate::{Kana, cmp_text, kana, sort_text};
+pub use eval::{Context, Lambda, Scope, eval};
+pub use file::{
+    FileError, NameOf, evaluable, for_file, from_legacy, has_lambda, has_subtotal, is_dynamic,
+    is_volatile, map_tables, names_in, needs_array, parse_file, parse_kept, rename_sheets,
+    tables_in,
+};
 pub use index::{Cache, ExactIndex};
 pub use parse::{Area, AreaKind, BinOp, Expr, Func, ParseError, Ref, Rounding, parse};
 pub use print::formula_text;
 pub use rows::{eval_rows, shift, shift_by, spread};
+pub use table::{ALL, DATA, HEADERS, THIS_ROW, TOTALS, Table, TableRef};
 
 /// `CBL.LOW-VALUE()` の値（印の文字列。固定長の項目の列では項目をすべて X'00' にし、そのほかの列では
 /// `#VALUE!` にする。比べると `CBL.LOW-VALUE()` どうしは等しい）。
@@ -119,6 +130,8 @@ pub enum Val {
     Err(Error),
     /// 複数の値（スピルする）
     Array(Arc<Array>),
+    /// `LAMBDA`（セルの値としては `#CALC!`）
+    Lambda(Arc<Lambda>),
 }
 
 impl Val {
@@ -145,6 +158,7 @@ impl Val {
             Val::Bool(b) => Cell::Bool(*b),
             Val::Err(e) => Cell::Err(*e),
             Val::Array(a) => a.data.first().map_or(Cell::Empty, |v| v.cell()),
+            Val::Lambda(_) => Cell::Err(Error::Value),
         }
     }
 }
@@ -158,7 +172,13 @@ pub struct Array {
 }
 
 impl Array {
-    pub fn new(rows: usize, cols: usize, data: Vec<Val>) -> Array {
+    /// 配列を作る（`LAMBDA` は配列に入らないので `#CALC!` にする）。
+    pub fn new(rows: usize, cols: usize, mut data: Vec<Val>) -> Array {
+        for v in &mut data {
+            if matches!(v, Val::Lambda(_)) {
+                *v = Val::Err(Error::Calc);
+            }
+        }
         debug_assert_eq!(rows * cols, data.len());
         Array { rows, cols, data }
     }
@@ -178,9 +198,29 @@ pub enum Cell<'a> {
     Err(Error),
 }
 
+/// セルの見た目のうち、`CELL` が返すもの。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Look {
+    /// 表示形式（Excel の書式記号。なければ標準）
+    pub format: Option<Arc<str>>,
+    /// 文字の配置
+    pub align: Align,
+    /// 列幅（文字数。既定なら `None`）
+    pub width: Option<f64>,
+}
+
+/// 文字の配置（`CELL("prefix")` 用）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Align {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
 /// セルの読み方。行・列は 0 始まりの格子の位置。
 pub trait Grid {
-    /// シートの名前 → 番号（大文字・小文字を区別しない）。
+    /// シートの名前 → 番号（大文字・小文字を区別しない。`[Book2.xlsx]Sheet1` はほかのブックのシート）。
     fn sheet(&self, name: &str) -> Option<usize>;
 
     /// セルの値（式なら計算の結果）。
@@ -206,6 +246,70 @@ pub trait Grid {
     /// `SUMIFS` をまとめて計算する。
     fn stable(&self, _sheet: usize, _area: &Area) -> bool {
         false
+    }
+
+    /// `text` のセルのふりがな（なければ `None`）。
+    fn phonetic(&self, _sheet: usize, _row: u64, _col: u32, _text: &str) -> Option<String> {
+        None
+    }
+
+    /// 定義された名前の中身（`sheet` は式のあるシート）。
+    fn name(&self, _sheet: usize, _name: &str) -> Option<Arc<Expr>> {
+        None
+    }
+
+    /// テーブル（シートの番号も）。
+    fn table(&self, _name: &str) -> Option<(usize, &Table)> {
+        None
+    }
+
+    /// セルを含むテーブル。
+    fn table_at(&self, _sheet: usize, _row: u64, _col: u32) -> Option<&Table> {
+        None
+    }
+
+    /// セルの式（データベース関数の式の条件を、行ごとに計算する）。
+    fn formula(&self, _sheet: usize, _row: u64, _col: u32) -> Option<Arc<Expr>> {
+        None
+    }
+
+    /// `OFFSET`・`INDIRECT` などで、計算して初めて分かった範囲を読むことを知らせる（計算の順を決める側が
+    /// 使う）。
+    fn reads(&self, _sheet: usize, _area: &Area) {}
+
+    /// 式のセルのスピルした大きさ（`A1#` 用。スピルしていなければ `None`）。
+    fn spill(&self, _sheet: usize, _row: u64, _col: u32) -> Option<(u64, u32)> {
+        None
+    }
+
+    /// 絞り込みで隠れた行か（`SUBTOTAL`・`AGGREGATE` 用）。
+    fn is_hidden(&self, _sheet: usize, _row: u64) -> bool {
+        false
+    }
+
+    /// セルの式が `SUBTOTAL`・`AGGREGATE` か（その範囲の中のこれらの式は数えない）。
+    fn is_subtotal(&self, _sheet: usize, _row: u64, _col: u32) -> bool {
+        false
+    }
+
+    /// シートの数（ほかのブックのシートは数えない）。
+    fn sheet_count(&self) -> usize {
+        1
+    }
+
+    /// シートの名前。
+    fn sheet_name(&self, _sheet: usize) -> Option<Arc<str>> {
+        None
+    }
+
+    /// ブックのファイル（保存していなければ `None`）。
+    fn book_path(&self) -> Option<Arc<str>> {
+        None
+    }
+
+    /// セルの見た目（`CELL` 用）。
+    fn look(&self, _sheet: usize, _row: u64, _col: u32) -> Look {
+        Look::default()
     }
 
     /// `CBL.MOVE`: 送り出しの範囲（シート・範囲）を受け取りの範囲へ COBOL の MOVE で送った値（受け取りの
@@ -275,13 +379,6 @@ pub fn col_name(mut c: u32) -> String {
     }
     s.reverse();
     String::from_utf8(s).expect("ascii")
-}
-
-/// 文字列を比べる（大文字・小文字を区別しない）。
-pub fn cmp_text(a: &str, b: &str) -> std::cmp::Ordering {
-    let x = a.chars().flat_map(char::to_lowercase);
-    let y = b.chars().flat_map(char::to_lowercase);
-    x.cmp(y)
 }
 
 /// 大文字・小文字を区別せずに等しいか。

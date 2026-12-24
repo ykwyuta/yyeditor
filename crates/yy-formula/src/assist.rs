@@ -17,8 +17,8 @@ pub struct FuncInfo {
     pub repeat: Option<(usize, usize)>,
 }
 
-/// 使える関数（名前の順）。
-pub const FUNCTIONS: &[FuncInfo] = &[
+/// `Func` の項目として持つ関数（名前の順。そのほかは [`crate::ext`]。すべては [`functions`]）。
+pub(crate) const FUNCTIONS: &[FuncInfo] = &[
     FuncInfo {
         name: "ABS",
         desc: "数値の絶対値を返します。",
@@ -239,13 +239,43 @@ pub const FUNCTIONS: &[FuncInfo] = &[
     },
 ];
 
+/// 使える関数のすべて（名前の順）。
+pub fn functions() -> &'static [&'static FuncInfo] {
+    static ALL: std::sync::OnceLock<Vec<&'static FuncInfo>> = std::sync::OnceLock::new();
+    ALL.get_or_init(|| {
+        let mut v: Vec<&'static FuncInfo> = FUNCTIONS.iter().chain(crate::ext::infos()).collect();
+        v.sort_by_key(|f| f.name);
+        v
+    })
+}
+
 impl FuncInfo {
+    /// 省けない引数の数。
+    pub fn min_args(&self) -> usize {
+        self.params
+            .iter()
+            .position(|p| p.starts_with('['))
+            .unwrap_or(self.params.len())
+    }
+
+    /// 引数の数が正しいか。
+    pub fn accepts(&self, n: usize) -> bool {
+        n >= self.min_args() && (n <= self.params.len() || (self.repeat.is_some() && n <= 255))
+    }
+
     /// 名前から（大文字・小文字を区別しない。`_xlfn.` と `CONCATENATE` も）。
     pub fn find(name: &str) -> Option<&'static FuncInfo> {
         let up = name.to_ascii_uppercase();
-        let up = up.strip_prefix("_XLFN.").unwrap_or(&up);
-        let up = if up == "CONCATENATE" { "CONCAT" } else { up };
-        FUNCTIONS.iter().find(|f| f.name == up)
+        let up = crate::parse::plain_name(&up);
+        let up = match up {
+            "CONCATENATE" => "CONCAT",
+            "DBCS" => "JIS",
+            up => up,
+        };
+        let all = functions();
+        all.binary_search_by(|f| f.name.cmp(up))
+            .ok()
+            .map(|i| all[i])
     }
 
     /// 名前が `prefix` で始まる関数（大文字・小文字を区別しない）。
@@ -254,8 +284,9 @@ impl FuncInfo {
             return Vec::new();
         }
         let up = prefix.to_ascii_uppercase();
-        FUNCTIONS
+        functions()
             .iter()
+            .copied()
             .filter(|f| f.name.starts_with(&up))
             .collect()
     }
@@ -359,6 +390,16 @@ pub fn typing(text: &str, caret: usize) -> Typing {
             match c {
                 '"' => in_str = true,
                 '\'' => in_quote = true,
+                '[' => {
+                    // テーブルの列の名前の中では、関数も参照も補わない
+                    let end = close_bracket(&chars, i);
+                    if end > caret || chars[end - 1] != ']' {
+                        in_quote = true;
+                        break;
+                    }
+                    i = end;
+                    continue;
+                }
                 '(' => {
                     let s = name_start(&chars, i);
                     let name: String = chars[s..i].iter().collect();
@@ -419,6 +460,46 @@ pub fn typing(text: &str, caret: usize) -> Typing {
         call,
         can_ref,
     }
+}
+
+/// `[` に対する `]` の次の位置（`'` は次の文字を打ち消す。閉じていなければ終わり）。
+fn close_bracket(chars: &[char], start: usize) -> usize {
+    let mut depth = 0;
+    let mut i = start;
+    while i < chars.len() {
+        match chars[i] {
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return i + 1;
+                }
+            }
+            '\'' => i += 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    chars.len()
+}
+
+/// `!` の前の `Sheet1`・`Sheet1:Sheet3` の終わり（`!` が続かなければ 1 つ目の名前の終わり）。
+fn sheet_word(chars: &[char], start: usize) -> usize {
+    let word = |i: usize| {
+        i + chars[i.min(chars.len())..]
+            .iter()
+            .take_while(|c| is_name_char(**c))
+            .count()
+    };
+    let end = word(start);
+    if end > start && chars.get(end) == Some(&':') {
+        let k = word(end + 1);
+        let plain = !matches!(part(chars, start), Some((_, e)) if e == end);
+        if k > end + 1 && chars.get(k) == Some(&'!') && plain {
+            return k;
+        }
+    }
+    end
 }
 
 /// 式の中の参照（位置・シート名・範囲）。
@@ -528,12 +609,26 @@ pub fn refs_in(text: &str) -> Vec<RefSpan> {
             }
             continue;
         }
+        // テーブルの列（`表1[金額]`）は飛ばす。`[Book2.xlsx]Sheet1!` はシートの名前の一部
+        if c == '[' {
+            let end = close_bracket(&chars, i);
+            let k = sheet_word(&chars, end);
+            if k > end && chars.get(k) == Some(&'!') {
+                sheet = Some((chars[i..k].iter().collect(), i));
+                i = k + 1;
+            } else if chars.get(end) == Some(&'!') {
+                i = sheet_word(&chars, end + 1);
+            } else {
+                i = end;
+            }
+            continue;
+        }
         let boundary = i == 1 || !(is_name_char(chars[i - 1]) || chars[i - 1] == '$');
         if !(boundary || sheet.as_ref().is_some_and(|s| s.1 < i)) {
             i += 1;
             continue;
         }
-        if !(c == '$' || c.is_ascii_alphanumeric()) {
+        if !(c == '$' || c == '_' || c.is_alphanumeric()) {
             sheet = None;
             i += 1;
             continue;
@@ -542,6 +637,11 @@ pub fn refs_in(text: &str) -> Vec<RefSpan> {
         let mut j = i;
         while j < chars.len() && is_name_char(chars[j]) {
             j += 1;
+        }
+        // `Sheet1:Sheet3!A1`
+        let k = sheet_word(&chars, i);
+        if chars.get(k) == Some(&'!') && chars[i] != '$' {
+            j = k;
         }
         if chars.get(j) == Some(&'!') && chars[i] != '$' {
             sheet = Some((chars[i..j].iter().collect(), i));
@@ -630,15 +730,23 @@ pub fn refs_in(text: &str) -> Vec<RefSpan> {
 /// シート名を参照の前に付ける形に（`Sheet2!`。名前に記号・空白がある、数字で始まる、参照に見える
 /// ときは `'売上 2026'!`。`'` は `''`）。
 pub fn sheet_prefix(name: &str) -> String {
-    let chars: Vec<char> = name.chars().collect();
-    let plain = chars
-        .first()
-        .is_some_and(|c| c.is_alphabetic() || *c == '_')
-        && chars.iter().all(|c| c.is_alphanumeric() || *c == '_')
-        && !matches!(part(&chars, 0), Some((_, end)) if end == chars.len())
-        && !name.eq_ignore_ascii_case("TRUE")
-        && !name.eq_ignore_ascii_case("FALSE");
-    if plain {
+    let plain = |name: &str| {
+        let chars: Vec<char> = name.chars().collect();
+        chars
+            .first()
+            .is_some_and(|c| c.is_alphabetic() || *c == '_')
+            && chars.iter().all(|c| c.is_alphanumeric() || *c == '_')
+            && !matches!(part(&chars, 0), Some((_, end)) if end == chars.len())
+            && !name.eq_ignore_ascii_case("TRUE")
+            && !name.eq_ignore_ascii_case("FALSE")
+    };
+    let (book, first, last) = crate::parse::split_sheet(name);
+    if (first.is_empty() && !book.is_empty() || plain(first))
+        && last.is_none_or(plain)
+        && book
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '[' | ']'))
+    {
         format!("{name}!")
     } else {
         format!("'{}'!", name.replace('\'', "''"))
@@ -766,9 +874,26 @@ mod tests {
     #[test]
     fn completion_and_signature() {
         let names: Vec<_> = FuncInfo::complete("co").iter().map(|f| f.name).collect();
-        assert_eq!(names, ["CONCAT", "COUNT", "COUNTIFS"]);
+        assert!(
+            names.starts_with(&["CODE", "COLUMN", "COLUMNS"]),
+            "{names:?}"
+        );
         let names: Vec<_> = FuncInfo::complete("su").iter().map(|f| f.name).collect();
-        assert_eq!(names, ["SUM", "SUMIFS"]);
+        assert_eq!(
+            names,
+            [
+                "SUBSTITUTE",
+                "SUBTOTAL",
+                "SUM",
+                "SUMIF",
+                "SUMIFS",
+                "SUMPRODUCT",
+                "SUMSQ",
+                "SUMX2MY2",
+                "SUMX2PY2",
+                "SUMXMY2"
+            ]
+        );
         assert!(FuncInfo::complete("").is_empty());
         assert_eq!(FuncInfo::find("concatenate").unwrap().name, "CONCAT");
         assert_eq!(FuncInfo::find("_xlfn.XLOOKUP").unwrap().name, "XLOOKUP");
@@ -789,7 +914,7 @@ mod tests {
             "SUMIFS(合計範囲, 条件範囲1, 条件1, [条件範囲2, 条件2], …)"
         );
         // 名前の順（一覧の並び）
-        assert!(FUNCTIONS.windows(2).all(|w| w[0].name < w[1].name));
+        assert!(functions().windows(2).all(|w| w[0].name < w[1].name));
     }
 
     #[test]

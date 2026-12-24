@@ -1,0 +1,630 @@
+//! `.xlsx` を開く: 部品のつながり（関連）・ブック・共有文字列。シートの中身は [`super::sheet`]。
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{self, Read as _, Seek as _};
+use std::path::Path;
+use std::sync::Arc;
+
+use yy_formula::Expr;
+use yy_numfmt::DateSystem;
+
+use super::styles::{Theme, Xfs};
+use super::xml::{Event, Xml, decode_x, unescape};
+use super::zip::{Zip, invalid};
+use super::{Loaded, Lost, Progress, cancelled, draw, parts, sheet, styles};
+use crate::formula::{Formula, Name};
+use crate::links::Link;
+use crate::ruby::{Kind, Ruby};
+use crate::tables::find_table;
+use crate::{Context, Sheet, Workbook};
+
+/// シートの数の上限。
+const MAX_SHEETS: usize = 4096;
+/// 定義された名前の数の上限。
+const MAX_NAMES: usize = 65_536;
+/// 共有文字列の、合計の長さと数の上限。
+const MAX_STRINGS: u64 = 4 << 30;
+const MAX_STRING_COUNT: usize = 100_000_000;
+/// 1 つの文字列のふりがなの大きさ（バイト）と、ブック全体のふりがなの大きさ（バイト）
+const MAX_READING: usize = 100_000;
+const MAX_RUBY: usize = 256 << 20;
+/// 書式・ブックなどの小さい部品の大きさの上限。
+pub(super) const MAX_PART: u64 = 256 << 20;
+
+/// 関連（部品から部品への参照）。
+#[derive(Clone, Debug)]
+pub(super) struct Rel {
+    pub id: String,
+    /// 種類（URL の最後の部分。`worksheet`・`drawing` など）
+    pub kind: String,
+    /// 部品の名前
+    pub target: String,
+    pub external: bool,
+}
+
+/// 部品の関連を読む（なければ空）。
+pub(super) fn rels(zip: &Zip, part: &str) -> io::Result<Vec<Rel>> {
+    let (dir, file) = part.rsplit_once('/').unwrap_or(("", part));
+    let name = if dir.is_empty() {
+        format!("_rels/{file}.rels")
+    } else {
+        format!("{dir}/_rels/{file}.rels")
+    };
+    let Some(b) = zip.read(&name, MAX_PART)? else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    let mut x = Xml::new(&b[..]);
+    loop {
+        match x.next()? {
+            Event::Start(t) if t.name == "Relationship" => {
+                let target = t.attr("Target").unwrap_or_default();
+                let external = t.raw("TargetMode") == Some("External");
+                out.push(Rel {
+                    id: t.attr("Id").unwrap_or_default().into_owned(),
+                    kind: t
+                        .attr("Type")
+                        .unwrap_or_default()
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    target: if external {
+                        target.into_owned()
+                    } else {
+                        resolve(dir, &target)
+                    },
+                    external,
+                });
+            }
+            Event::Eof => return Ok(out),
+            _ => {}
+        }
+    }
+}
+
+/// 相対パスを部品の名前にする。
+fn resolve(dir: &str, target: &str) -> String {
+    let target = target.replace('\\', "/");
+    if let Some(t) = target.strip_prefix('/') {
+        return t.to_owned();
+    }
+    let mut parts: Vec<&str> = dir.split('/').filter(|s| !s.is_empty()).collect();
+    for p in target.split('/') {
+        match p {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            p => parts.push(p),
+        }
+    }
+    parts.join("/")
+}
+
+/// 共有文字列の表（まとめて 1 つの領域に置く）。
+#[derive(Default)]
+pub(super) struct Strings {
+    text: String,
+    ends: Vec<usize>,
+    /// 文字ごとの書式が付いた文字列か
+    rich: Vec<bool>,
+    rubies: HashMap<usize, Arc<Ruby>>,
+    /// 持っているふりがなの大きさ（バイト）
+    ruby_bytes: usize,
+}
+
+impl Strings {
+    pub(super) fn get(&self, i: usize) -> Option<(&str, bool)> {
+        let end = *self.ends.get(i)?;
+        let start = if i == 0 { 0 } else { self.ends[i - 1] };
+        Some((&self.text[start..end], self.rich[i]))
+    }
+
+    pub(super) fn ruby(&self, i: usize) -> Option<&Arc<Ruby>> {
+        self.rubies.get(&i)
+    }
+
+    fn push(&mut self, s: &str, rich: bool, ruby: Option<RubyXml>) -> io::Result<()> {
+        let s = &*decode_x(s);
+        self.text.push_str(s);
+        if self.ruby_bytes < MAX_RUBY
+            && let Some(r) = ruby.and_then(|r| r.finish(s))
+        {
+            self.ruby_bytes += s.len() + r.runs.iter().map(|r| 32 + r.2.len()).sum::<usize>();
+            self.rubies.insert(self.ends.len(), Arc::new(r));
+        }
+        self.ends.push(self.text.len());
+        self.rich.push(rich);
+        if self.text.len() as u64 > MAX_STRINGS || self.ends.len() > MAX_STRING_COUNT {
+            return Err(invalid("文字列が多すぎるため開けません"));
+        }
+        Ok(())
+    }
+}
+
+/// 読んだままのふりがな。
+#[derive(Default)]
+pub(super) struct RubyXml {
+    runs: Vec<(u32, u32, String)>,
+    kind: Kind,
+}
+
+impl RubyXml {
+    pub(super) fn finish(mut self, text: &str) -> Option<Ruby> {
+        for r in &mut self.runs {
+            r.2 = decode_x(&r.2).into_owned();
+        }
+        Ruby::new(text, self.runs, self.kind)
+    }
+}
+
+/// `<si>`・`<is>` の中の文字と、文字ごとの書式があるか、ふりがな。
+pub(super) fn rich_text<R: io::Read>(
+    x: &mut Xml<R>,
+    out: &mut String,
+) -> io::Result<(bool, Option<RubyXml>)> {
+    let mut reads = RubyXml::default();
+    let mut size = 0;
+    out.clear();
+    let mut rich = false;
+    let mut open = 1usize;
+    let mut take = false;
+    let mut ruby = 0usize;
+    while open > 0 {
+        match x.next()? {
+            Event::Start(t) => {
+                open += 1;
+                match t.name {
+                    "rPh" => {
+                        ruby = open;
+                        if reads.runs.len() <= MAX_READING {
+                            reads.runs.push((
+                                t.num("sb").unwrap_or(u32::MAX),
+                                t.num("eb").unwrap_or(0),
+                                String::new(),
+                            ));
+                        }
+                    }
+                    "phoneticPr" => {
+                        reads.kind = match t.raw("type") {
+                            Some("halfwidthKatakana") => Kind::Half,
+                            Some("Hiragana") => Kind::Hiragana,
+                            Some("noConversion") => Kind::Plain,
+                            _ => Kind::Katakana,
+                        };
+                    }
+                    "rPr" => rich = true,
+                    "t" => take = true,
+                    _ => {}
+                }
+            }
+            Event::End(_) => {
+                if ruby == open {
+                    ruby = 0;
+                }
+                take = false;
+                open -= 1;
+            }
+            Event::Text(_) | Event::Raw(_) if !take => {}
+            Event::Text(t) if ruby == 0 => out.push_str(&unescape(t)),
+            Event::Raw(t) if ruby == 0 => out.push_str(t),
+            // ふりがなは Excel の文字列の上限まで
+            Event::Text(t) => {
+                size += t.len();
+                if let Some(r) = reads.runs.last_mut().filter(|_| size <= MAX_READING) {
+                    r.2.push_str(&unescape(t));
+                }
+            }
+            Event::Raw(t) => {
+                size += t.len();
+                if let Some(r) = reads.runs.last_mut().filter(|_| size <= MAX_READING) {
+                    r.2.push_str(t);
+                }
+            }
+            Event::Eof => break,
+        }
+    }
+    let found = !reads.runs.is_empty() && reads.runs.len() <= MAX_READING;
+    Ok((rich, found.then_some(reads)))
+}
+
+/// 進み（圧縮した大きさで数える）。
+pub(super) struct Meter<'a> {
+    pub(super) progress: Progress<'a>,
+    pub(super) done: u64,
+    pub(super) total: u64,
+}
+
+impl Meter<'_> {
+    pub(super) fn at(&mut self, n: u64) -> io::Result<()> {
+        if (self.progress)((self.done + n).min(self.total), self.total) {
+            Ok(())
+        } else {
+            Err(cancelled())
+        }
+    }
+}
+
+fn strings(zip: &Zip, part: &str, m: &mut Meter<'_>) -> io::Result<Strings> {
+    let mut out = Strings::default();
+    let Some(r) = zip.stream(part)? else {
+        return Ok(out);
+    };
+    let mut x = Xml::new(r);
+    let mut buf = String::new();
+    loop {
+        match x.next()? {
+            Event::Start(t) if t.name == "si" => {
+                let (rich, ruby) = rich_text(&mut x, &mut buf)?;
+                out.push(&buf, rich, ruby)?;
+                if out.ends.len() % 4096 == 0 {
+                    m.at(x.inner().consumed())?;
+                }
+            }
+            Event::Eof => {
+                m.done += zip.packed(part);
+                return Ok(out);
+            }
+            _ => {}
+        }
+    }
+}
+
+struct SheetEntry {
+    name: String,
+    rel: String,
+    hidden: bool,
+}
+
+struct NameEntry {
+    name: String,
+    sheet: Option<usize>,
+    text: String,
+    hidden: bool,
+}
+
+/// ファイルの先頭から、`.xlsx` でないものを見分ける。
+fn sniff(f: &mut File) -> io::Result<()> {
+    let mut head = Vec::new();
+    f.by_ref().take(8).read_to_end(&mut head)?;
+    f.rewind()?;
+    if head.starts_with(&[0xD0, 0xCF, 0x11, 0xE0]) {
+        return Err(invalid(
+            "パスワードの付いた Excel ファイルか、古い形式（.xls）のファイルです。Excel でパスワードを外すか、.xlsx で保存し直してから開いてください",
+        ));
+    }
+    Ok(())
+}
+
+/// `.xlsx`・`.xlsm` を開く。`progress(済んだ量, 全体)` が `false` を返したら中止する。
+pub fn open(ctx: &Context, path: &Path, progress: Progress<'_>) -> io::Result<Loaded> {
+    let mut file = File::open(path)?;
+    sniff(&mut file)?;
+    let zip = Zip::open(file)?;
+    let main = rels(&zip, "")?
+        .into_iter()
+        .find(|r| r.kind == "officeDocument")
+        .map_or_else(|| "xl/workbook.xml".to_owned(), |r| r.target);
+    if main.to_lowercase().ends_with(".bin") {
+        return Err(invalid(
+            "Excel のバイナリ形式（.xlsb）には対応していません。Excel で .xlsx に保存し直してから開いてください",
+        ));
+    }
+    let Some(b) = zip.read(&main, MAX_PART)? else {
+        return Err(invalid(
+            "Excel のブックではありません（ブックの情報が見つかりません）",
+        ));
+    };
+    let links = rels(&zip, &main)?;
+    let part = |kind: &str| {
+        links
+            .iter()
+            .find(|r| r.kind == kind && !r.external)
+            .map(|r| r.target.clone())
+    };
+    let mut lost = Lost::default();
+    let (sheets, names, externals, date1904, full_calc) = workbook(&b, &mut lost)?;
+    let theme = match part("theme").map(|p| zip.read(&p, MAX_PART)).transpose()? {
+        Some(Some(b)) => Theme::read(&b)?,
+        _ => Theme::default(),
+    };
+    let xfs = match part("styles").map(|p| zip.read(&p, MAX_PART)).transpose()? {
+        Some(Some(b)) => styles::read(&b, &theme)?,
+        _ => Xfs::default(),
+    };
+    // シートの部品
+    let mut parts = Vec::new();
+    for s in sheets {
+        let rel = links.iter().find(|r| r.id == s.rel);
+        match rel {
+            Some(r) if r.kind == "worksheet" && zip.has(&r.target) => {
+                parts.push((s, Some(r.target.clone())));
+            }
+            Some(r) if r.kind == "worksheet" => {
+                return Err(invalid(format!(
+                    "ファイルが壊れています（シート「{}」の中身がありません）",
+                    s.name
+                )));
+            }
+            Some(r) => {
+                lost.add(match r.kind.as_str() {
+                    "chartsheet" => "グラフだけのシート",
+                    _ => "マクロ・ダイアログのシート",
+                });
+                parts.push((s, None));
+            }
+            None => {
+                return Err(invalid(format!(
+                    "ファイルが壊れています（シート「{}」への関連がありません）",
+                    s.name
+                )));
+            }
+        }
+    }
+    for r in &links {
+        match r.kind.as_str() {
+            "pivotCacheDefinition" => lost.add("ピボットテーブル"),
+            "connections" => lost.add("外部データの接続"),
+            "customXml" | "powerPivotData" => {}
+            _ => {}
+        }
+    }
+    let macros = links.iter().any(|r| r.kind == "vbaProject");
+    if macros {
+        lost.add("マクロ");
+    }
+    let strings_part = part("sharedStrings");
+    let total = parts
+        .iter()
+        .filter_map(|(_, p)| p.as_deref())
+        .chain(strings_part.as_deref())
+        .map(|p| zip.packed(p))
+        .sum::<u64>()
+        .max(1);
+    let mut meter = Meter {
+        progress,
+        done: 0,
+        total,
+    };
+    meter.at(0)?;
+    let strings = match &strings_part {
+        Some(p) => strings(&zip, p, &mut meter)?,
+        None => Strings::default(),
+    };
+    // ほかのブックの値（式の中の番号は、ブックに書かれた順）
+    let mut books = Vec::new();
+    let mut left = parts::LINK_CELLS;
+    for id in externals {
+        let rel = links
+            .iter()
+            .find(|r| r.id == id && r.kind == "externalLink" && !r.external);
+        books.push(match rel {
+            Some(r) => parts::link(&zip, &r.target, &books, &mut left, &mut lost)?,
+            None => Link::default(),
+        });
+    }
+    // 名前の番号は、読めないシートも数えた番号
+    let mut map = Vec::new();
+    let mut book = Workbook {
+        sheets: Vec::new(),
+        date_system: if date1904 {
+            DateSystem::D1904
+        } else {
+            DateSystem::D1900
+        },
+        names: Arc::default(),
+        links: Arc::new(books),
+        file: None,
+    };
+    let mut kept_parts = Vec::new();
+    for (s, p) in parts {
+        map.push(p.is_some().then_some(book.sheets.len()));
+        if let Some(p) = p {
+            if s.hidden {
+                lost.add("非表示のシート（表示されます）");
+            }
+            book.sheets.push(Sheet::new(&s.name));
+            kept_parts.push(p);
+        }
+    }
+    if book.sheets.is_empty() {
+        return Err(invalid("開けるシートがありません"));
+    }
+    add_names(&mut book, names, &map, &mut lost);
+    let mut sheet_rels = Vec::new();
+    for (i, p) in kept_parts.iter().enumerate() {
+        let rels = rels(&zip, p)?;
+        for r in rels.iter().filter(|r| r.kind == "table" && !r.external) {
+            let def = match zip.read(&r.target, MAX_PART)? {
+                Some(b) => parts::table(&b, &mut lost)?,
+                None => None,
+            };
+            match def {
+                Some(mut d) if find_table(&book, &d.table.name).is_none() => {
+                    for f in d.info.iter_mut().filter_map(|c| c.formula.as_mut()) {
+                        *f = Formula::from_expr(localize((*f.expr).clone(), &book.links));
+                    }
+                    Arc::make_mut(&mut book.sheets[i].tables).push(d);
+                }
+                _ => lost.add("テーブルの一部（値と書式は残ります）"),
+            }
+        }
+        sheet_rels.push(rels);
+    }
+    let mut used = vec![false; xfs.list.len()];
+    let mut kept = 0;
+    let mut stale = full_calc;
+    let mut drawings = Vec::new();
+    for (i, p) in kept_parts.iter().enumerate() {
+        let r = zip
+            .stream(p)?
+            .ok_or_else(|| invalid("シートがありません"))?;
+        let mut out = sheet::read(
+            sheet::Input {
+                ctx,
+                book: &book,
+                index: i,
+                strings: &strings,
+                xfs: &xfs,
+                used: &mut used,
+                lost: &mut lost,
+            },
+            r,
+            &mut meter,
+        )?;
+        meter.done += zip.packed(p);
+        meter.at(0)?;
+        kept += out.kept;
+        stale |= out.stale;
+        for r in std::mem::take(&mut sheet_rels[i]) {
+            match r.kind.as_str() {
+                "drawing" if out.drawing.as_deref() == Some(r.id.as_str()) => {
+                    drawings.push((i, r.target));
+                }
+                "comments" | "threadedComment" => lost.add("コメント・メモ"),
+                "pivotTable" => lost.add("ピボットテーブル"),
+                _ => {}
+            }
+        }
+        out.sheet.names = book.sheets[i].names.clone();
+        out.sheet.tables = book.sheets[i].tables.clone();
+        book.sheets[i] = out.sheet;
+    }
+    for (i, target) in drawings {
+        let charts = draw::read(&zip, &target, i, &book, &theme, &mut lost)?;
+        book.sheets[i].charts = Arc::new(charts);
+    }
+    xfs.lost(&used, &mut lost);
+    crate::tables::sync(&mut book, ctx)?;
+    if stale {
+        for s in &mut book.sheets {
+            s.formulas.touch_all();
+        }
+    }
+    let volatile = book.sheets.iter().any(|s| {
+        s.formulas
+            .cells
+            .values()
+            .chain(s.formulas.shared.iter().map(|x| &x.formula))
+            .any(|f| f.kept.is_none() && yy_formula::is_volatile(&f.expr))
+    });
+    if stale || volatile {
+        crate::formula::recalc(&mut book, ctx);
+    }
+    Ok(Loaded {
+        book,
+        lost: lost.texts(),
+        kept,
+        macros,
+    })
+}
+
+type BookInfo = (Vec<SheetEntry>, Vec<NameEntry>, Vec<String>, bool, bool);
+
+/// 式の中のほかのブックの番号（`[1]Sheet1!A1`）を名前（`[Book2.xlsx]Sheet1!A1`）にする。`[0]` はこの
+/// ブック。
+pub(super) fn localize(e: Expr, links: &[Link]) -> Expr {
+    crate::links::rename_books(&e, &|_| false, &|n| match n.parse::<usize>().ok()? {
+        0 => Some(None),
+        i => links
+            .get(i - 1)
+            .filter(|l| !l.name.is_empty())
+            .map(|l| Some(l.name.clone())),
+    })
+}
+
+/// `workbook.xml` を読む（シート・名前・1904 年から数えるか・開くときに計算し直すか）。
+fn workbook(b: &[u8], lost: &mut Lost) -> io::Result<BookInfo> {
+    let mut sheets: Vec<SheetEntry> = Vec::new();
+    let mut names = Vec::new();
+    let mut links = Vec::new();
+    let mut date1904 = false;
+    let mut full = false;
+    let mut x = Xml::new(b);
+    let mut top = false;
+    loop {
+        match x.next()? {
+            Event::Start(t) => match t.name {
+                "workbook" => top = true,
+                "workbookPr" => date1904 = t.flag("date1904").unwrap_or(false),
+                "calcPr" => {
+                    full = t.flag("fullCalcOnLoad").unwrap_or(false);
+                    if t.flag("iterate") == Some(true) {
+                        lost.add("反復計算の設定");
+                    }
+                }
+                "workbookProtection" => lost.add("ブックの保護"),
+                "sheet" => {
+                    let name = t.attr("name").unwrap_or_default().into_owned();
+                    if name.is_empty() || sheets.len() >= MAX_SHEETS {
+                        return Err(invalid("ファイルが壊れています（シートの一覧）"));
+                    }
+                    sheets.push(SheetEntry {
+                        name,
+                        rel: t.rel("id").unwrap_or_default().into_owned(),
+                        hidden: t.raw("state").is_some_and(|s| s != "visible"),
+                    });
+                }
+                "externalReference" if links.len() < parts::MAX_LINKS => {
+                    links.push(t.rel("id").unwrap_or_default().into_owned());
+                }
+                "definedName" => {
+                    let mut n = NameEntry {
+                        name: t.attr("name").unwrap_or_default().into_owned(),
+                        sheet: t.num("localSheetId"),
+                        text: String::new(),
+                        hidden: t.flag("hidden").unwrap_or(false),
+                    };
+                    let skip =
+                        t.flag("function") == Some(true) || t.flag("vbProcedure") == Some(true);
+                    n.text = x.text()?;
+                    if names.len() < MAX_NAMES && !skip {
+                        names.push(n);
+                    }
+                }
+                "AlternateContent" | "extLst" => x.skip()?,
+                _ => {}
+            },
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    if !top {
+        return Err(invalid("Excel のブックではありません"));
+    }
+    Ok((sheets, names, links, date1904, full))
+}
+
+fn add_names(book: &mut Workbook, names: Vec<NameEntry>, map: &[Option<usize>], lost: &mut Lost) {
+    let mut global = Vec::new();
+    let mut local: Vec<Vec<Name>> = vec![Vec::new(); book.sheets.len()];
+    for n in names {
+        // 印刷範囲・フィルターなど、Excel が決めた名前
+        if let Some(k) = n.name.strip_prefix("_xlnm.") {
+            match k {
+                "Print_Area" | "Print_Titles" => lost.add("印刷の設定"),
+                "_FilterDatabase" => {}
+                _ => lost.add("定義された名前の一部"),
+            }
+            continue;
+        }
+        let v = Name {
+            name: n.name.as_str().into(),
+            formula: Formula::from_expr(localize(yy_formula::parse_file(&n.text), &book.links)),
+            hidden: n.hidden,
+        };
+        match n.sheet {
+            None => global.push(v),
+            Some(i) => match map.get(i).copied().flatten() {
+                Some(i) => local[i].push(v),
+                None => lost.add("定義された名前の一部"),
+            },
+        }
+    }
+    book.names = Arc::new(global);
+    for (s, l) in book.sheets.iter_mut().zip(local) {
+        s.names = Arc::new(l);
+    }
+}
