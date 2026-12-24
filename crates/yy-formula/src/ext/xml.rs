@@ -478,7 +478,10 @@ enum Path {
 struct Parser {
     t: Vec<Token>,
     i: usize,
+    /// 読んでいる式の入れ子
     depth: usize,
+    /// 今の式で、ここまでに読んだ部分の木の高さ
+    height: usize,
 }
 
 const ANY: Step = Step {
@@ -510,13 +513,13 @@ impl Parser {
     }
 
     /// 演算子の強さの順（弱いものから）。
-    fn operator(&self, level: usize) -> Option<Op> {
+    fn operator(&self) -> Option<(Op, usize)> {
         let name = match self.peek()? {
             Token::Name(n) => n.as_str(),
             Token::Sign(s) => s,
             _ => return None,
         };
-        let (op, at) = match name {
+        Some(match name {
             "or" => (Op::Or, 0),
             "and" => (Op::And, 1),
             "=" => (Op::Eq, 2),
@@ -532,42 +535,40 @@ impl Parser {
             "mod" => (Op::Mod, 5),
             "|" => (Op::Union, 7),
             _ => return None,
-        };
-        (at == level).then_some(op)
+        })
     }
 
+    /// 強さが `level` 以上の演算子でつながる式。
+    ///
+    /// 入れ子 1 つにつき 1 段だけ呼び出し、計算と破棄で再帰する木の高さも抑える
+    /// （どちらもスタックを使い切らないため）。
     fn expr(&mut self, level: usize) -> P<Path> {
         self.depth += 1;
-        if self.depth > 8 * MAX_DEPTH {
+        if self.depth > MAX_DEPTH {
             return Err(Bad);
         }
-        let r = match level {
-            // 単項の `-` は `|` より弱い
-            6 => {
-                if self.eat("-") {
-                    Path::Neg(Box::new(self.expr(6)?))
-                } else {
-                    self.expr(7)?
-                }
-            }
-            8 => self.path()?,
-            _ => {
-                let mut l = self.expr(level + 1)?;
-                let mut count = 0;
-                while let Some(op) = self.operator(level) {
-                    self.i += 1;
-                    count += 1;
-                    if count > 2 * MAX_DEPTH {
-                        return Err(Bad);
-                    }
-                    let r = self.expr(level + 1)?;
-                    l = Path::Bin(op, Box::new(l), Box::new(r));
-                }
-                l
-            }
+        let outer = std::mem::take(&mut self.height);
+        // 単項の `-` は `|` より弱い
+        let mut l = if level <= 6 && self.eat("-") {
+            Path::Neg(Box::new(self.expr(6)?))
+        } else {
+            self.path()?
         };
+        while let Some((op, at)) = self.operator()
+            && at >= level
+        {
+            self.i += 1;
+            let left = std::mem::take(&mut self.height);
+            let r = self.expr(at + 1)?;
+            self.height = left.max(self.height) + 1;
+            if self.height > 2 * MAX_DEPTH {
+                return Err(Bad);
+            }
+            l = Path::Bin(op, Box::new(l), Box::new(r));
+        }
+        self.height = outer.max(self.height + 1);
         self.depth -= 1;
-        Ok(r)
+        Ok(l)
     }
 
     fn filters(&mut self) -> P<Vec<Path>> {
@@ -1180,6 +1181,7 @@ fn select(xml: &str, path: &str) -> P<(Doc, Vec<usize>)> {
         t: tokens(path)?,
         i: 0,
         depth: 0,
+        height: 0,
     };
     let e = p.expr(0)?;
     if p.i < p.t.len() {
@@ -1245,7 +1247,38 @@ mod tests {
         assert!(select(&"<a>".repeat(10_000), "//a").is_err());
         assert!(select("<a>1</a>", &"(".repeat(30_000)).is_err());
         assert!(select("<a>1</a>", &"-".repeat(30_000)).is_err());
+        assert!(select("<a>1</a>", &"a[".repeat(30_000)).is_err());
+        assert!(select("<a>1</a>", &format!("1{}", "+1".repeat(30_000))).is_err());
+        // 長い連結を、かっこで重ねたもの
+        let tall = |n: usize, m: usize| {
+            let chain = format!("{})", "+1".repeat(m));
+            format!("//a[{}1{}>0]", "(".repeat(n), chain.repeat(n))
+        };
+        assert!(select("<a>1</a>", &tall(100, 200)).is_err());
+        assert!(select("<a>1</a>", &tall(100, 1)).is_ok());
+        assert!(select("<a>1</a>", &tall(1, 240)).is_ok());
         let deep = format!("<a>{}</a>", "<b/>".repeat(5_000));
         assert!(select(&deep, "//*[//*[//*[//*]]]").is_err());
+    }
+
+    #[test]
+    fn operators_bind_like_xpath() {
+        let doc = "<a><b>2</b><c>3</c></a>";
+        for p in [
+            "1+2*3=7",
+            "(1+2)*3=9",
+            "10-3-2=5",
+            "-1+2=1",
+            "2*-3=-6",
+            "--2=2",
+            "-b|c=-2",
+            "1=1 or 1=1 and 1=2",
+            "1<2=true()",
+            "7 mod 4 div 2=1.5",
+        ] {
+            assert!(select(doc, &format!("/a[{p}]")).is_ok(), "{p}");
+            assert!(select(doc, &format!("/a[not({p})]")).is_err(), "{p}");
+        }
+        assert!(select(doc, "/a[b|-c]").is_err());
     }
 }
