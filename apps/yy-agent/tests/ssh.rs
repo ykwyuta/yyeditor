@@ -1302,6 +1302,33 @@ fn free_port() -> u16 {
         .port()
 }
 
+/// 何も待ち受けていないポート。空きポートとして割り当てられることのない番号なので、
+/// 同時に動くほかの試験や、この試験自身の待ち受けと重ならない。
+const CLOSED_PORT: u16 = 1;
+
+/// 空いている手元のポートで転送を始める。調べてから待ち受けるまでに、同時に動くほかの試験に
+/// 取られたときは、別のポートでやり直す。
+fn forward_on_free_port(
+    t: &dyn yy_remote::Transport,
+    kind: char,
+    target: &str,
+    note: &yy_remote::ForwardNote,
+) -> yy_remote::ActiveForward {
+    for _ in 0..20 {
+        let port = free_port();
+        let f = yy_remote::Forward::parse_option(kind, &format!("{port}{target}")).unwrap();
+        match t.forward(&f, note.clone()) {
+            Ok(active) => {
+                assert_eq!(active.port, port);
+                return active;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {}
+            Err(e) => panic!("{e}"),
+        }
+    }
+    panic!("空いているポートがありません");
+}
+
 /// `stream` に 1 行送って、返ってきた 1 行を返す。
 fn round_trip(stream: &mut std::net::TcpStream, text: &str) -> String {
     stream
@@ -1335,14 +1362,8 @@ fn forwards_ports_and_reports_failures() {
     let echo = echo_server();
 
     // -L: 手元のポート → 接続先から転送先へ
-    let lport = free_port();
-    let l = t
-        .forward(
-            &Forward::parse_option('L', &format!("{lport}:127.0.0.1:{echo}")).unwrap(),
-            note.clone(),
-        )
-        .unwrap();
-    assert_eq!(l.port, lport);
+    let l = forward_on_free_port(t.as_ref(), 'L', &format!(":127.0.0.1:{echo}"), &note);
+    let lport = l.port;
     assert!(
         l.description
             .contains(&format!("-L {lport}:127.0.0.1:{echo}")),
@@ -1370,13 +1391,7 @@ fn forwards_ports_and_reports_failures() {
     assert!(!t.is_closed());
 
     // 転送先に接続できない: 手元の接続は閉じ、出来事を知らせる
-    let closed = free_port();
-    let bad = t
-        .forward(
-            &Forward::parse_option('L', &format!("{}:127.0.0.1:{closed}", free_port())).unwrap(),
-            note.clone(),
-        )
-        .unwrap();
+    let bad = forward_on_free_port(t.as_ref(), 'L', &format!(":127.0.0.1:{CLOSED_PORT}"), &note);
     let mut s2 = std::net::TcpStream::connect(("127.0.0.1", bad.port)).unwrap();
     s2.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     let mut buf = [0u8; 1];
@@ -1397,13 +1412,7 @@ fn forwards_ports_and_reports_failures() {
     }
 
     // -D: SOCKS5（ホスト名）と SOCKS4a
-    let dport = free_port();
-    let d = t
-        .forward(
-            &Forward::parse_option('D', &dport.to_string()).unwrap(),
-            note.clone(),
-        )
-        .unwrap();
+    let d = forward_on_free_port(t.as_ref(), 'D', "", &note);
     let mut s = std::net::TcpStream::connect(("127.0.0.1", d.port)).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     s.write_all(&[5, 1, 0]).unwrap();
@@ -1450,10 +1459,17 @@ fn forwards_ports_and_reports_failures() {
         .unwrap_err();
     assert!(e.to_string().contains("接続先が断りました"), "{e}");
 
-    // 止めたら待ち受けない
+    // 止めたら待ち受けない。待ち受けを閉じるのは通信用のスレッドで、同時に動くほかの試験の
+    // 転送と共有しているため、混んでいると遅れる
     drop(l);
-    std::thread::sleep(Duration::from_millis(200));
-    assert!(std::net::TcpStream::connect(("127.0.0.1", lport)).is_err());
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::net::TcpStream::connect(("127.0.0.1", lport)).is_ok() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "止めた後も {lport} で待ち受けています"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
     // 接続はそのまま使える
     assert!(!t.is_closed());
     let out = yy_remote::run(t.as_ref(), b"echo ok", b"").unwrap();
@@ -1467,6 +1483,6 @@ fn forwards_ports_and_reports_failures() {
     let mut line = String::new();
     std::io::BufRead::read_line(&mut std::io::BufReader::new(r), &mut line).unwrap();
     assert_eq!(line.trim_end(), "echo: relay");
-    let e = t.direct_tcpip("127.0.0.1", free_port()).err().unwrap();
+    let e = t.direct_tcpip("127.0.0.1", CLOSED_PORT).err().unwrap();
     assert!(e.to_string().contains("接続できませんでした"), "{e}");
 }
