@@ -931,20 +931,22 @@ fn label_value(text: &str, markdown: bool, wrap: bool) -> (String, u8) {
 /// アイコンを、名前の欄を空けた位置に置いた SVG（反転も含める）。
 fn icon_svg(n: &Node, a: &Asset) -> String {
     let (w, h) = (n.rect.w, n.rect.h);
-    let image = label::icon_image_rect(n);
-    let encoded = STANDARD.encode(crate::tint::icon_svg(n, a).as_bytes());
+    let mut rect = label::icon_image_rect(n);
+    rect.x -= n.rect.x;
+    rect.y -= n.rect.y;
+    let image = render::icon_image(n, a, rect);
+    let label = n.text.position.index();
+    let tint = n.icon_color.map_or_else(String::new, |tint| {
+        format!(" data-yy-icon-tint=\"{}\"", color(tint))
+    });
     format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\" preserveAspectRatio=\"none\"><g transform=\"translate({} {}) scale({} {}) translate({} {})\"><image x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" preserveAspectRatio=\"xMidYMid meet\" href=\"data:image/svg+xml;base64,{encoded}\" xlink:href=\"data:image/svg+xml;base64,{encoded}\"/></g></svg>",
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\" preserveAspectRatio=\"none\" data-yy-icon-label=\"{label}\"{tint}><g transform=\"translate({} {}) scale({} {}) translate({} {})\">{image}</g></svg>",
         w / 2.,
         h / 2.,
         if n.flip_h { -1 } else { 1 },
         if n.flip_v { -1 } else { 1 },
         -w / 2.,
         -h / 2.,
-        image.x - n.rect.x,
-        image.y - n.rect.y,
-        image.w,
-        image.h,
     )
 }
 

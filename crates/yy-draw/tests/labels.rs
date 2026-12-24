@@ -281,7 +281,9 @@ fn label_of_a_straight_line_is_centered() {
         Endpoint::Free(p(400., 100.)),
         false,
     );
-    let renderer = Renderer::new(None);
+    let renderer = Renderer::new(Some(include_bytes!(
+        "../../yy-win/fonts/UDEVGothic-Regular.ttf"
+    )));
     let draw = |d: &Document| {
         let mut o = Export::document(d);
         o.background = Some(0xffffff);
@@ -306,7 +308,8 @@ fn label_of_a_straight_line_is_centered() {
         .filter(|(_, (a, b))| a != b)
         .map(|(i, _)| i % width)
         .collect();
-    let (min, max) = (xs.iter().min().unwrap(), xs.iter().max().unwrap());
+    let min = xs.iter().min().expect("the Japanese label must be visible");
+    let max = xs.iter().max().unwrap();
     let center = (min + max) as f64 / 2. * 500. / width as f64;
     assert!((center - 200.).abs() < 3., "{center}");
     let xml = drawio::export(&d, None).unwrap();

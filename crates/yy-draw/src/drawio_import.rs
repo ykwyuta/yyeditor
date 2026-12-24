@@ -1044,6 +1044,7 @@ impl Importer<'_> {
         let mut outline = None;
         let mut asset = None;
         let mut icon_label = None;
+        let mut icon_color = None;
         let mut picture = String::new();
         let mut shape = match &look {
             Look::Shape(shape) => *shape,
@@ -1090,6 +1091,7 @@ impl Importer<'_> {
                 flip_v ^= icon.flip_v;
                 icon_label = Some(icon.label);
                 if asset.is_some() {
+                    icon_color = icon.color;
                     Shape::Icon
                 } else {
                     Shape::Rectangle
@@ -1242,7 +1244,7 @@ impl Importer<'_> {
                 markdown,
                 ..Default::default()
             },
-            icon_color: None,
+            icon_color,
             layer,
             style: look_style.into(),
         };
@@ -2901,6 +2903,7 @@ struct ExportedIcon {
     flip_h: bool,
     flip_v: bool,
     label: LabelPosition,
+    color: Option<u32>,
 }
 /// `drawio::export` がアイコンに使う、位置と反転を付けた入れ子の SVG を調べる。
 fn exported_icon(uri: &str) -> Option<ExportedIcon> {
@@ -2917,14 +2920,40 @@ fn exported_icon(uri: &str) -> Option<ExportedIcon> {
         children.next().is_none().then_some(first)
     };
     let group = xml.get_node(only(root)?)?;
-    let image = xml.get_node(only(group)?)?;
-    if !group.has_tag_name(("http://www.w3.org/2000/svg", "g"))
-        || !image.has_tag_name(("http://www.w3.org/2000/svg", "image"))
-    {
+    let svg = "http://www.w3.org/2000/svg";
+    if !group.has_tag_name((svg, "g")) {
+        return None;
+    }
+    let tint = root
+        .attribute("data-yy-icon-tint")
+        .and_then(color)
+        .flatten();
+    let image = if let Some(node) = only(group) {
+        xml.get_node(node)?
+    } else {
+        // Direct bitmap export puts the color filter beside the filtered image.
+        tint?;
+        let mut children = group.children().filter(|n| n.is_element());
+        let defs = children.next()?;
+        let filtered = children.next()?;
+        if !defs.has_tag_name((svg, "defs"))
+            || !filtered.has_tag_name((svg, "g"))
+            || !filtered
+                .attribute("filter")?
+                .starts_with("url(#yy-icon-tint-")
+            || children.next().is_some()
+        {
+            return None;
+        }
+        xml.get_node(only(filtered)?)?
+    };
+    if !image.has_tag_name((svg, "image")) {
         return None;
     }
     let href = image.attribute("href")?;
-    if !href.starts_with("data:image/svg+xml;base64,") {
+    let bitmap =
+        href.starts_with("data:image/png;base64,") || href.starts_with("data:image/jpeg;base64,");
+    if !bitmap && !href.starts_with("data:image/svg+xml;base64,") {
         return None;
     }
     let transform = group.attribute("transform")?;
@@ -2933,17 +2962,23 @@ fn exported_icon(uri: &str) -> Option<ExportedIcon> {
     let get = |n: roxmltree::Node, k: &str| n.attribute(k)?.parse::<f64>().ok();
     let (y, h) = (get(image, "y")?, get(image, "height")?);
     let full = get(root, "height")?;
-    Some(ExportedIcon {
-        href: href.to_owned(),
-        flip_h: sx.starts_with('-'),
-        flip_v: sy.starts_with('-'),
-        label: if y > 1e-3 {
+    let label = root
+        .attribute("data-yy-icon-label")
+        .and_then(|value| value.parse().ok())
+        .and_then(LabelPosition::from_index)
+        .unwrap_or(if y > 1e-3 {
             LabelPosition::Top
         } else if h < full - 1e-3 {
             LabelPosition::Auto
         } else {
             LabelPosition::Center
-        },
+        });
+    Some(ExportedIcon {
+        href: href.to_owned(),
+        flip_h: sx.starts_with('-'),
+        flip_v: sy.starts_with('-'),
+        label,
+        color: tint.filter(|_| bitmap),
     })
 }
 

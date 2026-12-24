@@ -43,3 +43,9 @@ Rebuild with `python tools/business-icons/generate.py` and
 `python tools/friendly-icons/generate.py`; the categorized inventories and
 search terms are in `docs/user/yydraw-business-icons.md` and
 `docs/user/yydraw-friendly-icons.md`.
+
+## Original drawing objects
+
+The artwork in `objects/` is original yydraw artwork. The analog wall clock is
+an SVG, and the other artwork uses generated images prepared as transparent PNGs.
+The repository's GPL-3.0-or-later terms apply to these bundled assets.
