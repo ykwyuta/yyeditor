@@ -41,14 +41,29 @@ cargo run -p yy-draw --example sample -- target/yydraw-sample
   最多の色を選んだ色に、ほかは色相を揃えて彩度の比と明度の差を保ちます。対象がなければ明度 0.9 未満の色（線画）、
   色の値が一つもなければ `feColorMatrix` で明るさに応じて塗り直します。素材そのものは変えず、描画・`raster_flat_icons`
   （素材 ID と色ごとにキャッシュ）・draw.io の書き出しで `tint::icon_svg` を使います。
-- PNG から取り込んだ素材は SVG の中に PNG を入れた形です。usvg は入れ子の SVG の中の画像を読まないため、
-  PNG・JPEG 1 枚だけの素材は `render::bitmap` で取り出し、画像を直接描きます。
-  アイコンの色を変えた PNG の素材と、図形と画像が混ざった SVG の中の画像は、文書の描画には現れません。
+- PNG や JPEG から取り込んだ素材は SVG の中に画像を入れた形で保存します。画像1枚だけを含む素材は、文書の描画と
+  SVG・draw.ioへの書き出しで画像を直接参照します。色替えは同じ明度ベースのフィルターを画像に適用します。
+  draw.io への書き出しでは、ラベル位置と単体画像の色替えを埋め込みSVGの属性に記録し、読み戻し時に復元します。
+  複数の図形と画像が混ざったSVGの内部画像には、入れ子のSVGを扱うレンダラーの制約が残ります。
 - `render::fragments` は図形の後に接続線を並べ、線を図形の上に描きます（`raster_flat_icons` も同じ順）。
 - `editing::segment_handles` は経路の各区間（16 DIP 以上）の中点、`editing::drag_segment` は区間を動かした途中点を返します。
   直交線は区間を垂直方向へ平行移動し、端の区間は図形から出る 16 DIP を残して段差を作ります。直線は区間に折れ点を足します。
 - プロパティのボタンの番号は、色が 73～75（塗り・線・文字）、Markdown の切り替えが 140 です。以前の色ボタン（40・41）は
   「表示・接続」の矢印切り替えと重なり、メニューから色の画面が開いていました。
+
+## 作図オブジェクトの追加
+
+画像生成で透過シートを作るときは、同じ寸法のセルと各セル内の透明な余白を指定します。原本を `yyassets` に登録し、作業ツリーに置いたシートのコピーから、行優先の順で個別PNGを作ります。PythonのPillowが必要です。
+
+```powershell
+python tools/object-icons/crop.py target/venues-sheet.png target/venues-objects 3 3 restaurant-table examination-couch school-desk office-desks roller-conveyor greengrocer grapes carrot cow
+```
+
+既存の出力ファイルがある場合は別の出力先を指定します。セル端にかかる画像はシートの配置を見直し、出力前に余白と透明部分を確認します。採用した384 px四方の透過PNGを `crates/yy-draw/assets/objects/` に置き、`crates/yy-draw/src/object_catalog.rs` にカテゴリ・名前・検索語を登録します。
+
+透明なすき間が等間隔からずれた場合は、`--column-cuts`・`--row-cuts` に内側の境界の画素座標を左から右、上から下の順に渡せます。
+
+透明部分に薄い市松模様が残ったシートは、輪郭の外に残った画素を `--clean-alpha` で取り除けます。半透明の表現を含む素材は、処理後にその表現と輪郭が残っているか確認します。
 
 ## レイヤー・グループの編集・曲線（内部仕様）
 

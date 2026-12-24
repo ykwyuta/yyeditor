@@ -6,9 +6,11 @@ use yy_draw::{
     *,
 };
 
+const FONT: &[u8] = include_bytes!("../../yy-win/fonts/UDEVGothic-Regular.ttf");
+
 fn renderer() -> &'static Renderer {
     static R: OnceLock<Renderer> = OnceLock::new();
-    R.get_or_init(|| Renderer::new(None))
+    R.get_or_init(|| Renderer::new(Some(FONT)))
 }
 fn p(x: f64, y: f64) -> Point {
     Point::new(x, y)
@@ -215,7 +217,7 @@ fn every_style_changes_the_picture() {
         edit(&mut d);
         assert!(image(&d).data() != before.data(), "{name}");
         // 画面の描画（変わった範囲だけを描き直す）も、全体を描いた画像と同じ
-        let again = Renderer::new(None);
+        let again = Renderer::new(Some(FONT));
         let view = Export {
             bounds: rect(0., 0., 400., 300.),
             background: None,

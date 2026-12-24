@@ -2,6 +2,9 @@
 use crate::*;
 use std::{io::Read, sync::OnceLock};
 
+#[path = "object_catalog.rs"]
+mod objects;
+
 #[derive(Deserialize)]
 pub struct Entry {
     pub vendor: String,
@@ -43,6 +46,7 @@ pub fn all() -> &'static [Entry] {
             serde_json::from_str::<Vec<Entry>>(include_str!("../assets/friendly-icons.json"))
                 .expect("bundled friendly illustration catalog JSON"),
         );
+        entries.extend(objects::entries());
         entries
     })
 }
