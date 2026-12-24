@@ -939,14 +939,20 @@ impl Renderer {
     }
     fn layers(&self, doc: &Document) -> Result<Vec<Piece>> {
         let parts = fragments(doc, Some(&mut self.memo.lock().unwrap()));
-        let mut missing: Vec<&String> = {
+        // 解析中にほかの描画がキャッシュを整理しても使えるよう、既存の断片を保持する。
+        let known: Vec<Option<Arc<usvg::Tree>>> = {
             let cache = self.parts.lock().unwrap();
             parts
                 .iter()
-                .map(|p| &p.svg)
-                .filter(|p| !cache.trees.contains_key(*p))
+                .map(|p| cache.trees.get(&p.svg).map(|(tree, _)| tree.clone()))
                 .collect()
         };
+        let mut missing: Vec<&String> = parts
+            .iter()
+            .zip(&known)
+            .filter(|(_, tree)| tree.is_none())
+            .map(|(p, _)| &p.svg)
+            .collect();
         missing.sort_unstable();
         missing.dedup();
         let options = self.options();
@@ -968,11 +974,22 @@ impl Renderer {
         }
         let layers = parts
             .iter()
-            .map(|p| {
-                let entry = cache.trees.get_mut(&p.svg).expect("parsed fragment");
-                entry.1 = clock;
+            .zip(known)
+            .map(|(p, known)| {
+                let tree = match cache.trees.get_mut(&p.svg) {
+                    Some(entry) => {
+                        entry.1 = clock;
+                        entry.0.clone()
+                    }
+                    None => {
+                        let tree =
+                            known.expect("missing fragments were parsed under the same lock");
+                        cache.trees.insert(p.svg.clone(), (tree.clone(), clock));
+                        tree
+                    }
+                };
                 Piece {
-                    tree: entry.0.clone(),
+                    tree,
                     offset: p.offset,
                 }
             })
