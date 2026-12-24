@@ -20,7 +20,7 @@ pub const OWN: u16 = 91;
 const FOLD_AT: f64 = 3.;
 const FOLD_SIZE: f64 = 13.;
 /// レイヤーの一覧の高さ（パレットの下に置く）。
-pub const PANEL: i32 = 196;
+pub const PANEL: i32 = 170 + chrome::STATUS;
 
 /// グループの編集中の状態。
 pub struct Editing {
@@ -66,13 +66,13 @@ impl Tab {
             _ => Endpoint::Free(self.doc.endpoint(e)),
         }
     }
-    /// 線の端 `e` が図形につながらないとき、`p` の近くの線の途中につなぐ。`own` は端を動かす線。
-    pub(super) fn onto_line(&self, e: Endpoint, p: Point, own: Option<Id>) -> Endpoint {
+    /// 線の端 `e` が図形につながらないとき、`p` の近くの線の途中につなぐ。
+    pub(super) fn onto_line(&self, e: Endpoint, p: Point) -> Endpoint {
         if !matches!(e, Endpoint::Free(_)) {
             return e;
         }
         let tolerance = 6. / self.zoom;
-        (self.doc.attach_line(p, tolerance, own, self.allowed())).unwrap_or(e)
+        (self.doc.attach_line(p, tolerance, None, self.allowed())).unwrap_or(e)
     }
     /// 折りたたみのつまみ: 容器のグループと、左上の点。
     pub(super) fn folds(&self) -> Vec<(Id, Rect)> {
@@ -144,7 +144,7 @@ impl App {
                         | LVS_NOCOLUMNHEADER
                         | LVS_EDITLABELS,
                 ),
-            (6, -PANEL + 18, 248, 140),
+            (6, -PANEL + 20, 248, 114),
         )?;
         unsafe {
             SendMessageW(
@@ -184,7 +184,13 @@ impl App {
                 3 => (134, 34),
                 _ => (170, 84),
             };
-            self.control(w!("BUTTON"), text, id, WS_TABSTOP, (x, -34, w, 28))?;
+            self.control(
+                w!("BUTTON"),
+                text,
+                id,
+                WS_TABSTOP,
+                (x, -chrome::STATUS - 32, w, 27),
+            )?;
         }
         Ok(())
     }

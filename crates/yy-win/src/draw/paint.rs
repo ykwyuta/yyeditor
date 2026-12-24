@@ -33,7 +33,13 @@ pub struct View<'a> {
     pub origin_label: String,
     /// ドラッグ中に指す位置の近くへ出す寸法などの表示（画面座標）。
     pub badge: Option<(Point, String)>,
+    /// 配置ガイドの線（画面座標）。
+    pub lines: Vec<(Point, Point)>,
+    /// 等しい間隔・同じ大きさの両矢印と、その長さ。
+    pub spans: Vec<(Point, Point, String)>,
 }
+/// 配置ガイドの色
+const GUIDE: u32 = 0xe0592a;
 pub struct Stroke {
     pub points: Vec<Point>,
     pub color: u32,
@@ -52,10 +58,14 @@ pub struct Painter {
     base: Option<(String, ID2D1Bitmap)>,
     sprite: Option<(String, ID2D1Bitmap)>,
     text: IDWriteTextFormat,
+    dashed: ID2D1StrokeStyle,
+    scale: f32,
     target_size: (u32, u32),
 }
 impl Painter {
-    pub fn new() -> Result<Self> {
+    /// `scale` は 96 DPI に対する画面の倍率（文字と線の大きさに使う）。
+    pub fn new(scale: f64) -> Result<Self> {
+        let scale = scale as f32;
         unsafe {
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let fonts = crate::font::collection(&dwrite).ok();
@@ -65,15 +75,26 @@ impl Painter {
                 DWRITE_FONT_WEIGHT_NORMAL,
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,
-                12.,
+                12. * scale,
                 w!("ja-jp"),
             )?;
+            let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let dashed = factory.CreateStrokeStyle(
+                &D2D1_STROKE_STYLE_PROPERTIES {
+                    dashStyle: D2D1_DASH_STYLE_CUSTOM,
+                    miterLimit: 10.,
+                    ..Default::default()
+                },
+                Some(&[4., 3.]),
+            )?;
             Ok(Self {
-                factory: D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?,
+                factory,
+                dashed,
                 target: None,
                 base: None,
                 sprite: None,
                 text,
+                scale,
                 target_size: (0, 0),
             })
         }
@@ -281,6 +302,7 @@ impl Painter {
                     t.FillGeometry(&geometry, &brush, None);
                 }
             }
+            self.draw_guides(t, view, &clip)?;
             if !view.ports.is_empty() {
                 let blue = t.CreateSolidColorBrush(&rgb(0x287bdb), None)?;
                 let white = t.CreateSolidColorBrush(&rgb(0xffffff), None)?;
@@ -341,9 +363,10 @@ impl Painter {
                         .chars()
                         .map(|c| if c.is_ascii() { 6. } else { 12. })
                         .sum::<f32>()
+                        * self.scale
                     + 8.)
                     .min(clip.right),
-                bottom: y + 20.,
+                bottom: y + 20. * self.scale,
             };
             let white = t.CreateSolidColorBrush(
                 &D2D1_COLOR_F {
@@ -368,14 +391,18 @@ impl Painter {
                     .chars()
                     .map(|c| if c.is_ascii() { 7. } else { 13. })
                     .sum::<f32>()
+                    * self.scale
                     + 12.;
                 let x = (at.x as f32 + 16.).min(clip.right - width).max(clip.left);
-                let y = (at.y as f32 + 18.).min(clip.bottom - 22.).max(clip.top);
+                let high = 20. * self.scale;
+                let y = (at.y as f32 + 18.)
+                    .min(clip.bottom - high - 2.)
+                    .max(clip.top);
                 let r = D2D_RECT_F {
                     left: x,
                     top: y,
                     right: x + width,
-                    bottom: y + 20.,
+                    bottom: y + high,
                 };
                 t.FillRectangle(&r, &white);
                 t.DrawRectangle(&r, &brush, 1., None);
@@ -398,6 +425,75 @@ impl Painter {
             }
             result
         }
+    }
+    /// 配置ガイド: 揃った線は破線、等しい間隔・大きさは両矢印と長さ。
+    fn draw_guides(
+        &self,
+        t: &ID2D1HwndRenderTarget,
+        view: &View<'_>,
+        clip: &D2D_RECT_F,
+    ) -> Result<()> {
+        if view.lines.is_empty() && view.spans.is_empty() {
+            return Ok(());
+        }
+        let v = |x: f64, y: f64| Vector2 {
+            X: x as f32,
+            Y: y as f32,
+        };
+        unsafe {
+            let brush = t.CreateSolidColorBrush(&rgb(GUIDE), None)?;
+            let white = t.CreateSolidColorBrush(&rgb(0xffffff), None)?;
+            let width = (self.scale * 1.25).max(1.);
+            for (a, b) in &view.lines {
+                t.DrawLine(v(a.x, a.y), v(b.x, b.y), &brush, width, &self.dashed);
+            }
+            for (a, b, length) in &view.spans {
+                t.DrawLine(v(a.x, a.y), v(b.x, b.y), &brush, width, None);
+                let size = a.distance(*b);
+                if size < 1. {
+                    continue;
+                }
+                let (dx, dy) = ((b.x - a.x) / size, (b.y - a.y) / size);
+                let head = (5. * f64::from(self.scale)).min(size / 3.);
+                for (tip, sign) in [(a, 1.), (b, -1.)] {
+                    for side in [1., -1.] {
+                        let x = tip.x + sign * dx * head + side * dy * head * 0.7;
+                        let y = tip.y + sign * dy * head - side * dx * head * 0.7;
+                        t.DrawLine(v(tip.x, tip.y), v(x, y), &brush, width, None);
+                    }
+                }
+                let text: Vec<u16> = length.encode_utf16().collect();
+                let (w, h) = (text.len() as f32 * 7. * self.scale + 6., 16. * self.scale);
+                let (x, y) = (((a.x + b.x) / 2.) as f32, ((a.y + b.y) / 2.) as f32);
+                // 短い矢印では、数字を矢印に重ねず横に出す
+                let (x, y) = if dx.abs() > 0.5 {
+                    let below = size < f64::from(w) + 4. * head;
+                    (x - w / 2., if below { y + 6. } else { y - h / 2. })
+                } else {
+                    let beside = size < f64::from(h) + 4. * head;
+                    (if beside { x + 6. } else { x - w / 2. }, y - h / 2.)
+                };
+                let r = D2D_RECT_F {
+                    left: x.max(clip.left),
+                    top: y,
+                    right: x.max(clip.left) + w,
+                    bottom: y + h,
+                };
+                t.FillRectangle(&r, &white);
+                t.DrawText(
+                    &text,
+                    &self.text,
+                    &D2D_RECT_F {
+                        left: r.left + 3.,
+                        ..r
+                    },
+                    &brush,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+        Ok(())
     }
 }
 fn rgb(c: u32) -> D2D1_COLOR_F {

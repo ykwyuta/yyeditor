@@ -1246,7 +1246,7 @@ impl Importer<'_> {
             },
             icon_color,
             layer,
-            style: look_style,
+            style: look_style.into(),
         };
         place_label(
             &mut node,
@@ -1343,7 +1343,8 @@ impl Importer<'_> {
                     opacity: node.style.opacity,
                     picture,
                     ..Default::default()
-                },
+                }
+                .into(),
                 ..node.clone()
             };
             icon.text.position = LabelPosition::Center;
@@ -1954,7 +1955,7 @@ impl Importer<'_> {
             } else {
                 cx.layer
             },
-            style: line_style,
+            style: line_style.into(),
         };
         if straight {
             let mut path = vec![a];
@@ -3060,7 +3061,7 @@ fn probe(k: Known, w: f64, h: f64) -> Option<Vec<Op>> {
         text: TextStyle::default(),
         icon_color: None,
         layer: 0,
-        style: NodeStyle::default(),
+        style: Default::default(),
     };
     ops(&drawio::stencil_xml(&node))
 }

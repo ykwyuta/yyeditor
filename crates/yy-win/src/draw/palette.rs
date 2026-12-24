@@ -10,6 +10,11 @@ use windows::Win32::{
 pub const CATEGORY: u16 = 104;
 const LEFT: i32 = 260;
 pub const WIDTH: i32 = LEFT;
+/// 一覧の上端
+pub const LIST_TOP: i32 = 126;
+/// 格子で並べるときの列の数と、行の高さ。検索中は見つけた理由も出すため 1 行に 1 つ並べる。
+const COLUMNS: usize = 3;
+const ROW: i32 = 66;
 pub struct Item {
     pub tool: Tool,
     pub label: String,
@@ -27,6 +32,36 @@ pub struct PaletteDrag {
     pub start: Point,
     pub current: Point,
     pub active: bool,
+    /// 置く図形の大きさ
+    size: (f64, f64),
+    shape: Shape,
+    /// 置く位置（方眼・ほかの図形へ吸着した左上）。キャンバスの外では None
+    pub place: Option<Point>,
+    /// 指した位置での左上（吸着する前）
+    raw: Point,
+    targets: Option<Targets>,
+}
+impl PaletteDrag {
+    /// 置いたときの図形に重なるように、一覧の画像（48×48 に描いたもの）を見せる範囲。
+    pub fn ghost(&self) -> Rect {
+        let at = self.place.unwrap_or(self.raw);
+        let (w, h) = self.size;
+        if self.shape == Shape::Icon {
+            let side = w.min(h - 24.);
+            return Rect {
+                x: at.x + (w - side) / 2.,
+                y: at.y + (h - 24. - side) / 2.,
+                w: side,
+                h: side,
+            };
+        }
+        Rect {
+            x: at.x - w * 6. / 36.,
+            y: at.y - h * 10. / 28.,
+            w: w * 48. / 36.,
+            h: h * 48. / 28.,
+        }
+    }
 }
 type Thumbnails = Vec<(String, std::result::Result<Thumb, String>)>;
 #[derive(Default)]
@@ -40,6 +75,11 @@ pub struct State {
     queue: Vec<(String, String)>,
     task: Option<yy_draw::jobs::Task<Thumbnails>>,
     pub drag: Option<PaletteDrag>,
+    pub columns: usize,
+    /// 選んでいる列
+    pub column: usize,
+    /// 案内を出している項目
+    hover: Option<usize>,
 }
 pub fn install(list: HWND, parent: HWND) {
     unsafe {
@@ -63,16 +103,29 @@ unsafe extern "system" fn subclass(
     _: usize,
     data: usize,
 ) -> LRESULT {
+    // 左右のキーで格子の中を動く
+    if msg == WM_KEYDOWN && matches!(wp.0 as u16, 0x25 | 0x27) {
+        let moved = with(|a| a.step_palette(wp.0 as u16 == 0x27)).unwrap_or(false);
+        if moved {
+            return LRESULT(0);
+        }
+    }
+    if msg == WM_LBUTTONDOWN {
+        with(|a| a.palette_state.column = a.palette_column(point(lp).x));
+    }
     let result = unsafe { DefSubclassProc(list, msg, wp, lp) };
+    if msg == WM_MOUSEMOVE {
+        with(|a| a.hover_palette(point(lp)));
+    }
     if msg == WM_LBUTTONDOWN {
         let parent = HWND(data as *mut _);
-        let hit = unsafe { SendMessageW(list, LB_ITEMFROMPOINT, None, Some(lp)).0 as u32 };
-        if hit >> 16 == 0 {
+        {
             with(|a| {
                 if !a.apply_properties() {
                     return;
                 }
-                if let Some(item) = a.palette_state.items.get((hit & 0xffff) as usize) {
+                let hit = a.palette_at(point(lp));
+                if let Some(item) = hit.and_then(|i| a.palette_state.items.get(i)) {
                     let mut p = windows::Win32::Foundation::POINT {
                         x: point(lp).x as i32,
                         y: point(lp).y as i32,
@@ -89,7 +142,18 @@ unsafe extern "system" fn subclass(
                         start: p,
                         current: p,
                         active: false,
+                        shape: match item.tool {
+                            Tool::Shape(shape) => shape,
+                            _ => Shape::Icon,
+                        },
+                        size: (0., 0.),
+                        place: None,
+                        raw: Point::default(),
+                        targets: None,
                     });
+                    if let Some(drag) = &mut a.palette_state.drag {
+                        drag.size = yy_draw::shapes::default_size(drag.shape);
+                    }
                 }
             });
         }
@@ -97,6 +161,96 @@ unsafe extern "system" fn subclass(
     result
 }
 impl App {
+    pub(super) fn palette_column(&self, x: f64) -> usize {
+        let width = self.px(248 - 20) / self.palette_state.columns.max(1) as i32;
+        (x as i32 / width.max(1)).clamp(0, self.palette_state.columns.max(1) as i32 - 1) as usize
+    }
+    /// 一覧の中の位置にある項目の番号。
+    fn palette_at(&self, p: Point) -> Option<usize> {
+        let lp = LPARAM(((p.y as i32 as u32) << 16 | (p.x as i32 as u32 & 0xffff)) as isize);
+        let hit = unsafe { SendMessageW(self.palette, LB_ITEMFROMPOINT, None, Some(lp)).0 as u32 };
+        let index =
+            (hit & 0xffff) as usize * self.palette_state.columns.max(1) + self.palette_column(p.x);
+        (hit >> 16 == 0 && index < self.palette_state.items.len()).then_some(index)
+    }
+    /// 指した項目の名前（格子では省いていることがある）を下端に出す。
+    fn hover_palette(&mut self, p: Point) {
+        let hit = self.palette_at(p);
+        if self.palette_state.hover != hit {
+            self.palette_state.hover = hit;
+            if let Some(item) = hit.and_then(|i| self.palette_state.items.get(i)) {
+                self.status(&format!(
+                    "{}（{}） / ドラッグ、または選んでキャンバスをクリックで配置",
+                    item.label, item.category
+                ));
+            }
+        }
+    }
+    /// 選んでいる項目を 1 つ右（左）へ動かす。
+    fn step_palette(&mut self, right: bool) -> bool {
+        let columns = self.palette_state.columns.max(1);
+        let row = unsafe { SendMessageW(self.palette, LB_GETCURSEL, None, None).0 };
+        if columns == 1 || row < 0 {
+            return false;
+        }
+        let now = row as usize * columns + self.palette_state.column;
+        let next = if right {
+            now + 1
+        } else {
+            now.saturating_sub(1)
+        };
+        if next < self.palette_state.items.len() {
+            self.palette_state.column = next % columns;
+            unsafe {
+                SendMessageW(
+                    self.palette,
+                    LB_SETCURSEL,
+                    Some(WPARAM(next / columns)),
+                    None,
+                );
+                let _ = InvalidateRect(Some(self.palette), None, false);
+            }
+            self.choose_palette();
+        }
+        true
+    }
+    /// 一覧から引き出した図形の置く位置を、方眼・ほかの図形に合わせて決める。
+    pub(super) fn move_palette_drag(&mut self, p: Point) {
+        let (l, t, w, h) = self.viewport();
+        let inside = p.x >= f64::from(l)
+            && p.y >= f64::from(t)
+            && p.x < f64::from(l) + f64::from(w)
+            && p.y < f64::from(t) + f64::from(h);
+        let q = self.document_point(p);
+        let view = self.visible_rect();
+        self.guides = Guides::default();
+        let tab = &self.tabs[self.tab];
+        let Some(drag) = &mut self.palette_state.drag else {
+            return;
+        };
+        let (w, h) = drag.size;
+        let label = if drag.shape == Shape::Icon { 24. } else { 0. };
+        drag.raw = Point::new(q.x - w / 2., q.y - (h - label) / 2.);
+        drag.place = None;
+        if !drag.active || !inside || drag.shape == Shape::Junction {
+            return;
+        }
+        if key(VK_MENU) {
+            drag.place = Some(drag.raw);
+            return;
+        }
+        let grid = tab.doc.snap_point(drag.raw);
+        if !self.smart_guides {
+            drag.place = Some(grid);
+            return;
+        }
+        let targets =
+            (drag.targets).get_or_insert_with(|| Targets::new(&tab.doc, &[], view, tab.allowed()));
+        let size = Rect { x: 0., y: 0., w, h };
+        let (place, guides) = targets.movement(size, drag.raw, grid, 6. / tab.zoom);
+        drag.place = Some(place);
+        self.guides = guides;
+    }
     pub(super) fn rebuild_palette(&mut self) {
         let filter = text(self.filter);
         let searching = !filter.trim().is_empty();
@@ -244,8 +398,14 @@ impl App {
         unsafe {
             SendMessageW(self.palette, WM_SETREDRAW, Some(WPARAM(0)), None);
             SendMessageW(self.palette, LB_RESETCONTENT, None, None);
-            for item in &self.palette_state.items {
-                let label = HSTRING::from(&item.label);
+            let columns = if searching { 1 } else { COLUMNS };
+            self.palette_state.columns = columns;
+            self.palette_state.column = 0;
+            self.palette_state.hover = None;
+            for row in self.palette_state.items.chunks(columns) {
+                // 読み上げと頭文字での移動には、行の項目をまとめて使う
+                let names: Vec<&str> = row.iter().map(|i| i.label.as_str()).collect();
+                let label = HSTRING::from(names.join("、"));
                 SendMessageW(
                     self.palette,
                     LB_ADDSTRING,
@@ -257,7 +417,7 @@ impl App {
                 self.palette,
                 LB_SETITEMHEIGHT,
                 Some(WPARAM(0)),
-                Some(LPARAM((64. * self.dpi) as isize)),
+                Some(LPARAM(self.px(ROW) as isize)),
             );
             SendMessageW(self.palette, WM_SETREDRAW, Some(WPARAM(1)), None);
             let _ = InvalidateRect(Some(self.palette), None, false);
@@ -312,8 +472,124 @@ impl App {
             _ => None,
         }
     }
+    fn request_thumb(&mut self, key: &str, tool: Tool) {
+        if !self.palette_state.requested.contains(key)
+            && let Some(svg) = self.palette_svg(tool)
+        {
+            self.palette_state.queue.push((key.to_owned(), svg));
+            self.palette_state.requested.insert(key.to_owned());
+        }
+    }
+    fn draw_thumb(&mut self, dc: HDC, key: &str, (left, top, size): (i32, i32, i32)) {
+        let Some(thumb) = self.palette_state.thumbs.get(key) else {
+            return;
+        };
+        self.palette_state.order.retain(|v| v != key);
+        self.palette_state.order.push_back(key.to_owned());
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: thumb.size as i32,
+                biHeight: -(thumb.size as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        unsafe {
+            SetStretchBltMode(dc, HALFTONE);
+            StretchDIBits(
+                dc,
+                left,
+                top,
+                size,
+                size,
+                0,
+                0,
+                thumb.size as i32,
+                thumb.size as i32,
+                Some(thumb.white.as_ptr().cast()),
+                &info,
+                DIB_RGB_COLORS,
+                SRCCOPY,
+            );
+        }
+    }
+    /// 格子の 1 つ（画像と、下に小さい名前）。
+    fn draw_palette_cell(&mut self, draw: &DRAWITEMSTRUCT, column: usize) {
+        let columns = self.palette_state.columns.max(1);
+        let index = draw.itemID as usize * columns + column;
+        let width = (draw.rcItem.right - draw.rcItem.left) / columns as i32;
+        let mut r = RECT {
+            left: draw.rcItem.left + column as i32 * width,
+            ..draw.rcItem
+        };
+        r.right = if column + 1 == columns {
+            draw.rcItem.right
+        } else {
+            r.left + width
+        };
+        let item = self.palette_state.items.get(index);
+        let item = item.map(|i| (i.key.clone(), i.tool, i.label.clone()));
+        let selected = item.is_some()
+            && draw.itemState.0 & ODS_SELECTED.0 != 0
+            && column == self.palette_state.column;
+        unsafe {
+            let brush = CreateSolidBrush(COLORREF(0x00ffffff));
+            FillRect(draw.hDC, &r, brush);
+            let _ = DeleteObject(brush.into());
+        }
+        let Some((key, tool, label)) = item else {
+            return;
+        };
+        self.request_thumb(&key, tool);
+        let size = self.px(40);
+        self.draw_thumb(
+            draw.hDC,
+            &key,
+            ((r.left + r.right - size) / 2, r.top + self.px(4), size),
+        );
+        unsafe {
+            if selected {
+                let brush = CreateSolidBrush(COLORREF(0x00db7b28));
+                for i in 0..self.px(2).max(1) {
+                    let frame = RECT {
+                        left: r.left + i,
+                        top: r.top + i,
+                        right: r.right - i,
+                        bottom: r.bottom - i,
+                    };
+                    FrameRect(draw.hDC, &frame, brush);
+                }
+                let _ = DeleteObject(brush.into());
+            }
+            r.left += self.px(3);
+            r.right -= self.px(3);
+            r.top += self.px(46);
+            SetBkMode(draw.hDC, TRANSPARENT);
+            let old = SelectObject(draw.hDC, self.small_font.into());
+            SetTextColor(draw.hDC, COLORREF(0x003b3024));
+            let mut s: Vec<_> = label.encode_utf16().collect();
+            DrawTextW(
+                draw.hDC,
+                &mut s,
+                &mut r,
+                DT_SINGLELINE | DT_CENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+            SelectObject(draw.hDC, old);
+        }
+    }
     pub(super) fn draw_palette_item(&mut self, draw: &DRAWITEMSTRUCT) {
         if draw.itemID == u32::MAX {
+            return;
+        }
+        let columns = self.palette_state.columns.max(1);
+        if columns > 1 {
+            for column in 0..columns {
+                self.draw_palette_cell(draw, column);
+            }
             return;
         }
         let Some(item) = self.palette_state.items.get(draw.itemID as usize) else {
@@ -323,12 +599,7 @@ impl App {
         let tool = item.tool;
         let label = item.label.clone();
         let category = item.category.clone();
-        if !self.palette_state.requested.contains(&key) {
-            if let Some(svg) = self.palette_svg(tool) {
-                self.palette_state.queue.push((key.clone(), svg));
-                self.palette_state.requested.insert(key.clone());
-            }
-        }
+        self.request_thumb(&key, tool);
         unsafe {
             let selected = draw.itemState.0 & ODS_SELECTED.0 != 0;
             let color = if selected { 0x00f5e8dd } else { 0x00ffffff };
@@ -338,37 +609,7 @@ impl App {
             let left = draw.rcItem.left + (6. * self.dpi) as i32;
             let top = draw.rcItem.top + (8. * self.dpi) as i32;
             let size = (44. * self.dpi) as i32;
-            if let Some(thumb) = self.palette_state.thumbs.get(&key) {
-                self.palette_state.order.retain(|v| v != &key);
-                self.palette_state.order.push_back(key.clone());
-                let info = BITMAPINFO {
-                    bmiHeader: BITMAPINFOHEADER {
-                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                        biWidth: thumb.size as i32,
-                        biHeight: -(thumb.size as i32),
-                        biPlanes: 1,
-                        biBitCount: 32,
-                        biCompression: BI_RGB.0,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                };
-                StretchDIBits(
-                    draw.hDC,
-                    left,
-                    top,
-                    size,
-                    size,
-                    0,
-                    0,
-                    thumb.size as i32,
-                    thumb.size as i32,
-                    Some(thumb.white.as_ptr().cast()),
-                    &info,
-                    DIB_RGB_COLORS,
-                    SRCCOPY,
-                );
-            }
+            self.draw_thumb(draw.hDC, &key, (left, top, size));
             SetBkMode(draw.hDC, TRANSPARENT);
             let old = SelectObject(draw.hDC, self.font.into());
             SetTextColor(draw.hDC, COLORREF(0x003b3024));
@@ -457,6 +698,8 @@ impl App {
         }
     }
     pub(super) fn finish_palette_drag(&mut self, p: Point) -> bool {
+        self.move_palette_drag(p);
+        self.guides = Guides::default();
         let Some(drag) = self.palette_state.drag.take() else {
             return false;
         };
@@ -468,24 +711,16 @@ impl App {
             && p.y < (t as f64 + h as f64)
         {
             self.tool = drag.tool;
-            let q = self.document_point(p);
             let count = self.tabs[self.tab].doc.nodes.len();
             self.down(p, false);
             let doc = &mut self.tabs[self.tab].doc;
             if doc.nodes.len() > count {
                 let n = doc.nodes.last().unwrap();
-                if n.shape != Shape::Junction {
-                    let position = doc.snap_point(Point::new(
-                        q.x - n.rect.w / 2.,
-                        q.y - if n.shape == Shape::Icon {
-                            (n.rect.h - 24.) / 2.
-                        } else {
-                            n.rect.h / 2.
-                        },
-                    ));
+                if n.shape != Shape::Junction
+                    && let Some(place) = drag.place
+                {
                     let n = doc.nodes.last_mut().unwrap();
-                    n.rect.x = position.x;
-                    n.rect.y = position.y;
+                    (n.rect.x, n.rect.y) = (place.x, place.y);
                 }
             }
         }

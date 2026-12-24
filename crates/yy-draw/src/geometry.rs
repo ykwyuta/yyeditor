@@ -316,15 +316,36 @@ pub fn hit_where(
         .filter(|c| allowed(c.id) && node_rank.is_none_or(|r| doc.layer_rank(c.layer) >= r))
         .find(|c| {
             let route = router.route(c).points;
-            let on_label = |r: Rect| r.contains(p);
-            label::placed_rects(c, &route).into_iter().any(on_label)
-                || rounded_points(&route, c.corner_radius).windows(2).any(|s| {
-                    let half = c.style.wide.as_ref().map_or(0., |w| w.width / 2.);
-                    distance_to_segment(p, s[0], s[1])
-                        <= tolerance.max(half) + if doc.jumps { doc.jump_radius } else { 0. }
-                })
+            LineTarget::new(doc, c, route).hit(p, tolerance)
         });
     line.map(|c| c.id).or(node.map(|n| n.id))
+}
+/// 位置で選べる線。
+pub(crate) struct LineTarget {
+    pub id: Id,
+    pub route: Vec<Point>,
+    /// 角の丸みを折れ線にした、描くとおりの線。
+    drawn: Vec<Point>,
+    labels: Vec<Rect>,
+    half: f64,
+    jump: f64,
+}
+impl LineTarget {
+    pub fn new(doc: &Document, c: &Connector, route: Vec<Point>) -> Self {
+        Self {
+            id: c.id,
+            drawn: rounded_points(&route, c.corner_radius),
+            labels: label::placed_rects(c, &route),
+            half: c.style.wide.as_ref().map_or(0., |w| w.width / 2.),
+            jump: if doc.jumps { doc.jump_radius } else { 0. },
+            route,
+        }
+    }
+    pub fn hit(&self, p: Point, tolerance: f64) -> bool {
+        let reach = tolerance.max(self.half) + self.jump;
+        self.labels.iter().any(|r| r.contains(p))
+            || (self.drawn.windows(2)).any(|s| distance_to_segment(p, s[0], s[1]) <= reach)
+    }
 }
 
 /// Index segment bounds, then choose exactly one bridge at each crossing.

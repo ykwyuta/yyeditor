@@ -129,6 +129,21 @@ impl Connector {
     }
 }
 
+/// 線の端をつなげる線（手前から）。
+pub struct LineTargets(Vec<geometry::LineTarget>);
+impl LineTargets {
+    pub fn attach(&self, p: Point, tolerance: f64) -> Option<Endpoint> {
+        let line = self.0.iter().find(|l| l.hit(p, tolerance))?;
+        let (at, length) = geometry::nearest_on(&line.route, p)?;
+        let at = if (at - 0.5).abs() * length <= tolerance * 1.5 {
+            0.5
+        } else {
+            at
+        };
+        Some(Endpoint::OnLine { line: line.id, at })
+    }
+}
+
 impl Document {
     pub fn tree(&self) -> Tree {
         Tree::new(&self.groups, &self.nodes)
@@ -182,13 +197,12 @@ impl Document {
             return ids.to_vec();
         }
         let selected: HashSet<_> = ids.iter().copied().collect();
+        let open: HashSet<Id> = (tree.heads.iter())
+            .filter(|(head, _)| selected.contains(head))
+            .map(|(_, g)| *g)
+            .collect();
         self.memberships()
-            .filter(|(id, g)| {
-                selected.contains(id)
-                    && !tree.heads.iter().any(|(head, container)| {
-                        selected.contains(head) && tree.inside(*g, *container)
-                    })
-            })
+            .filter(|(id, g)| selected.contains(id) && !tree.chain(*g).any(|g| open.contains(&g)))
             .map(|(id, _)| id)
             .collect()
     }
@@ -349,6 +363,11 @@ impl Document {
         own: Option<Id>,
         allowed: impl Fn(Id) -> bool,
     ) -> Option<Endpoint> {
+        self.line_targets(own, allowed).attach(p, tolerance)
+    }
+    /// `attach_line` でつなげる線（手前から）。端を動かす間はほかの線の経路が変わらないので、
+    /// 1 度だけ求めて使い回せる。
+    pub fn line_targets(&self, own: Option<Id>, allowed: impl Fn(Id) -> bool) -> LineTargets {
         // 自分と、自分につながる線にはつなげない
         let mut users: HashSet<Id> = own.into_iter().collect();
         loop {
@@ -363,23 +382,15 @@ impl Document {
                 break;
             }
         }
-        let lines: HashSet<Id> = (self.connectors.iter().map(|c| c.id))
-            .filter(|id| !users.contains(id))
-            .collect();
-        if lines.is_empty() {
-            return None;
-        }
-        let line =
-            geometry::hit_where(self, p, tolerance, |id| lines.contains(&id) && allowed(id))?;
-        let c = self.connectors.iter().find(|c| c.id == line)?;
-        let route = router::Router::new(self).route(c).points;
-        let (at, length) = geometry::nearest_on(&route, p)?;
-        let at = if (at - 0.5).abs() * length <= tolerance * 1.5 {
-            0.5
-        } else {
-            at
-        };
-        Some(Endpoint::OnLine { line, at })
+        let doc = self.shown();
+        let router = router::Router::new(&doc);
+        LineTargets(
+            (doc.connector_order().into_iter().rev())
+                .map(|i| &doc.connectors[i])
+                .filter(|c| !users.contains(&c.id) && allowed(c.id))
+                .map(|c| geometry::LineTarget::new(&doc, c, router.route(c).points))
+                .collect(),
+        )
     }
     /// 図形が容器なら、そのグループ。
     pub fn container_of(&self, head: Id) -> Option<Id> {
@@ -448,34 +459,40 @@ impl Document {
         }
         let ids = self.without_contents(&self.expanded_in(ids, scope));
         let inner: HashSet<Id> = self.with_contents(&ids).into_iter().collect();
+        let ids: HashSet<Id> = ids.into_iter().collect();
         // まとまりごとに、全体の中心で入る容器を決める
-        let mut units: BTreeMap<(Option<Id>, Id), (Vec<Id>, Rect)> = BTreeMap::new();
+        type Unit = (Vec<Id>, Rect, Option<Id>);
+        let mut units: BTreeMap<(Option<Id>, Id), Unit> = BTreeMap::new();
         for n in self.nodes.iter().filter(|n| ids.contains(&n.id)) {
             let unit = tree.unit(n.group, scope);
             let key = (unit, if unit.is_some() { 0 } else { n.id });
-            let entry = units.entry(key).or_insert_with(|| (vec![], n.frame()));
+            let entry = (units.entry(key))
+                .or_insert_with(|| (vec![], n.frame(), tree.outside(n.group, scope)));
             entry.0.push(n.id);
             entry.1 = entry.1.union(n.frame());
         }
-        let order = self.node_order();
-        let mut moves = vec![];
-        for (ids, r) in units.into_values() {
-            let from = (self.nodes.iter().find(|n| n.id == ids[0]))
-                .and_then(|n| tree.outside(n.group, scope));
+        // 入れる容器（手前から）
+        let targets: Vec<(&Node, Id)> = (self.node_order().into_iter().rev())
+            .map(|i| &self.nodes[i])
+            .filter(|n| !inner.contains(&n.id))
+            .filter_map(|n| {
+                let g = *tree.heads.get(&n.id)?;
+                let open = self.groups.get(&g).is_some_and(|i| !i.folded);
+                (open && scope.is_none_or(|s| tree.inside(Some(g), s))).then_some((n, g))
+            })
+            .collect();
+        let mut moves: BTreeMap<Option<Id>, Vec<Id>> = BTreeMap::new();
+        for (ids, r, from) in units.into_values() {
             let p = r.center();
-            let to = (order.iter().rev().map(|i| &self.nodes[*i]))
-                .filter(|n| !inner.contains(&n.id) && n.rect.contains(n.unturned(p)))
-                .find_map(|n| {
-                    let g = *tree.heads.get(&n.id)?;
-                    let open = self.groups.get(&g).is_some_and(|i| !i.folded);
-                    (open && scope.is_none_or(|s| tree.inside(Some(g), s))).then_some(g)
-                })
+            let to = (targets.iter())
+                .find(|(n, _)| n.rect.contains(n.unturned(p)))
+                .map(|(_, g)| *g)
                 .or(scope);
             if to != from {
-                moves.push((ids, to));
+                moves.entry(to).or_default().extend(ids);
             }
         }
-        for (ids, to) in moves {
+        for (to, ids) in moves {
             self.place(&ids, to, scope);
         }
     }

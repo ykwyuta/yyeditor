@@ -63,7 +63,7 @@ pub fn choose(hwnd: HWND, target: u16) {
     }
 }
 impl App {
-    fn active_color(&self, target: u16) -> u32 {
+    pub(super) fn active_color(&self, target: u16) -> u32 {
         u32::from_str_radix(text(self.fields[field(target)]).trim_start_matches('#'), 16)
             .ok()
             .filter(|v| *v <= 0xffffff)

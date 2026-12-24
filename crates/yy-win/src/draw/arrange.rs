@@ -1,24 +1,40 @@
 use super::*;
-pub(super) const ITEMS: &[(u16, &str)] = &[
-    (GROUP, "グループ化\tCtrl+G"),
-    (UNGROUP, "グループ解除\tCtrl+Shift+G"),
-    (FRONT, "最前面へ"),
-    (BACK, "最背面へ"),
-    (FLIP_H, "左右反転\tCtrl+Shift+H"),
-    (FLIP_V, "上下反転\tCtrl+Shift+V"),
+pub(super) const ORDER: &[(u16, &str)] = &[
+    (FRONT, "最前面へ\tCtrl+Shift+F"),
+    (BACK, "最背面へ\tCtrl+Shift+B"),
+    (0, ""),
+];
+pub(super) const ALIGN: &[(u16, &str)] = &[
     (ALIGN_LEFT, "左揃え"),
     (CENTER_X, "左右中央揃え"),
     (ALIGN_RIGHT, "右揃え"),
+    (0, ""),
     (ALIGN_TOP, "上揃え"),
     (CENTER_Y, "上下中央揃え"),
     (ALIGN_BOTTOM, "下揃え"),
+    (0, ""),
     (DISTRIBUTE, "左右に均等配置"),
     (DISTRIBUTE_Y, "上下に均等配置"),
+    (0, ""),
     (ALIGN_SELECTION, "選択したオブジェクトを基準に整列"),
     (ALIGN_PAGE, "ページを基準に整列"),
+];
+pub(super) const TURN: &[(u16, &str)] = &[
+    (styles::ROTATE_LEFT, "左に 90° 回転"),
+    (styles::ROTATE_RIGHT, "右に 90° 回転"),
+    (styles::ROTATE, "回転角度…"),
+    (0, ""),
+    (FLIP_H, "左右反転\tCtrl+Shift+H"),
+    (FLIP_V, "上下反転\tCtrl+Shift+V"),
+];
+pub(super) const GROUPS: &[(u16, &str)] = &[
+    (GROUP, "グループ化\tCtrl+G"),
+    (UNGROUP, "グループ解除\tCtrl+Shift+G"),
     (super::layers::EDIT_GROUP, "グループを編集\tCtrl+E"),
     (super::layers::EXIT_GROUP, "グループの編集を終了\tEsc"),
     (super::layers::UNLINK, "グループのリンクを解除"),
+];
+pub(super) const CONTAINERS: &[(u16, &str)] = &[
     (
         super::layers::CONTAIN,
         "いちばん大きい図形を容器にして中に入れる",
@@ -97,15 +113,54 @@ pub(super) fn handle(_hwnd: HWND, id: u16) -> bool {
     });
     true
 }
-/// 右クリックで選べる色の変更（区切りの後に出す）。
+/// 右クリックで選べる色の変更。
 const COLOR_ITEMS: &[(u16, &str)] = &[
-    (0, ""),
     (super::colors::FILL, "塗りの色…"),
     (super::colors::LINE, "線の色…"),
     (super::colors::TEXT, "文字の色…"),
     (super::colors::ICON, "アイコンの色…"),
     (super::colors::ICON_RESET, "アイコンを元の色に戻す"),
 ];
+/// 選んでいるものに合う右クリックのメニュー。何もない所では表示と貼り付けだけにする。
+fn context_items(menu: HMENU, any: bool, line: bool) -> Result<()> {
+    if !any {
+        return fill_menu(
+            menu,
+            &[
+                (PASTE, "貼り付け\tCtrl+V"),
+                (SELECT_ALL, "すべて選択\tCtrl+A"),
+                (0, ""),
+                (FIT, "図全体を表示"),
+                (chrome::ZOOM_100, "100%"),
+                (0, ""),
+                (GRID, "方眼紙の表示"),
+                (SNAP, "方眼に吸着"),
+                (chrome::GUIDES, "配置ガイド"),
+            ],
+        );
+    }
+    fill_menu(
+        menu,
+        &[
+            (CUT, "切り取り\tCtrl+X"),
+            (COPY, "コピー\tCtrl+C"),
+            (PASTE, "貼り付け\tCtrl+V"),
+            (DUPLICATE, "複製\tCtrl+D"),
+            (DELETE, "削除\tDelete"),
+            (0, ""),
+        ],
+    )?;
+    if line {
+        fill_menu(menu, &[(RESET_ROUTE, "折れ点をリセット"), (0, "")])?;
+    }
+    fill_menu(menu, ORDER)?;
+    submenu(menu, "色", COLOR_ITEMS)?;
+    submenu(menu, "整列", ALIGN)?;
+    submenu(menu, "回転・反転", TURN)?;
+    submenu(menu, "グループ", GROUPS)?;
+    submenu(menu, "容器", CONTAINERS)?;
+    Ok(())
+}
 pub(super) fn context_menu(hwnd: HWND, screen: Point) {
     let target = with(|a| unsafe {
         if a.drag.is_some() {
@@ -127,20 +182,18 @@ pub(super) fn context_menu(hwnd: HWND, screen: Point) {
         }
         let q = a.document_point(Point::new(p.x as f64, p.y as f64));
         let tab = a.current();
-        if let Some(hit) = geometry::hit_where(&tab.doc, q, 6. / tab.zoom, tab.allowed())
-            && !tab.selected.contains(&hit)
-        {
-            tab.selected = tab.expand(&[hit]);
+        let hit = geometry::hit_where(&tab.doc, q, 6. / tab.zoom, tab.allowed());
+        if hit.is_none_or(|hit| !tab.selected.contains(&hit)) {
+            tab.selected = hit.map_or_else(Vec::new, |hit| tab.expand(&[hit]));
             a.properties();
             a.invalidate();
         }
         let menu = CreatePopupMenu().ok()?;
-        for &(id, label) in ITEMS.iter().chain(COLOR_ITEMS) {
-            let flags = if id == 0 { MF_SEPARATOR } else { MF_STRING };
-            if AppendMenuW(menu, flags, id as usize, &HSTRING::from(label)).is_err() {
-                let _ = DestroyMenu(menu);
-                return None;
-            }
+        let tab = &a.tabs[a.tab];
+        let line = (tab.doc.connectors.iter()).any(|c| tab.selected.contains(&c.id));
+        if context_items(menu, !tab.selected.is_empty(), line).is_err() {
+            let _ = DestroyMenu(menu);
+            return None;
         }
         a.update_menu(menu);
         let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut p);

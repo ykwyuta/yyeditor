@@ -36,7 +36,13 @@ fn add_node(d: &mut Document, r: &mut Random) {
 
 fn connect(d: &mut Document, r: &mut Random) {
     let pick = |r: &mut Random, d: &Document| -> Endpoint {
-        if d.nodes.is_empty() || r.below(6) == 0 {
+        if !d.connectors.is_empty() && r.below(6) == 0 {
+            // 前にある線だけにつなぐので循環しない（後で消えた線につながる端は残る）
+            Endpoint::OnLine {
+                line: d.connectors[r.below(d.connectors.len())].id,
+                at: r.below(5) as f64 / 4.,
+            }
+        } else if d.nodes.is_empty() || r.below(6) == 0 {
             Endpoint::Free(Point::new(r.coordinate(), r.coordinate()))
         } else {
             Endpoint::Attached {

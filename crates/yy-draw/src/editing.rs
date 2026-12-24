@@ -1,5 +1,4 @@
 use crate::*;
-pub type Guide = (Point, Point);
 /// Capture only the selected geometry once, then apply absolute drag deltas in O(selection).
 pub struct MoveSelection {
     nodes: Vec<(usize, Id, Rect)>,
@@ -50,56 +49,6 @@ impl MoveSelection {
             }
         }
     }
-}
-pub fn align(doc: &Document, ids: &[Id], delta: Point, tolerance: f64) -> (Point, Vec<Guide>) {
-    let ids: HashSet<_> = doc.with_contents(ids).into_iter().collect();
-    let selected = doc.nodes.iter().filter(|n| ids.contains(&n.id));
-    let bounds = selected.map(|n| n.frame()).reduce(Rect::union);
-    let Some(mut bounds) = bounds else {
-        return (delta, vec![]);
-    };
-    bounds.x += delta.x;
-    bounds.y += delta.y;
-    let xs = [bounds.x, bounds.x + bounds.w / 2., bounds.x + bounds.w];
-    let ys = [bounds.y, bounds.y + bounds.h / 2., bounds.y + bounds.h];
-    let mut dx = tolerance;
-    let mut dy = tolerance;
-    let mut gx = None;
-    let mut gy = None;
-    for n in doc.nodes.iter().filter(|n| !ids.contains(&n.id)) {
-        let r = n.frame();
-        for target in [r.x, r.x + r.w / 2., r.x + r.w] {
-            for x in xs {
-                let d = target - x;
-                if d.abs() < dx.abs() {
-                    dx = d;
-                    gx = Some((
-                        Point::new(target, r.y.min(bounds.y) - 12.),
-                        Point::new(target, (r.y + r.h).max(bounds.y + bounds.h) + 12.),
-                    ));
-                }
-            }
-        }
-        for target in [r.y, r.y + r.h / 2., r.y + r.h] {
-            for y in ys {
-                let d = target - y;
-                if d.abs() < dy.abs() {
-                    dy = d;
-                    gy = Some((
-                        Point::new(r.x.min(bounds.x) - 12., target),
-                        Point::new((r.x + r.w).max(bounds.x + bounds.w) + 12., target),
-                    ));
-                }
-            }
-        }
-    }
-    (
-        Point::new(
-            delta.x + if gx.is_some() { dx } else { 0. },
-            delta.y + if gy.is_some() { dy } else { 0. },
-        ),
-        gx.into_iter().chain(gy).collect(),
-    )
 }
 fn projected(p: Point, a: Point, b: Point) -> Point {
     let dx = b.x - a.x;
