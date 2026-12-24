@@ -135,6 +135,8 @@ glibcの版が合わないことはログで確認済み。`ubuntu-latest`がgli
 
 試験のスタックは広げず、かっこ1組で1段になるよう解析を書き直し、入れ子の上限を128にした。長い連結をかっこで重ねると上限を超えて高い木ができたので、計算と破棄で再帰する木の高さも制限した。Windowsの1.92と1.99で、2 MBと1 MBのどちらでも同試験が成功した。Linuxと1.100.1での成功は修正後のCIで確認する。再帰の上限を決めるときは、CIと同じか近い版のデバッグビルドで、`RUST_MIN_STACK`を小さくした試験も実行する。
 
+この修正後の[実行51522343734](https://github.com/ykwyuta/yyeditor/actions/runs/51522343734/job/159232312350)（SHA `7f7b019`）では、Linux（1.100.1）は成功し、Windowsでも同試験は成功した。一方、Windowsで`tests::excel::functions_match_excel`が`Option::unwrap`で失敗した。原因は確認済みで、Excelの答えを入れた`excel.tsv`がチェックアウトでCRLFになり、空行を`\n\n`で探す処理が一致しなかった（Zstd参照CSVの改行変換と同じ種類）。`.gitattributes`で`crates/yy-formula/src/tests/*.tsv`をLFに固定した。`core.autocrlf=true`でチェックアウトし直し、修正前の失敗と修正後の成功を確認した。
+
 ## 2026-12-18: 表記をそろえる検索と、UI試験の期待値
 
 [実行50205803007のWindowsジョブ](https://github.com/ykwyuta/yyeditor/actions/runs/50205803007/job/154841982632)（SHA `b8f5d98`、#45）の`test`ステップで、`yy-win`の`draw::tests::yydraw_native_edit_connect_save_and_export`が失敗した（`assertion failed: a.palette_state.items[0].category.contains("「+」に一致")`）。

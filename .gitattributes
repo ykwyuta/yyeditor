@@ -1,3 +1,4 @@
 *.pdf binary
 apps/yyclip/data/*.csv text eol=lf
 apps/yydbmanager/crates/yy-parquet-zstd/tests/fixtures/corpus.csv text eol=lf
+crates/yy-formula/src/tests/*.tsv text eol=lf
