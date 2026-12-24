@@ -140,7 +140,7 @@ fn numbers_a(args: &[Expr], cx: &Context<'_>) -> Result<Vec<f64>, Error> {
     Ok(out)
 }
 
-fn mean(v: &[f64]) -> N {
+pub(super) fn mean(v: &[f64]) -> N {
     if v.is_empty() {
         Err(Error::Div0)
     } else {
@@ -330,8 +330,8 @@ struct Pairs {
     sxy: f64,
 }
 
-/// `x`・`y` の引数から組を作る。
-fn pairs(x: &Expr, y: &Expr, cx: &Context<'_>) -> Result<Pairs, Error> {
+/// 2 つの範囲の同じ位置にある、どちらも数値の組（1 つもなければ `#DIV/0!`）。
+pub(super) fn paired(x: &Expr, y: &Expr, cx: &Context<'_>) -> Result<Vec<(f64, f64)>, Error> {
     let rs = ranges(&[x, y], cx)?;
     let count = |i: usize| {
         let (r, c) = rs[i].shape();
@@ -367,6 +367,12 @@ fn pairs(x: &Expr, y: &Expr, cx: &Context<'_>) -> Result<Pairs, Error> {
     if v.is_empty() {
         return Err(Error::Div0);
     }
+    Ok(v)
+}
+
+/// `x`・`y` の引数から組を作る。
+fn pairs(x: &Expr, y: &Expr, cx: &Context<'_>) -> Result<Pairs, Error> {
+    let v = paired(x, y, cx)?;
     let n = v.len() as f64;
     let mx = v.iter().map(|p| p.0).sum::<f64>() / n;
     let my = v.iter().map(|p| p.1).sum::<f64>() / n;
@@ -386,7 +392,7 @@ fn pairs(x: &Expr, y: &Expr, cx: &Context<'_>) -> Result<Pairs, Error> {
     Ok(p)
 }
 
-fn div(a: f64, b: f64) -> N {
+pub(super) fn div(a: f64, b: f64) -> N {
     if b == 0.0 {
         Err(Error::Div0)
     } else {

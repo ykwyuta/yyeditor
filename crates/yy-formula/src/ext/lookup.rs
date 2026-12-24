@@ -263,10 +263,15 @@ pub(super) fn index(args: &[Expr], cx: &Context<'_>) -> Raw {
         V(Arc<Array>),
     }
     let go = || -> Result<Raw, Error> {
-        if opt_num(args, 3, 1.0, cx)?.trunc() != 1.0 {
-            return Err(Error::Ref);
-        }
+        let area = opt_num(args, 3, 1.0, cx)?.trunc();
         let src = match resolve(&args[0], cx) {
+            Raw::Areas(l) if area >= 1.0 && area <= l.len() as f64 => {
+                let (sheet, a) = l[area as usize - 1];
+                Src::A(sheet, a)
+            }
+            Raw::Areas(_) => return Err(Error::Ref),
+            Raw::Span(..) => return Err(Error::Value),
+            _ if area != 1.0 => return Err(Error::Ref),
             Raw::R(sheet, a) => Src::A(sheet, a),
             r => Src::V(to_matrix(r.val(cx))?),
         };
@@ -515,7 +520,7 @@ pub(super) fn filter(args: &[Expr], cx: &Context<'_>) -> Val {
 }
 
 /// 並べ替えの順（数値 < 文字列 < 真偽値 < エラー。空はいつも最後）。
-fn sort_cmp(a: &Val, b: &Val, desc: bool) -> Ordering {
+pub(super) fn sort_cmp(a: &Val, b: &Val, desc: bool) -> Ordering {
     let class = |v: &Val| match v {
         Val::Empty => 2,
         Val::Err(_) => 1,
@@ -620,7 +625,7 @@ pub(super) fn sortby(args: &[Expr], cx: &Context<'_>) -> Val {
 }
 
 /// 重複を調べる鍵。
-fn unique_key(v: &Val, out: &mut String) {
+pub(super) fn unique_key(v: &Val, out: &mut String) {
     match v {
         Val::Empty => out.push('e'),
         Val::Num(x) => {

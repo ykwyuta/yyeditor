@@ -9,16 +9,24 @@ mod complex;
 mod date;
 mod db;
 mod dist;
+mod eng;
+mod ets;
 mod finance;
+mod group;
 mod info;
 mod lambda;
 mod lookup;
 mod math;
+mod probe;
 mod refs;
+mod regex;
+mod regress;
+mod spell;
 mod stat;
 mod table;
 mod text;
 mod trig;
+mod xml;
 
 use std::sync::Arc;
 
@@ -52,6 +60,8 @@ pub(crate) enum Kind {
     Raw(RawFn, &'static [ArgPlace]),
     /// 引数の式を受け取り、参照も返せる（`OFFSET`・`INDEX`・`LET` など）
     Ref(RefFn, &'static [ArgPlace]),
+    /// 計算しない（外部への接続や、ほかのプログラムの実行が要る）。式は残し、入力したときはこのエラーになる
+    Outside(Error),
 }
 
 /// 関数が入った時期（ファイルでの接頭辞）。
@@ -99,6 +109,7 @@ impl LibFn {
         let d = self.def();
         match &d.kind {
             Kind::Each(_) | Kind::EachErr(_) => ArgPlace::Scalar,
+            Kind::Outside(_) => ArgPlace::Range,
             Kind::Raw(_, places) | Kind::Ref(_, places) => {
                 let i = d.info.param_index(i).unwrap_or(i);
                 *places.get(i).or(places.last()).unwrap_or(&ArgPlace::Range)
@@ -106,10 +117,39 @@ impl LibFn {
         }
     }
 
+    /// 計算しない関数か（外部への接続や、ほかのプログラムの実行が要る）。
+    pub fn is_outside(self) -> bool {
+        matches!(self.def().kind, Kind::Outside(_))
+    }
+
+    /// 引数の参照を、値を読まずに使う関数か（位置・形・式だけを見る）。
+    pub fn looks_only(self, args: &[Expr]) -> bool {
+        match self.name() {
+            "AREAS" | "COLUMN" | "COLUMNS" | "FORMULATEXT" | "ISFORMULA" | "ISREF" | "ROW"
+            | "ROWS" | "SHEET" | "SHEETS" => true,
+            "CELL" => matches!(args.first(), Some(Expr::Text(t))
+                if !["contents", "type", "prefix"].iter().any(|k| t.eq_ignore_ascii_case(k))),
+            _ => false,
+        }
+    }
+
     pub(crate) fn is_volatile(self) -> bool {
         matches!(
             self.name(),
-            "INDIRECT" | "NOW" | "OFFSET" | "RAND" | "RANDBETWEEN" | "TODAY"
+            "CELL"
+                | "FORMULATEXT"
+                | "INDIRECT"
+                | "INFO"
+                | "ISFORMULA"
+                | "NOW"
+                | "OFFSET"
+                | "RAND"
+                | "PIVOTBY"
+                | "RANDARRAY"
+                | "RANDBETWEEN"
+                | "SHEET"
+                | "SHEETS"
+                | "TODAY"
         )
     }
 
@@ -119,21 +159,32 @@ impl LibFn {
             self.name(),
             "BYCOL"
                 | "BYROW"
+                | "CELL"
                 | "CHOOSECOLS"
                 | "CHOOSEROWS"
                 | "DROP"
                 | "EXPAND"
                 | "FILTER"
+                | "FILTERXML"
                 | "FREQUENCY"
+                | "GROUPBY"
+                | "GROWTH"
                 | "HSTACK"
                 | "INDIRECT"
                 | "LAMBDA"
                 | "LET"
+                | "LINEST"
+                | "LOGEST"
                 | "MAKEARRAY"
                 | "MAP"
+                | "MINVERSE"
                 | "MMULT"
+                | "MODE.MULT"
+                | "MUNIT"
                 | "OFFSET"
+                | "RANDARRAY"
                 | "REDUCE"
+                | "REGEXEXTRACT"
                 | "SCAN"
                 | "SEQUENCE"
                 | "SORT"
@@ -142,6 +193,8 @@ impl LibFn {
                 | "TOCOL"
                 | "TOROW"
                 | "TRANSPOSE"
+                | "TREND"
+                | "TRIMRANGE"
                 | "UNIQUE"
                 | "VSTACK"
                 | "WRAPCOLS"
@@ -159,7 +212,15 @@ impl LibFn {
                     | "ACCRINTM"
                     | "AMORDEGRC"
                     | "AMORLINC"
+                    | "BESSELI"
+                    | "BESSELJ"
+                    | "BESSELK"
+                    | "BESSELY"
+                    | "BIN2DEC"
+                    | "BIN2HEX"
+                    | "BIN2OCT"
                     | "COMPLEX"
+                    | "CONVERT"
                     | "COUPDAYBS"
                     | "COUPDAYS"
                     | "COUPDAYSNC"
@@ -168,6 +229,10 @@ impl LibFn {
                     | "COUPPCD"
                     | "CUMIPMT"
                     | "CUMPRINC"
+                    | "DEC2BIN"
+                    | "DEC2HEX"
+                    | "DEC2OCT"
+                    | "DELTA"
                     | "DISC"
                     | "DOLLARDE"
                     | "DOLLARFR"
@@ -175,12 +240,24 @@ impl LibFn {
                     | "EDATE"
                     | "EFFECT"
                     | "EOMONTH"
+                    | "ERF"
+                    | "ERF.PRECISE"
+                    | "ERFC"
+                    | "ERFC.PRECISE"
+                    | "FACTDOUBLE"
+                    | "GESTEP"
+                    | "HEX2BIN"
+                    | "HEX2DEC"
+                    | "HEX2OCT"
                     | "INTRATE"
                     | "ISEVEN"
                     | "ISODD"
                     | "MDURATION"
                     | "MROUND"
                     | "NOMINAL"
+                    | "OCT2BIN"
+                    | "OCT2DEC"
+                    | "OCT2HEX"
                     | "ODDFPRICE"
                     | "ODDFYIELD"
                     | "ODDLPRICE"
@@ -191,6 +268,7 @@ impl LibFn {
                     | "QUOTIENT"
                     | "RANDBETWEEN"
                     | "RECEIVED"
+                    | "SQRTPI"
                     | "TBILLEQ"
                     | "TBILLPRICE"
                     | "TBILLYIELD"
@@ -205,7 +283,7 @@ impl LibFn {
     /// 共有式でまとめて計算できるか（要素ごとの関数で、引数の数が正しい）。
     pub(crate) fn vectorizable(self, args: usize) -> bool {
         !self.is_volatile()
-            && !matches!(self.def().kind, Kind::Raw(..) | Kind::Ref(..))
+            && matches!(self.def().kind, Kind::Each(_) | Kind::EachErr(_))
             && self.info().accepts(args)
     }
 
@@ -218,6 +296,7 @@ impl LibFn {
         let (f, errors) = match self.def().kind {
             Kind::Each(f) => (f, false),
             Kind::EachErr(f) => (f, true),
+            Kind::Outside(e) => return Val::Err(e),
             Kind::Raw(..) | Kind::Ref(..) => return Val::Err(Error::Value),
         };
         if !errors && let Some(Val::Err(e)) = v.iter().find(|x| matches!(x, Val::Err(_))) {
@@ -244,6 +323,9 @@ impl LibFn {
     pub(crate) fn call(self, args: &[Expr], cx: &Context<'_>) -> Val {
         if !self.info().accepts(args.len()) {
             return Val::Err(Error::Value);
+        }
+        if let Kind::Outside(e) = self.def().kind {
+            return Val::Err(e);
         }
         if let Kind::Raw(f, _) = self.def().kind {
             return match f(args, cx) {
@@ -277,6 +359,8 @@ impl LibFn {
 pub(crate) fn infos() -> impl Iterator<Item = &'static FuncInfo> {
     table::TABLE.iter().map(|d| &d.info)
 }
+
+pub(crate) use probe::trimmed;
 
 /// 配列の引数があれば要素ごとに `f` を呼ぶ（1 行・1 列は広げ、はみ出た部分は `#N/A`）。
 pub(crate) fn lift(vals: &[Val], f: &dyn Fn(&[Val]) -> Val) -> Val {

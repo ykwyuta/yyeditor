@@ -78,7 +78,7 @@ fn poisson_term(a: f64, x: f64) -> f64 {
 }
 
 /// 正則化した不完全ガンマ関数（下側・上側）。
-fn gamma_pq(a: f64, x: f64) -> (f64, f64) {
+pub(super) fn gamma_pq(a: f64, x: f64) -> (f64, f64) {
     if x <= 0.0 {
         return (0.0, 1.0);
     }

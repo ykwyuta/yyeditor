@@ -155,6 +155,11 @@ fn single(r: Raw, cx: &Context<'_>) -> Result<Val, Error> {
     }
 }
 
+/// `SINGLE(値)`（`@` と同じ）。
+pub(super) fn single_value(args: &[Expr], cx: &Context<'_>) -> Val {
+    eval(&Expr::At(Box::new(args[0].clone())), cx)
+}
+
 /// 引数の数が合わなければ `#VALUE!`（要素ごとではなく全体）。
 fn check(l: &Lambda, n: usize) -> Result<(), Error> {
     if l.accepts(n) {

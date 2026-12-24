@@ -50,6 +50,8 @@ pub(crate) enum Raw {
     Many(usize, usize, Vec<Result<(usize, Area), Error>>),
     /// 3 次元の参照（始めと終わりのシート。集計の関数だけが受け取れる）
     Span(usize, usize, Area),
+    /// 参照の和（`(A1,B2)`。集計の関数などだけが受け取れる）
+    Areas(Vec<(usize, Area)>),
 }
 
 impl Raw {
@@ -62,6 +64,7 @@ impl Raw {
             Raw::V(v) => Arg::V(v),
             Raw::R(s, a) => Arg::R(s, clamp(cx, s, &a)),
             Raw::Span(..) => Arg::V(Val::Err(Error::Ref)),
+            Raw::Areas(_) => Arg::V(Val::Err(Error::Value)),
             // 1 つずつの範囲として受け取る関数（`SUBTOTAL`・`N` など）のほかでは使えない
             Raw::Many(r, c, _) => Arg::V(Val::Array(Arc::new(Array::new(
                 r,
@@ -186,6 +189,14 @@ impl Lambda {
             scope: None,
             offset: 0,
             height: 2,
+        }
+    }
+
+    /// 組み込みの関数なら、その名前。
+    pub(crate) fn func_name(&self) -> Option<&str> {
+        match &self.body {
+            Body::Func(f) => Some(f.name()),
+            Body::Expr(_) => None,
         }
     }
 
@@ -328,6 +339,26 @@ pub(crate) fn resolve(e: &Expr, cx: &Context<'_>) -> Raw {
         Expr::Call(Func::If, args) if (2..=3).contains(&args.len()) => func::if_(args, cx),
         Expr::Call(Func::Range, args) => at(joined(args, cx)),
         Expr::Call(Func::Spilled, args) => at(spilled(args, cx)),
+        Expr::Call(Func::Cross, args) => at(crossed(args, cx)),
+        Expr::Call(Func::Union, args) => {
+            let mut list = Vec::new();
+            for a in args {
+                match resolve(a, cx) {
+                    Raw::R(s, a) => list.push((s, a)),
+                    Raw::Areas(l) => list.extend(l),
+                    Raw::V(Val::Err(e)) => return Raw::err(e),
+                    _ => return Raw::err(Error::Value),
+                }
+            }
+            Raw::Areas(list)
+        }
+        Expr::Call(Func::Trim(lead, tail), args) => match &args[..] {
+            [x] => {
+                let how = u8::from(*lead) + 2 * u8::from(*tail);
+                crate::ext::trimmed(resolve(x, cx), how, how, cx)
+            }
+            _ => Raw::err(Error::Value),
+        },
         Expr::Call(Func::Invoke, args) => match args.split_first() {
             Some((f, args)) => call_value(resolve(f, cx), args, cx),
             None => Raw::err(Error::Value),
@@ -423,6 +454,40 @@ fn joined(args: &[Expr], cx: &Context<'_>) -> Result<(usize, Area), Error> {
     Ok((s, area))
 }
 
+/// `A1:B5 B2:C3`: 共通部分（なければ `#NULL!`）。
+fn crossed(args: &[Expr], cx: &Context<'_>) -> Result<(usize, Area), Error> {
+    let mut out: Option<(usize, Area)> = None;
+    for e in args {
+        let (s, b) = match resolve(e, cx) {
+            Raw::R(s, a) => (s, a),
+            Raw::V(Val::Err(e)) => return Err(e),
+            _ => return Err(Error::Value),
+        };
+        out = Some(match out {
+            None => (s, b),
+            Some((t, _)) if t != s => return Err(Error::Value),
+            Some((_, a)) if !a.intersects(&b) => return Err(Error::Null),
+            Some((_, a)) => (
+                s,
+                Area {
+                    r0: a.r0.max(b.r0),
+                    c0: a.c0.max(b.c0),
+                    r1: a.r1.min(b.r1),
+                    c1: a.c1.min(b.c1),
+                    abs: [true; 4],
+                    // 列全体どうしなら列全体のまま
+                    kind: if a.kind == b.kind {
+                        a.kind
+                    } else {
+                        AreaKind::Range
+                    },
+                },
+            ),
+        });
+    }
+    out.ok_or(Error::Value)
+}
+
 /// `A1#`: スピルした範囲。
 fn spilled(args: &[Expr], cx: &Context<'_>) -> Result<(usize, Area), Error> {
     let [e] = args else {
@@ -459,22 +524,23 @@ fn span(book: &str, a: &str, b: &str, r: &crate::Ref, cx: &Context<'_>) -> Resul
     })
 }
 
-/// 引数が 3 次元の参照（それを指す名前も）か。
+/// 引数が 3 次元の参照・参照の和（それを指す名前も）か。
 pub(crate) fn is_span(e: &Expr, cx: &Context<'_>) -> bool {
     match e {
         Expr::Ref(r) => r.sheet.as_deref().is_some_and(|s| {
             crate::parse::split_sheet(s).2.is_some() && cx.grid.sheet(s).is_none()
         }),
         Expr::Paren(x) => is_span(x, cx),
+        Expr::Call(Func::Union, _) => true,
         Expr::Name(n) => match Scope::find(cx.scope, n) {
-            Some(b) => matches!(b, Bound::Raw(Raw::Span(..))),
+            Some(b) => matches!(b, Bound::Raw(Raw::Span(..) | Raw::Areas(_))),
             None => cx.grid.name(cx.sheet, n).is_some_and(|x| {
                 // 名前が別の名前を指すときは追わない（循環することがある）
                 let mut x = &*x;
                 while let Expr::Paren(y) = x {
                     x = y;
                 }
-                matches!(x, Expr::Ref(_)) && is_span(x, cx)
+                matches!(x, Expr::Ref(_) | Expr::Call(Func::Union, _)) && is_span(x, cx)
             }),
         },
         _ => false,

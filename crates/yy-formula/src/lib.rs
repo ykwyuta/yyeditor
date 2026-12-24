@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 mod adjust;
 mod assist;
+mod collate;
 mod criteria;
 mod eval;
 mod ext;
@@ -28,6 +29,7 @@ pub use adjust::{Edit, adjust};
 pub use assist::{
     FuncInfo, RefSpan, Typing, area_text, functions, refs_in, sheet_prefix, toggle_abs, typing,
 };
+pub use collate::cmp_text;
 pub use eval::{Context, Lambda, Scope, eval};
 pub use file::{
     FileError, evaluable, for_file, from_legacy, has_lambda, has_subtotal, is_dynamic, is_volatile,
@@ -195,6 +197,26 @@ pub enum Cell<'a> {
     Err(Error),
 }
 
+/// セルの見た目のうち、`CELL` が返すもの。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Look {
+    /// 表示形式（Excel の書式記号。なければ標準）
+    pub format: Option<Arc<str>>,
+    /// 文字の配置
+    pub align: Align,
+    /// 列幅（文字数。既定なら `None`）
+    pub width: Option<f64>,
+}
+
+/// 文字の配置（`CELL("prefix")` 用）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Align {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
 /// セルの読み方。行・列は 0 始まりの格子の位置。
 pub trait Grid {
     /// シートの名前 → 番号（大文字・小文字を区別しない。`[Book2.xlsx]Sheet1` はほかのブックのシート）。
@@ -264,6 +286,26 @@ pub trait Grid {
         false
     }
 
+    /// シートの数（ほかのブックのシートは数えない）。
+    fn sheet_count(&self) -> usize {
+        1
+    }
+
+    /// シートの名前。
+    fn sheet_name(&self, _sheet: usize) -> Option<Arc<str>> {
+        None
+    }
+
+    /// ブックのファイル（保存していなければ `None`）。
+    fn book_path(&self) -> Option<Arc<str>> {
+        None
+    }
+
+    /// セルの見た目（`CELL` 用）。
+    fn look(&self, _sheet: usize, _row: u64, _col: u32) -> Look {
+        Look::default()
+    }
+
     /// `CBL.MOVE`: 送り出しの範囲（シート・範囲）を受け取りの範囲へ COBOL の MOVE で送った値（受け取りの
     /// 範囲の大きさの配列）。行数は呼ぶ側が揃えてある。COBOL の型を知る側が作る（既定は `#VALUE!`）。
     fn cobol_move(&self, _src: (usize, Area), _dst: (usize, Area)) -> Val {
@@ -331,13 +373,6 @@ pub fn col_name(mut c: u32) -> String {
     }
     s.reverse();
     String::from_utf8(s).expect("ascii")
-}
-
-/// 文字列を比べる（大文字・小文字を区別しない）。
-pub fn cmp_text(a: &str, b: &str) -> std::cmp::Ordering {
-    let x = a.chars().flat_map(char::to_lowercase);
-    let y = b.chars().flat_map(char::to_lowercase);
-    x.cmp(y)
 }
 
 /// 大文字・小文字を区別せずに等しいか。

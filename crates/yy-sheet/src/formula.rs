@@ -667,6 +667,47 @@ impl Grid for BookGrid<'_> {
         }
     }
 
+    fn sheet_count(&self) -> usize {
+        self.book.sheets.len()
+    }
+
+    fn sheet_name(&self, sheet: usize) -> Option<Arc<str>> {
+        let Some(other) = sheet.checked_sub(self.book.sheets.len()) else {
+            return Some(self.book.sheets[sheet].name.clone());
+        };
+        let mut all = self
+            .book
+            .links
+            .iter()
+            .flat_map(|l| l.sheets.iter().map(|s| (&l.name, &s.name)));
+        all.nth(other)
+            .map(|(book, name)| format!("[{book}]{name}").into())
+    }
+
+    fn book_path(&self) -> Option<Arc<str>> {
+        self.book.file.clone()
+    }
+
+    fn look(&self, sheet: usize, row: u64, col: u32) -> yy_formula::Look {
+        let Some(s) = self.book.sheets.get(sheet) else {
+            return yy_formula::Look::default();
+        };
+        let style = s.style_at(row, col);
+        yy_formula::Look {
+            format: style.num_fmt,
+            align: match style.align {
+                Some(crate::style::HAlign::Center) => yy_formula::Align::Center,
+                Some(crate::style::HAlign::Right) => yy_formula::Align::Right,
+                _ => yy_formula::Align::Left,
+            },
+            // ファイルの列幅は余白を含む
+            width: s
+                .col_widths
+                .get(&col)
+                .map(|w| (f64::from(*w) - 0.71).max(0.0)),
+        }
+    }
+
     fn table(&self, name: &str) -> Option<(usize, &yy_formula::Table)> {
         crate::tables::find_table(self.book, name).map(|(i, t)| (i, &t.table))
     }
@@ -959,6 +1000,11 @@ fn own_refs(e: &Expr, sheet: usize, book: &Workbook, out: &mut Vec<(usize, yy_fo
         {
             args[1..].iter().for_each(|a| own_refs(a, sheet, book, out))
         }
+        // 位置・形・式だけを見る関数は、参照の値を読まない
+        Expr::Call(yy_formula::Func::Lib(f), args) if f.looks_only(args) => args
+            .iter()
+            .filter(|a| !matches!(a, Expr::Ref(_)))
+            .for_each(|a| own_refs(a, sheet, book, out)),
         Expr::Call(_, args) => args.iter().for_each(|a| own_refs(a, sheet, book, out)),
         _ => {}
     }
@@ -2194,6 +2240,42 @@ mod tests {
         DAY.store(8, Ordering::SeqCst);
         put(&mut d, 5, 5, 1.0.into());
         assert_eq!(val(&d, 0, 1), 46304.0.into());
+    }
+
+    #[test]
+    fn functions_that_look_at_the_book() {
+        let ctx = Context::for_tests();
+        let mut d = Document::with_book(ctx, Workbook::default());
+        d.path = Some("C:\\data\\売上.xlsx".into());
+        let sheet = d.book.sheets[0].name.clone();
+        // 自分のセルを指しても循環しない
+        formula(&mut d, 0, 0, "=ROW(A1)+COLUMNS(A1:C1)+SHEET(A1)");
+        assert_eq!(val(&d, 0, 0), 5.0.into());
+        formula(&mut d, 0, 1, "=FORMULATEXT(A1)");
+        formula(&mut d, 0, 2, "=ISFORMULA(A1)");
+        formula(&mut d, 0, 3, "=SHEETS()");
+        formula(&mut d, 0, 4, "=CELL(\"filename\",A1)");
+        formula(&mut d, 0, 5, "=CELL(\"width\",H1)");
+        assert_eq!(val(&d, 0, 1), "=ROW(A1)+COLUMNS(A1:C1)+SHEET(A1)".into());
+        assert_eq!(val(&d, 0, 2), Value::Bool(true));
+        assert_eq!(val(&d, 0, 3), 1.0.into());
+        let file = format!("C:\\data\\[売上.xlsx]{sheet}");
+        assert_eq!(val(&d, 0, 4), file.as_str().into());
+        // 参照先の式・シートの数・列の幅が変われば付いてくる
+        put(&mut d, 0, 0, 1.0.into());
+        assert_eq!(val(&d, 0, 1), Value::Error(CellError::NA));
+        assert_eq!(val(&d, 0, 2), Value::Bool(false));
+        d.edit(|b, _| {
+            b.sheets.push(crate::Sheet::new("Second"));
+            Arc::make_mut(&mut b.sheets[0].col_widths).insert(7, 20.71);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(val(&d, 0, 3), 2.0.into());
+        assert_eq!(val(&d, 0, 5), 20.0.into());
+        // 外部への接続が要る関数は、入力しても接続せずにエラーになる
+        formula(&mut d, 1, 0, "=WEBSERVICE(\"http://example.invalid/\")");
+        assert_eq!(val(&d, 1, 0), Value::Error(CellError::Value));
     }
 
     #[test]

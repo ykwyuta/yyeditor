@@ -345,6 +345,7 @@ pub fn open(ctx: &Context, path: &Path, progress: Progress<'_>) -> io::Result<Lo
         },
         names: Arc::default(),
         links: Arc::new(books),
+        file: None,
     };
     let mut kept_parts = Vec::new();
     for (s, p) in parts {

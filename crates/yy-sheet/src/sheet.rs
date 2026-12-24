@@ -997,6 +997,8 @@ pub struct Workbook {
     pub names: Arc<Vec<crate::formula::Name>>,
     /// ほかのブックへのリンク（保存されていた値）
     pub links: Arc<Vec<crate::links::Link>>,
+    /// ファイルの場所（保存していなければ `None`。`CELL("filename")` 用）
+    pub file: Option<Arc<str>>,
 }
 
 /// 行の高さの下限・上限（既定の行の高さの何倍か）
@@ -1083,6 +1085,7 @@ impl Default for Workbook {
             date_system: DateSystem::D1900,
             names: Arc::default(),
             links: Arc::default(),
+            file: None,
         }
     }
 }
@@ -1146,6 +1149,7 @@ impl Document {
             self.book = before;
             return Err(e);
         }
+        self.sync_path();
         if self.defer_recalc {
             self.recalc_pending |= self.book.sheets.iter().any(|s| !s.formulas.is_empty());
         } else {
@@ -1166,11 +1170,17 @@ impl Document {
         let s = &mut self.book.sheets[sheet];
         s.view = view;
         s.formulas.touch_view();
+        self.sync_path();
         if self.defer_recalc {
             self.recalc_pending |= self.book.sheets.iter().any(|s| !s.formulas.is_empty());
         } else {
             crate::formula::recalc(&mut self.book, &self.ctx);
         }
+    }
+
+    /// `CELL("filename")` が返すファイルの場所を、文書に合わせる。
+    fn sync_path(&mut self) {
+        self.book.file = self.path.as_ref().map(|p| p.to_string_lossy().into());
     }
 
     /// 任された再計算を引き取る（計算するブックの写し。計算したら [`Document::put_recalc`]）。
@@ -1347,6 +1357,7 @@ mod tests {
             date_system: DateSystem::D1900,
             names: Arc::default(),
             links: Arc::default(),
+            file: None,
         };
         crate::formula::recalc(&mut book, &ctx);
         let s = &book.sheets[0];
@@ -1389,6 +1400,7 @@ mod tests {
                 date_system: DateSystem::D1900,
                 names: Arc::default(),
                 links: Arc::default(),
+                file: None,
             },
         );
         let s = &doc.book.sheets[0];

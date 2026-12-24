@@ -56,6 +56,26 @@ impl fmt::Display for Expr {
                 write!(f, "{}:{}", args[0], args[1])
             }
             Expr::Call(crate::Func::Spilled, args) if args.len() == 1 => write!(f, "{}#", args[0]),
+            Expr::Call(crate::Func::Cross, args) if args.len() == 2 => {
+                write!(f, "{} {}", args[0], args[1])
+            }
+            Expr::Call(crate::Func::Union, args) => {
+                for (i, a) in args.iter().enumerate() {
+                    if i > 0 {
+                        f.write_char(',')?;
+                    }
+                    write!(f, "{a}")?;
+                }
+                Ok(())
+            }
+            Expr::Call(crate::Func::Trim(lead, tail), args) if matches!(&args[..], [Expr::Ref(r)] if r.area.kind != AreaKind::Cell) =>
+            {
+                // 最後の `:` に `.` を付ける（シートの名前にも `:` があり得る）
+                let t = args[0].to_string();
+                let (a, b) = t.rsplit_once(':').unwrap_or((&t, ""));
+                let dot = |on: bool| if on { "." } else { "" };
+                write!(f, "{a}{}:{}{b}", dot(*lead), dot(*tail))
+            }
             Expr::Call(func, args) => {
                 let (func, args) = match (func, args.split_first()) {
                     (crate::Func::Invoke, Some((x, rest))) => {

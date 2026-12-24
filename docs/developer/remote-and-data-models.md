@@ -28,7 +28,7 @@ Excelのファイルの中だけの書き方（`_xlfn.`、配列の式、日本�
 [tables](../../crates/yy-sheet/src/tables.rs)は`.xlsx`のテーブル（`表1[金額]`）で、見出しのセルと列の名前を編集のたびに
 そろえます（違うとExcelが修復するため）。[links](../../crates/yy-sheet/src/links.rs)はほかのブックの保存済みの値で、評価では
 このブックのシートの後ろに続く番号のシートとして読みます。3次元の参照は集計の関数だけがシートごとの範囲に分けて受け取ります。
-`yy-formula/src/tests/excel.tsv`は本物のExcelの答えで、財務・分布・複素数・データベースの関数と突き合わせます。
+`yy-formula/src/tests/excel.tsv`は本物のExcelの答えで、財務・分布・複素数・データベース・工学・回帰・正規表現・集計表などの関数と突き合わせます。
 財務の関数はExcelの日数の数え方の癖（月末の扱い、期間を1つずつ戻るときの日のずれ）まで合わせており、
 [bond](../../crates/yy-formula/src/ext/bond.rs)のコメントに規則を書いてあります。
 ほかのブックを使うブックを書くときは`fullCalcOnLoad`を付けません。`fileVersion`・`calcId`・`calcFeatures`と、計算のたびに
@@ -36,6 +36,11 @@ Excelのファイルの中だけの書き方（`_xlfn.`、配列の式、日本�
 `SUMIFS`などがエラーになります。
 関数を足すときは[ext/table](../../crates/yy-formula/src/ext/table.rs)に説明と引数を書き、ヘルプの関数の表にも加えます
 （`help.rs`の試験が照合します）。
+外部への接続やほかのプログラムの実行が要る関数（`WEBSERVICE`・`CUBE…`・`RTD`など）は表の`Outside`で、接続せず計算もしません。
+`evaluable`が偽を返すので、`.xlsx`にあった値は`Kept`のまま残ります。`ISFORMULA`・`SHEET`・`CELL`などは`Grid`の
+`sheet_name`・`book_path`・`look`でブックを調べ、位置だけを見る引数（`looks_only`）は計算の依存に数えません。
+[ets](../../crates/yy-formula/src/ext/ets.rs)の始めの値・更新式・信頼区間はExcelの答えから確かめたものですが、平滑化の係数の選び方と
+季節の自動検出は近似です。文字列の順は[collate](../../crates/yy-formula/src/collate.rs)がExcelの日本語の並びに合わせます（漢字は文字コード順）。
 [chart](../../crates/yy-sheet/src/chart/mod.rs)は参照だけを持つグラフのモデル、
 [chart/layout](../../crates/yy-sheet/src/chart/layout.rs)は描く図形を求める計算で、描画は`yy-ui-win`の`grid`が行います。
 読んだグラフは元のXMLも持ち、書き戻すときは参照だけを置き換えます。

@@ -21,6 +21,14 @@ macro_rules! unary {
     )*};
 }
 
+fn over(a: f64, b: f64) -> Result<f64, Error> {
+    if b == 0.0 {
+        Err(Error::Div0)
+    } else {
+        Ok(a / b)
+    }
+}
+
 fn positive(x: f64) -> Result<f64, Error> {
     if x > 0.0 { Ok(x) } else { Err(Error::Num) }
 }
@@ -43,6 +51,22 @@ unary! {
     tanh => |x| Ok(x.tanh());
     degrees => |x| Ok(x.to_degrees());
     radians => |x| Ok(x.to_radians());
+    asinh => |x| {
+        // Excel は公式のまま計算する（小さい値の桁落ち・大きい値の桁あふれも同じ）
+        let a = x.abs();
+        let r = (a + (a * a + 1.0).sqrt()).ln();
+        if r.is_finite() { Ok(r.copysign(x)) } else { Err(Error::Num) }
+    };
+    acosh => |x| if x < 1.0 { Err(Error::Num) } else { Ok((x + (x * x - 1.0).sqrt()).ln()) };
+    atanh => |x| if x.abs() >= 1.0 { Err(Error::Num) } else { Ok(x.atanh()) };
+    acoth => |x| if x.abs() <= 1.0 { Err(Error::Num) } else { Ok((1.0 / x).atanh()) };
+    acot => |x| Ok(std::f64::consts::FRAC_PI_2 - x.atan());
+    cot => |x| super::trig::sin_cos(x).and_then(|(s, c)| over(c, s));
+    csc => |x| super::trig::sin_cos(x).and_then(|(s, _)| over(1.0, s));
+    sec => |x| super::trig::sin_cos(x).and_then(|(_, c)| over(1.0, c));
+    coth => |x| over(1.0, x.tanh());
+    csch => |x| over(1.0, x.sinh());
+    sech => |x| over(1.0, x.cosh());
     even => |x| Ok(away(x, |a| (a / 2.0).ceil() * 2.0));
     odd => |x| Ok(if x == 0.0 { 1.0 } else { away(x, |a| ((a - 1.0) / 2.0).ceil().max(0.0) * 2.0 + 1.0) });
     fact => |x| {
@@ -89,7 +113,7 @@ pub(super) fn atan2(v: &[Val], cx: &Context<'_>) -> R {
 }
 
 /// 倍数に切り上げ・切り捨て（`CEILING`・`FLOOR`）。
-fn multiple(x: f64, step: f64, up: bool) -> f64 {
+pub(super) fn multiple(x: f64, step: f64, up: bool) -> f64 {
     let q = snap15(x / step);
     let r = snap15((if up { q.ceil() } else { q.floor() }) * step);
     if r == 0.0 { 0.0 } else { r }
@@ -184,6 +208,277 @@ fn choose(v: &[Val], cx: &Context<'_>, ordered: bool) -> R {
         }
     }
     Ok(Val::Num(r.round()))
+}
+
+/// `COMBINA`・`PERMUTATIONA` の引数の上限（2^48 - 1）。
+const LIMIT: f64 = 281_474_976_710_655.0;
+
+/// 重複を許す組み合わせ。
+pub(super) fn combina(v: &[Val], cx: &Context<'_>) -> R {
+    let (a, k) = (n(v, 0, cx)?.trunc(), n(v, 1, cx)?.trunc());
+    if a < 0.0 || k < 0.0 || a == 0.0 && k > 0.0 || a >= LIMIT || k >= LIMIT {
+        return Err(Error::Num);
+    }
+    if k == 0.0 {
+        return Ok(Val::Num(1.0));
+    }
+    choose(&[Val::Num(a + k - 1.0), Val::Num(k)], cx, false)
+}
+
+/// 重複を許す順列。
+pub(super) fn permutationa(v: &[Val], cx: &Context<'_>) -> R {
+    let (a, k) = (n(v, 0, cx)?, n(v, 1, cx)?);
+    if a < 0.0 || k < 0.0 || a >= LIMIT || k >= LIMIT {
+        return Err(Error::Num);
+    }
+    Ok(Val::Num(a.trunc().powf(k.trunc())))
+}
+
+pub(super) fn sqrtpi(v: &[Val], cx: &Context<'_>) -> R {
+    let x = super::eng::strict(v, 0, cx)?;
+    super::need(x >= 0.0)?;
+    Ok(Val::Num((x * std::f64::consts::PI).sqrt()))
+}
+
+/// 1 つおきの積。
+pub(super) fn factdouble(v: &[Val], cx: &Context<'_>) -> R {
+    let k = super::eng::strict(v, 0, cx)?;
+    super::need((-1.0..=1000.0).contains(&k))?;
+    let k = k.trunc();
+    let mut r = 1.0;
+    let mut i = k;
+    while i > 1.0 {
+        r *= i;
+        i -= 2.0;
+    }
+    Ok(Val::Num(r))
+}
+
+/// 和の階乗を、それぞれの階乗の積で割った値。
+pub(super) fn multinomial(args: &[Expr], cx: &Context<'_>) -> Val {
+    let go = || -> R {
+        let (mut sum, mut r) = (0.0, 1.0);
+        for a in args {
+            let v = eval(a, cx);
+            if matches!(v, Val::Bool(_)) {
+                return Err(Error::Value);
+            }
+            for x in &super::to_matrix(v)?.data {
+                let k = match x {
+                    Val::Bool(_) => return Err(Error::Value),
+                    x => crate::eval::num(x, cx.sys)?.trunc(),
+                };
+                super::need((0.0..=170.0).contains(&k))?;
+                for i in 1..=k as u32 {
+                    sum += 1.0;
+                    r *= sum / f64::from(i);
+                }
+            }
+        }
+        super::need(sum <= 170.0)?;
+        Ok(Val::Num(if r < 9e15 { r.round() } else { r }))
+    };
+    done(go())
+}
+
+/// `SERIESSUM(x, 初めの次数, 次数の増分, 係数)`。
+pub(super) fn seriessum(args: &[Expr], cx: &Context<'_>) -> Val {
+    let go = || -> R {
+        let one = |i: usize| match crate::eval::resolve(&args[i], cx) {
+            Raw::R(_, a) if a.rows() > 1 || a.cols() > 1 => Err(Error::Value),
+            r => match r.val(cx) {
+                Val::Bool(_) => Err(Error::Value),
+                v => crate::eval::num(&v, cx.sys),
+            },
+        };
+        let (x, first, step) = (one(0)?, one(1)?, one(2)?);
+        let k = eval(&args[3], cx);
+        let single = !matches!(k, Val::Array(_));
+        let mut t = 0.0;
+        for (i, c) in super::to_matrix(k)?.data.iter().enumerate() {
+            let c = match c {
+                Val::Num(c) => *c,
+                Val::Empty => 0.0,
+                Val::Err(e) => return Err(*e),
+                Val::Text(_) if single => crate::eval::num(c, cx.sys)?,
+                _ => return Err(Error::Value),
+            };
+            let p = first + i as f64 * step;
+            super::need(x != 0.0 || p > 0.0)?;
+            let w = x.powf(p);
+            // 負の数の、整数でない乗は 0 として足す
+            t += if w.is_nan() { 0.0 } else { c * w };
+        }
+        super::need(t.is_finite())?;
+        Ok(Val::Num(t))
+    };
+    done(go())
+}
+
+/// 2 つの範囲の同じ位置の値から求めた値の合計。
+fn sum_pairs(args: &[Expr], cx: &Context<'_>, f: fn(f64, f64) -> f64) -> Val {
+    done(
+        super::stat::paired(&args[0], &args[1], cx)
+            .map(|v| Val::Num(v.into_iter().map(|(x, y)| f(x, y)).sum())),
+    )
+}
+
+pub(super) fn sumx2my2(args: &[Expr], cx: &Context<'_>) -> Val {
+    sum_pairs(args, cx, |x, y| x * x - y * y)
+}
+
+pub(super) fn sumx2py2(args: &[Expr], cx: &Context<'_>) -> Val {
+    sum_pairs(args, cx, |x, y| x * x + y * y)
+}
+
+pub(super) fn sumxmy2(args: &[Expr], cx: &Context<'_>) -> Val {
+    sum_pairs(args, cx, |x, y| (x - y) * (x - y))
+}
+
+/// `PERCENTOF(一部, 全体)`: 合計の割合。
+pub(super) fn percentof(args: &[Expr], cx: &Context<'_>) -> Val {
+    let sum = |i: usize| {
+        let mut t = 0.0;
+        each_number(&args[i..=i], cx, &mut |x| t += x).map(|()| t)
+    };
+    done(sum(0).and_then(|a| over(a, sum(1)?)).map(Val::Num))
+}
+
+/// 正方行列（数値だけ）。
+fn square(e: &Expr, cx: &Context<'_>) -> Result<(usize, Vec<f64>), Error> {
+    let m = matrix(e, cx)?;
+    if m.rows != m.cols || m.rows > 1000 {
+        return Err(Error::Value);
+    }
+    let v = m
+        .data
+        .iter()
+        .map(|v| match v {
+            Val::Num(x) => Ok(*x),
+            Val::Err(e) => Err(*e),
+            _ => Err(Error::Value),
+        })
+        .collect::<Result<_, _>>()?;
+    Ok((m.rows, v))
+}
+
+/// LU 分解（行の入れ替えも返す。0 で割るしかなければ `None`）。
+fn factor(k: usize, a: &mut [f64]) -> Option<(Vec<usize>, f64)> {
+    let mut order: Vec<usize> = (0..k).collect();
+    let mut sign = 1.0;
+    for c in 0..k {
+        let p = (c..k).fold(c, |b, r| {
+            if a[r * k + c].abs() > a[b * k + c].abs() {
+                r
+            } else {
+                b
+            }
+        });
+        if a[p * k + c] == 0.0 {
+            return None;
+        }
+        if p != c {
+            (0..k).for_each(|i| a.swap(p * k + i, c * k + i));
+            order.swap(p, c);
+            sign = -sign;
+        }
+        for r in c + 1..k {
+            let f = a[r * k + c] / a[c * k + c];
+            a[r * k + c] = f;
+            for i in c + 1..k {
+                a[r * k + i] -= f * a[c * k + i];
+            }
+        }
+    }
+    Some((order, sign))
+}
+
+pub(super) fn mdeterm(args: &[Expr], cx: &Context<'_>) -> Val {
+    done(square(&args[0], cx).map(|(k, mut a)| {
+        Val::Num(match factor(k, &mut a) {
+            Some((_, sign)) => (0..k).fold(sign, |t, i| t * a[i * k + i]),
+            None => 0.0,
+        })
+    }))
+}
+
+pub(super) fn minverse(args: &[Expr], cx: &Context<'_>) -> Val {
+    let go = || -> R {
+        let (k, mut a) = square(&args[0], cx)?;
+        let (order, _) = factor(k, &mut a).ok_or(Error::Num)?;
+        let mut out = vec![0.0; k * k];
+        for c in 0..k {
+            let mut x: Vec<f64> = order.iter().map(|&o| f64::from(u8::from(o == c))).collect();
+            for r in 0..k {
+                for i in 0..r {
+                    x[r] -= a[r * k + i] * x[i];
+                }
+            }
+            for r in (0..k).rev() {
+                for i in r + 1..k {
+                    x[r] -= a[r * k + i] * x[i];
+                }
+                x[r] /= a[r * k + r];
+            }
+            for (r, v) in x.into_iter().enumerate() {
+                super::need(v.is_finite())?;
+                out[r * k + c] = v;
+            }
+        }
+        let out = out
+            .into_iter()
+            .map(|x| Val::Num(if x == 0.0 { 0.0 } else { x }));
+        Ok(super::array(k, k, out.collect()))
+    };
+    done(go())
+}
+
+/// 単位行列。
+pub(super) fn munit(args: &[Expr], cx: &Context<'_>) -> Val {
+    let one = |v: &Val| -> R {
+        let k = crate::eval::num(v, cx.sys)?.trunc();
+        if !(1.0..=1000.0).contains(&k) {
+            return Err(Error::Value);
+        }
+        let k = k as usize;
+        let data = (0..k * k).map(|i| Val::Num(f64::from(u8::from(i / k == i % k))));
+        Ok(super::array(k, k, data.collect()))
+    };
+    match eval(&args[0], cx) {
+        Val::Err(e) => Val::Err(e),
+        v @ Val::Array(_) => super::lift(&[v], &|x| done(one(&x[0]))),
+        v => done(one(&v)),
+    }
+}
+
+/// `RANDARRAY([行], [列], [最小], [最大], [整数])`。
+pub(super) fn randarray(args: &[Expr], cx: &Context<'_>) -> Val {
+    let go = || -> R {
+        let size = |i: usize| -> Result<f64, Error> {
+            let k = crate::func::opt_num(args, i, 1.0, cx)?.trunc();
+            if k < 0.0 { Err(Error::Value) } else { Ok(k) }
+        };
+        let (rows, cols) = (size(0)?, size(1)?);
+        let lo = crate::func::opt_num(args, 2, 0.0, cx)?;
+        let hi = crate::func::opt_num(args, 3, 1.0, cx)?;
+        let whole = crate::func::opt_bool(args, 4, false, cx)?;
+        if lo > hi || whole && (lo != lo.trunc() || hi != hi.trunc()) {
+            return Err(Error::Value);
+        }
+        if rows * cols > crate::eval::MAX_ARRAY as f64 {
+            return Err(Error::Spill);
+        }
+        let (rows, cols) = (rows as usize, cols as usize);
+        let data = (0..rows * cols).map(|_| {
+            Val::Num(if whole {
+                (lo + (random() * (hi - lo + 1.0)).floor()).min(hi)
+            } else {
+                lo + random() * (hi - lo)
+            })
+        });
+        Ok(super::array(rows, cols, data.collect()))
+    };
+    done(go())
 }
 
 pub(super) fn combin(v: &[Val], cx: &Context<'_>) -> R {

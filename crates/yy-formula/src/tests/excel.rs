@@ -40,19 +40,33 @@ fn ask(g: &dyn Grid, sheet: usize, row: u64, col: u32, f: &str) -> Val {
     )
 }
 
+fn same(got: &Val, want: &str) -> bool {
+    match (got, want.parse::<f64>()) {
+        (Val::Num(x), Ok(w)) => (x - w).abs() <= 1e-9 * w.abs().max(1e-300),
+        (Val::Empty, Ok(w)) => w == 0.0,
+        (Val::Text(s), _) => **s == *want,
+        (Val::Bool(b), _) => want == if *b { "TRUE" } else { "FALSE" },
+        (Val::Err(e), _) => e.text() == want,
+        _ => false,
+    }
+}
+
 #[test]
-fn finance_database_distribution_and_complex_functions_match_excel() {
+fn functions_match_excel() {
     let (g, list) = data();
     assert!(list.len() > 300);
     let mut bad = Vec::new();
     for (f, want) in list {
         let got = ask(&g, 0, 30, 30, f);
-        let ok = match (&got, want.parse::<f64>()) {
-            (Val::Num(x), Ok(w)) => (x - w).abs() <= 1e-9 * w.abs().max(1e-300),
-            (Val::Text(s), _) => **s == *want,
-            (Val::Bool(b), _) => want == if *b { "TRUE" } else { "FALSE" },
-            (Val::Err(e), _) => e.text() == want,
-            _ => false,
+        // 配列は `行数x列数~値|値|…`
+        let ok = match &got {
+            Val::Array(a) => want
+                .strip_prefix(&format!("{}x{}~", a.rows, a.cols))
+                .is_some_and(|w| {
+                    let w: Vec<&str> = w.split('|').collect();
+                    w.len() == a.data.len() && a.data.iter().zip(w).all(|(v, w)| same(v, w))
+                }),
+            v => same(v, want),
         };
         if !ok {
             bad.push(format!("{f}: {got:?} / Excel {want}"));
@@ -285,4 +299,56 @@ fn reference_marks_skip_table_columns() {
     assert_eq!(marks("='[B 2.xlsx]'!率+[1]!AB12"), []);
     assert!(!typing("=表1[S", 5).can_ref && typing("=表1[S", 5).word.is_none());
     assert_eq!(typing("=SUM(表1[a,b],", 13).call, Some(("SUM".into(), 1)));
+}
+
+#[test]
+fn reference_operators_and_file_forms() {
+    let mut g = Mem::new();
+    for r in 0..3 {
+        for (c, name) in ["A", "B", "C"].iter().enumerate() {
+            g.set(0, &format!("{name}{}", r + 1), n((r * 3 + c) as f64));
+        }
+    }
+    for (f, want) in [
+        ("=SUM((A1:A2,C1:C2))", n(10.0)),
+        ("=AREAS((A1:B2,C3))", n(2.0)),
+        ("=SUM(A1:B2 B1:C3)", n(5.0)),
+        ("=A1:A2 C1:C2", e(Error::Null)),
+        ("=ROWS(A:.A)", n(3.0)),
+        ("=EUROCONVERT(100,\"DEM\",\"EUR\")", n(51.13)),
+        ("=EUROCONVERT(1,\"eur\",\"ITL\")", n(1936.0)),
+        ("=EUROCONVERT(1,\"USD\",\"EUR\")", e(Error::Value)),
+        ("=CONVERT(A:A,\"m\",\"cm\")", e(Error::Value)),
+        // 外部への接続が要る関数は計算しない
+        (
+            "=IFERROR(WEBSERVICE(\"http://example.invalid/\"),1)",
+            n(1.0),
+        ),
+        ("=CUBEVALUE(\"x\",\"y\")", e(Error::NA)),
+    ] {
+        assert_eq!(ask(&g, 0, 9, 9, f), want, "{f}");
+    }
+    for (s, file) in [
+        ("=SUM((A1:A2,C1:C2))", "SUM((A1:A2,C1:C2))"),
+        ("=SUM(A1:B2 B1:C3)", "SUM(A1:B2 B1:C3)"),
+        (
+            "=GROUPBY(A1:A3,B1:B3,SUM)",
+            "_xlfn.GROUPBY(A1:A3,B1:B3,_xleta.SUM)",
+        ),
+        (
+            "=FORECAST.ETS(4,A1:A3,B1:B3)",
+            "_xlfn.FORECAST.ETS(4,A1:A3,B1:B3)",
+        ),
+        ("=WEBSERVICE(A1)", "_xlfn.WEBSERVICE(A1)"),
+        ("=CUBEVALUE(A1,B1)", "CUBEVALUE(A1,B1)"),
+        ("=ISO.CEILING(A1)", "ISO.CEILING(A1)"),
+    ] {
+        let e = parse(s).unwrap();
+        assert_eq!(formula_text(&e), s);
+        assert_eq!(for_file(&e, true, &|_| false).unwrap(), file, "{s}");
+        assert_eq!(formula_text(&parse_file(file)), s, "{s}");
+    }
+    for s in ["=WEBSERVICE(A1)&\"x\"", "=RTD(A1,B1,C1)", "=IMAGE(A1)"] {
+        assert!(!evaluable(&parse(s).unwrap(), &|_| true), "{s}");
+    }
 }

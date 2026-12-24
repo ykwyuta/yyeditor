@@ -89,9 +89,9 @@ fn one_cell(e: &Expr) -> bool {
 fn may_spread(e: &Expr) -> bool {
     let nonzero = |a: Option<&Expr>| matches!(a, Some(Expr::Num(n)) if n.trunc() != 0.0);
     match e {
-        Expr::Call(Func::Range, _) => true,
+        Expr::Call(Func::Range | Func::Trim(..) | Func::Cross, _) => true,
         Expr::Call(Func::Lib(l), args) => match l.name() {
-            "INDIRECT" => true,
+            "INDIRECT" | "TRIMRANGE" => true,
             "OFFSET" => args.len() > 3 || !args.first().is_some_and(one_cell),
             "INDEX" => {
                 let line = matches!(args.first(), Some(Expr::Ref(r)) if r.area.r0 == r.area.r1 || r.area.c0 == r.area.c1);
@@ -375,6 +375,7 @@ pub fn evaluable(e: &Expr, known: &dyn Fn(&str) -> bool) -> bool {
     walk(e, &mut Vec::new(), &mut |x, locals| {
         ok &= match x {
             Expr::Call(Func::Unknown(n), _) => is_local(locals, n) || known(n),
+            Expr::Call(Func::Lib(f), _) => !f.is_outside(),
             Expr::Name(n) => is_local(locals, n) || known(n) || is_function(n),
             Expr::Opaque(_) => false,
             Expr::Table(t) => t.table.as_deref().is_none_or(known),
@@ -610,7 +611,11 @@ pub fn for_file(e: &Expr, array: bool, known: &dyn Fn(&str) -> bool) -> Result<S
                         Func::Unknown(format!("_xlpm.{n}").into())
                     }
                     Func::Spilled => Func::Unknown("_xlfn.ANCHORARRAY".into()),
-                    Func::Unknown(_) | Func::Range | Func::Invoke => f.clone(),
+                    // `A1:.B20` は、関数の形で書く
+                    Func::Trim(..) => Func::Unknown(f.name().into()),
+                    Func::Unknown(_) | Func::Range | Func::Invoke | Func::Union | Func::Cross => {
+                        f.clone()
+                    }
                     f => Func::Unknown(file_name(f).into()),
                 };
                 Expr::Call(f, args)

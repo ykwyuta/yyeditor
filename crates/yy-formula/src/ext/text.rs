@@ -22,7 +22,7 @@ fn from16(u: &[u16]) -> Val {
 }
 
 /// 0 以上の整数の引数（文字の数など）。
-fn count(v: &[Val], i: usize, default: f64, cx: &Context<'_>) -> Result<usize, Error> {
+pub(super) fn count(v: &[Val], i: usize, default: f64, cx: &Context<'_>) -> Result<usize, Error> {
     let x = n_or(v, i, default, cx)?.trunc();
     if x < 0.0 {
         return Err(Error::Value);
@@ -31,14 +31,14 @@ fn count(v: &[Val], i: usize, default: f64, cx: &Context<'_>) -> Result<usize, E
 }
 
 /// 1 以上の位置の引数。
-fn position(v: &[Val], i: usize, cx: &Context<'_>) -> Result<usize, Error> {
+pub(super) fn position(v: &[Val], i: usize, cx: &Context<'_>) -> Result<usize, Error> {
     match count(v, i, 1.0, cx)? {
         0 => Err(Error::Value),
         p => Ok(p),
     }
 }
 
-fn checked(t: String) -> R {
+pub(super) fn checked(t: String) -> R {
     if t.len() > MAX_TEXT && t.encode_utf16().count() > MAX_TEXT {
         return Err(Error::Value);
     }
@@ -69,7 +69,7 @@ pub(super) fn mid(v: &[Val], cx: &Context<'_>) -> R {
 }
 
 /// 日本語の環境でのバイト数（半角 1・全角 2）。
-fn width(c: char) -> usize {
+pub(super) fn width(c: char) -> usize {
     if c.is_ascii() || ('\u{FF61}'..='\u{FF9F}').contains(&c) {
         1
     } else {
@@ -78,7 +78,7 @@ fn width(c: char) -> usize {
 }
 
 /// バイトの位置で切り出す（全角の途中で切れた部分は空白）。
-fn bytes(t: &str, from: usize, to: usize) -> Val {
+pub(super) fn bytes(t: &str, from: usize, to: usize) -> Val {
     let mut out = String::new();
     let mut at = 0;
     for c in t.chars() {
@@ -138,7 +138,7 @@ pub(super) fn find(v: &[Val], cx: &Context<'_>) -> R {
         .ok_or(Error::Value)
 }
 
-fn lower(c: char) -> char {
+pub(super) fn lower(c: char) -> char {
     c.to_lowercase().next().unwrap_or(c)
 }
 

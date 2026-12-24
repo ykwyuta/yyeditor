@@ -888,7 +888,10 @@ mod tests {
                 "SUMIF",
                 "SUMIFS",
                 "SUMPRODUCT",
-                "SUMSQ"
+                "SUMSQ",
+                "SUMX2MY2",
+                "SUMX2PY2",
+                "SUMXMY2"
             ]
         );
         assert!(FuncInfo::complete("").is_empty());

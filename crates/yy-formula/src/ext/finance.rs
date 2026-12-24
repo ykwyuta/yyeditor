@@ -1,9 +1,9 @@
 //! 財務の関数。
 
-use super::{done, n, n_or};
+use super::{done, n, n_or, s};
 use crate::eval::{Context, eval, num};
-use crate::func::{numbers, opt_num};
-use crate::parse::Expr;
+use crate::func::{numbers, opt_num, round_to};
+use crate::parse::{Expr, Rounding};
 use crate::{Error, Val};
 
 type R = Result<Val, Error>;
@@ -237,4 +237,60 @@ pub(super) fn irr(args: &[Expr], cx: &Context<'_>) -> Val {
         solve(&f, guess).map(Val::Num)
     };
     done(go())
+}
+
+/// ユーロに移った国の通貨: 1 ユーロの値（EU が固定した換算率）と、計算する小数の桁数。
+const EURO: [(&str, f64, i32); 21] = [
+    ("EUR", 1.0, 2),
+    ("ATS", 13.7603, 2),
+    ("BEF", 40.3399, 0),
+    ("CYP", 0.585274, 2),
+    ("DEM", 1.95583, 2),
+    ("EEK", 15.6466, 2),
+    ("ESP", 166.386, 0),
+    ("FIM", 5.94573, 2),
+    ("FRF", 6.55957, 2),
+    ("GRD", 340.75, 0),
+    ("HRK", 7.5345, 2),
+    ("IEP", 0.787564, 2),
+    ("ITL", 1936.27, 0),
+    ("LTL", 3.4528, 2),
+    ("LUF", 40.3399, 0),
+    ("LVL", 0.702804, 2),
+    ("MTL", 0.4293, 2),
+    ("NLG", 2.20371, 2),
+    ("PTE", 200.482, 0),
+    ("SIT", 239.64, 2),
+    ("SKK", 30.126, 2),
+];
+
+/// `EUROCONVERT(数値, 変換元通貨, 変換先通貨, [最大精度], [計算精度])`。
+pub(super) fn euroconvert(v: &[Val], cx: &Context<'_>) -> R {
+    let x = n(v, 0, cx)?;
+    let find = |i: usize| {
+        let name = s(v, i)?.trim().to_ascii_uppercase();
+        EURO.iter()
+            .find(|e| e.0 == name)
+            .copied()
+            .ok_or(Error::Value)
+    };
+    let ((_, from, _), (_, to, digits)) = (find(1)?, find(2)?);
+    let full = n_or(v, 3, 0.0, cx)? != 0.0;
+    let mut euro = x / from;
+    if v.len() > 4 && !matches!(v[4], Val::Empty) {
+        let places = n(v, 4, cx)?.trunc();
+        if !(3.0..=15.0).contains(&places) {
+            return Err(Error::Value);
+        }
+        euro = round_to(euro, places as i32, Rounding::HalfUp);
+    }
+    if from == to {
+        return Ok(Val::Num(x));
+    }
+    let y = euro * to;
+    Ok(Val::Num(if full {
+        y
+    } else {
+        round_to(y, digits, Rounding::HalfUp)
+    }))
 }

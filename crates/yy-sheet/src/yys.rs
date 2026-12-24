@@ -1119,6 +1119,7 @@ pub fn open(ctx: Arc<Context>, path: &Path) -> io::Result<Document> {
         sheets,
         names: Arc::new(names),
         links: Arc::new(ext10.links.into_iter().map(LinkDir::link).collect()),
+        file: Some(path.to_string_lossy().into()),
         date_system: if dir.date1904 {
             DateSystem::D1904
         } else {
@@ -1173,6 +1174,7 @@ mod tests {
             date_system: DateSystem::D1900,
             names: Default::default(),
             links: Default::default(),
+            file: None,
         }
     }
 

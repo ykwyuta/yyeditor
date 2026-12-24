@@ -44,12 +44,13 @@ impl Area {
         }
     }
 
+    /// 行数（列全体の参照は `u64::MAX`）。
     pub fn rows(&self) -> u64 {
-        self.r1 - self.r0 + 1
+        (self.r1 - self.r0).saturating_add(1)
     }
 
     pub fn cols(&self) -> u32 {
-        self.c1 - self.c0 + 1
+        (self.c1 - self.c0).saturating_add(1)
     }
 
     pub fn contains(&self, r: u64, c: u32) -> bool {
@@ -147,6 +148,12 @@ pub enum Func {
     Range,
     /// スピルした範囲（`A1#`。引数はセル）
     Spilled,
+    /// 範囲の端の空のセルを除く（`A1.:.B20`。引数は範囲。始め・終わりの側を除くか）
+    Trim(bool, bool),
+    /// 参照の和（`(A1,B2:B3)`。かっこの中だけに書ける）
+    Union,
+    /// 参照の共通部分（`A1:B5 B2:C3`）
+    Cross,
     /// 値を関数として呼ぶ（`LAMBDA(x,x+1)(3)`。始めの引数が関数）
     Invoke,
     /// 表で持つ関数（[`crate::ext`]）
@@ -203,6 +210,10 @@ impl Func {
             "CBL.HIGH-VALUE" | "CBL.HIGH-VALUES" => Func::HighValue,
             "IFERROR" => Func::Iferror,
             "CBL.MOVE" => Func::CblMove,
+            // `.xlsx` の中での `A1.:.B20` の書き方
+            "_TRO_ALL" => Func::Trim(true, true),
+            "_TRO_LEADING" => Func::Trim(true, false),
+            "_TRO_TRAILING" => Func::Trim(false, true),
             _ => match crate::ext::LibFn::find(up) {
                 Some(f) => Func::Lib(f),
                 None => Func::Unknown(Arc::from(name)),
@@ -246,6 +257,11 @@ impl Func {
             Func::CblMove => "CBL.MOVE",
             Func::Range => ":",
             Func::Spilled => "#",
+            Func::Trim(true, true) => "_xlfn._TRO_ALL",
+            Func::Trim(true, false) => "_xlfn._TRO_LEADING",
+            Func::Trim(..) => "_xlfn._TRO_TRAILING",
+            Func::Union => ",",
+            Func::Cross => " ",
             Func::Invoke => "()",
             Func::Lib(f) => f.name(),
             Func::Unknown(n) => n,
@@ -376,6 +392,8 @@ pub fn parse(src: &str) -> Result<Expr, ParseError> {
         nest: 0,
         height: 0,
         locals: Vec::new(),
+        trim: (false, false),
+        tight: false,
     };
     p.skip_ws();
     if p.peek() == Some('=') {
@@ -398,9 +416,11 @@ pub(crate) fn parse_ref(src: &str) -> Option<Ref> {
         nest: 0,
         height: 0,
         locals: Vec::new(),
+        trim: (false, false),
+        tight: false,
     };
     let r = p.reference().ok()??;
-    (p.i == s.len()).then_some(r)
+    (p.i == s.len() && p.trim == (false, false)).then_some(r)
 }
 
 /// 入れ子（かっこ・関数・単項の演算子）の深さの上限（Excel の関数の入れ子は 64 まで）。
@@ -416,6 +436,36 @@ struct Parser<'a> {
     height: usize,
     /// `LET`・`LAMBDA` の名前（呼び出しの大文字・小文字を、書いた名前に合わせる）
     locals: Vec<Arc<str>>,
+    /// 最後に読んだ参照の `:` に `.` が付いていたか（`A1.:.B20` の始め・終わりの側）
+    trim: (bool, bool),
+    /// 空白を共通部分として読まない（`A1:INDEX(…) B2` の `:` の右）
+    tight: bool,
+}
+
+/// 参照になる式（和・共通部分に使えるもの）か。
+fn refers(e: &Expr) -> bool {
+    match e {
+        Expr::Ref(_) | Expr::Name(_) | Expr::Table(_) | Expr::Err(Error::Ref) => true,
+        Expr::Call(Func::Lib(l), _) => matches!(
+            l.name(),
+            "CHOOSE" | "INDEX" | "INDIRECT" | "OFFSET" | "SWITCH" | "TRIMRANGE"
+        ),
+        Expr::Call(f, _) => matches!(
+            f,
+            Func::Range
+                | Func::Spilled
+                | Func::Trim(..)
+                | Func::Union
+                | Func::Cross
+                | Func::If
+                | Func::Ifs
+                | Func::Xlookup
+                | Func::Invoke
+                | Func::Unknown(_)
+        ),
+        Expr::Paren(x) => refers(x),
+        _ => false,
+    }
 }
 
 /// 数値の 16 けた目からを 0 にする（Excel は式の中の数値を 15 けたで切り捨てる）。
@@ -634,7 +684,9 @@ impl Parser<'_> {
                     let mut r = self.nested(Self::primary)?;
                     // 右の端の `(…)`・`#` は先に結び付く
                     if self.peek() != Some(':') {
+                        let tight = std::mem::replace(&mut self.tight, true);
                         r = self.nested(|p| p.postfix(r))?;
+                        self.tight = tight;
                     }
                     let ok = match (&e, &r) {
                         // シートの名前がセルに見える 3 次元の参照（`S1:S3!A1`）は、引用符がないと読めない
@@ -655,6 +707,32 @@ impl Parser<'_> {
                     self.grow(h)?;
                     e = Expr::Call(Func::Range, vec![e, r]);
                 }
+                // 空白: 参照が続けば共通部分
+                (Some(c), _) if c.is_whitespace() && !self.tight && refers(&e) => {
+                    let (start, h) = (self.i, self.height);
+                    self.skip_ws();
+                    let next = match self.peek() {
+                        Some('(') => !matches!(e, Expr::Name(_)),
+                        Some(c) => c.is_alphanumeric() || matches!(c, '$' | '_' | '\'' | '['),
+                        None => false,
+                    };
+                    self.height = 1;
+                    let right = next
+                        .then(|| {
+                            self.nested(|p| {
+                                let r = p.primary()?;
+                                p.postfix(r)
+                            })
+                        })
+                        .and_then(Result::ok)
+                        .filter(refers);
+                    let Some(r) = right else {
+                        (self.i, self.height) = (start, h);
+                        return Ok(e);
+                    };
+                    self.grow(h)?;
+                    e = Expr::Call(Func::Cross, vec![e, r]);
+                }
                 _ => return Ok(e),
             }
         }
@@ -664,6 +742,7 @@ impl Parser<'_> {
     fn args(&mut self, params: bool) -> Result<Vec<Expr>, ParseError> {
         let mut args = Vec::new();
         let mut tallest = 1;
+        let tight = std::mem::replace(&mut self.tight, false);
         if !self.eat(')') {
             loop {
                 self.skip_ws();
@@ -696,6 +775,7 @@ impl Parser<'_> {
                 return Err(self.err("関数のかっこが閉じていません"));
             }
         }
+        self.tight = tight;
         self.height = 0;
         self.grow(tallest)?;
         Ok(args)
@@ -726,7 +806,25 @@ impl Parser<'_> {
         match c {
             '(' => {
                 self.i += 1;
-                let e = self.expr()?;
+                let tight = std::mem::replace(&mut self.tight, false);
+                let mut e = self.expr()?;
+                self.skip_ws();
+                if self.peek() == Some(',') && refers(&e) {
+                    // `(A1,B2:B3)`: 参照の和
+                    let mut list = vec![e];
+                    let mut tallest = self.height;
+                    while self.eat(',') {
+                        let x = self.expr()?;
+                        if !refers(&x) {
+                            return Err(self.err("参照の書き方が正しくありません"));
+                        }
+                        tallest = tallest.max(self.height);
+                        list.push(x);
+                    }
+                    self.grow(tallest)?;
+                    e = Expr::Call(Func::Union, list);
+                }
+                self.tight = tight;
                 if !self.eat(')') {
                     return Err(self.err("かっこが閉じていません"));
                 }
@@ -762,7 +860,14 @@ impl Parser<'_> {
                     return Ok(Expr::Name(n));
                 }
                 if let Some(r) = self.reference()? {
-                    return Ok(Expr::Ref(r));
+                    let e = Expr::Ref(r);
+                    return Ok(match self.trim {
+                        (false, false) => e,
+                        (a, b) => {
+                            self.grow(0)?;
+                            Expr::Call(Func::Trim(a, b), vec![e])
+                        }
+                    });
                 }
                 if c == '[' {
                     return self.table_spec(None);
@@ -919,6 +1024,7 @@ impl Parser<'_> {
     /// 参照を読む（参照でなければ位置を戻して `None`）。
     fn reference(&mut self) -> Result<Option<Ref>, ParseError> {
         let start = self.i;
+        self.trim = (false, false);
         let sheet = self.sheet_prefix()?;
         let Some(first) = self.part() else {
             self.i = start;
@@ -933,8 +1039,11 @@ impl Parser<'_> {
             return Ok(None);
         }
         let save = self.i;
-        let second = if self.peek() == Some(':') {
-            self.i += 1;
+        let lead = self.peek() == Some('.') && self.peek_at(1) == Some(':');
+        let second = if lead || self.peek() == Some(':') {
+            self.i += 1 + usize::from(lead);
+            let tail = self.eat_dot();
+            self.trim = (lead, tail);
             match self.part() {
                 // `A1:IF(…)`・`A1:INDEX(…)`・`A1:名前` の右は参照ではない（`:` は後で読む）
                 Some(p)
@@ -945,6 +1054,7 @@ impl Parser<'_> {
                 }
                 _ => {
                     self.i = save;
+                    self.trim = (false, false);
                     None
                 }
             }
@@ -1211,6 +1321,12 @@ impl Parser<'_> {
         }
         self.i = start;
         Ok(None)
+    }
+
+    fn eat_dot(&mut self) -> bool {
+        let dot = self.peek() == Some('.');
+        self.i += usize::from(dot);
+        dot
     }
 
     /// 参照の片側（`$A$1`・`A`・`1`）。

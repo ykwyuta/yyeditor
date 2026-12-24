@@ -44,11 +44,18 @@ pub(crate) fn call(f: &Func, args: &[Expr], cx: &Context<'_>) -> Val {
         Func::HighValue => Val::text(crate::HIGH_VALUE),
         Func::Lib(f) => f.call(args, cx),
         // 参照を返せる形は `eval::resolve` が計算する
-        Func::Range | Func::Spilled | Func::Invoke | Func::Unknown(_) => Val::Err(Error::Name),
+        Func::Range
+        | Func::Spilled
+        | Func::Trim(..)
+        | Func::Union
+        | Func::Cross
+        | Func::Invoke
+        | Func::Unknown(_) => Val::Err(Error::Name),
     }
 }
 
-/// 3 次元の参照（`Sheet1:Sheet3!A1`）を含む呼び出し。集計の関数ではシートごとの範囲に分けて渡す。
+/// 3 次元の参照（`Sheet1:Sheet3!A1`）・参照の和（`(A1,B2)`）を含む呼び出し。集計の関数では範囲ごとに分けて
+/// 渡す。
 pub(crate) fn over_sheets(f: &Func, args: &[Expr], cx: &Context<'_>) -> Raw {
     use crate::eval::{Bound, Scope};
     let name = f.name();
@@ -114,8 +121,11 @@ pub(crate) fn over_sheets(f: &Func, args: &[Expr], cx: &Context<'_>) -> Raw {
             | "TOCOL"
             | "TOROW"
     );
-    // `LET(x,Sheet1:Sheet3!A1,…)` は参照のまま名前に付ける
-    if matches!(name, "LET") {
+    // `LET(x,Sheet1:Sheet3!A1,…)` は参照のまま名前に付ける。参照の形を調べる関数も参照のまま
+    if matches!(
+        name,
+        "LET" | "AREAS" | "CELL" | "INDEX" | "ISREF" | "PHONETIC" | "SHEET" | "SHEETS"
+    ) {
         return match f {
             Func::Lib(l) => l.resolve(args, cx),
             _ => Raw::err(Error::Value),
@@ -155,8 +165,9 @@ pub(crate) fn over_sheets(f: &Func, args: &[Expr], cx: &Context<'_>) -> Raw {
             out.push(Expr::Name(n));
             scope.is_some()
         };
-        let (s0, s1, area) = match resolve(a, cx) {
-            Raw::Span(s0, s1, area) => (s0, s1, area),
+        let list: Vec<(usize, crate::Area)> = match resolve(a, cx) {
+            Raw::Span(s0, s1, area) => (s0..=s1).map(|s| (s, area)).collect(),
+            Raw::Areas(list) => list,
             // ないシート・1 枚だけのシート
             v => {
                 if !push(v) {
@@ -166,10 +177,10 @@ pub(crate) fn over_sheets(f: &Func, args: &[Expr], cx: &Context<'_>) -> Raw {
             }
         };
         let ok = if many {
-            (s0..=s1).all(|s| push(Raw::R(s, area)))
+            list.into_iter().all(|(s, a)| push(Raw::R(s, a)))
         } else {
             let mut data = Vec::new();
-            for s in s0..=s1 {
+            for (s, area) in list {
                 let a = Raw::R(s, area).arg(cx);
                 if let Arg::R(_, Some(x)) = &a
                     && data.len() as u64 + x.rows().saturating_mul(x.cols().into()) > MAX_ARRAY
