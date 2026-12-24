@@ -205,8 +205,8 @@ pub fn encode(doc: &Document) -> Result<Vec<u8>> {
         .nodes
         .iter()
         .chain(doc.pages.iter().flat_map(|p| &p.nodes))
-        .filter(|n| n.style != NodeStyle::default())
-        .map(|n| (n.id, &n.style))
+        .filter(|n| n.style != Styled::default())
+        .map(|n| (n.id, &*n.style))
         .collect();
     if !node_styles.is_empty() {
         push(b"NSTX", postcard::to_allocvec(&node_styles))?;
@@ -215,8 +215,8 @@ pub fn encode(doc: &Document) -> Result<Vec<u8>> {
         .connectors
         .iter()
         .chain(doc.pages.iter().flat_map(|p| &p.connectors))
-        .filter(|c| c.style != LineStyle::default())
-        .map(|c| (c.id, &c.style))
+        .filter(|c| c.style != Styled::default())
+        .map(|c| (c.id, &*c.style))
         .collect();
     if !line_styles.is_empty() {
         push(b"LSTX", postcard::to_allocvec(&line_styles))?;
@@ -665,7 +665,7 @@ fn decode_chunks(body: &[u8]) -> Result<Document> {
         .iter_mut()
         .chain(doc.pages.iter_mut().flat_map(|p| &mut p.nodes))
     {
-        n.style = node_styles.remove(&n.id).unwrap_or_default();
+        n.style = node_styles.remove(&n.id).unwrap_or_default().into();
     }
     let mut line_styles = std::collections::HashMap::new();
     for (id, style) in line_style_data {
@@ -678,7 +678,7 @@ fn decode_chunks(body: &[u8]) -> Result<Document> {
         .iter_mut()
         .chain(doc.pages.iter_mut().flat_map(|p| &mut p.connectors))
     {
-        c.style = line_styles.remove(&c.id).unwrap_or_default();
+        c.style = line_styles.remove(&c.id).unwrap_or_default().into();
     }
     if !node_styles.is_empty() || !line_styles.is_empty() {
         return Err("書式に対応する図形・線がありません".into());

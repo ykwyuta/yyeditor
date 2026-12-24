@@ -2,36 +2,36 @@
 use super::*;
 use yy_draw::style::{self, DASHES, GRADIENTS, HEADS};
 
-const ROTATE: u16 = 200;
-const ROTATE_LEFT: u16 = 201;
-const ROTATE_RIGHT: u16 = 202;
-const OPACITY: u16 = 203;
-const SHADOW: u16 = 204;
-const NO_FILL: u16 = 205;
-const NO_STROKE: u16 = 206;
-const WRAP: u16 = 207;
-const UNDERLINE: u16 = 208;
-const VERTICAL: u16 = 209;
+pub(super) const ROTATE: u16 = 200;
+pub(super) const ROTATE_LEFT: u16 = 201;
+pub(super) const ROTATE_RIGHT: u16 = 202;
+pub(super) const OPACITY: u16 = 203;
+pub(super) const SHADOW: u16 = 204;
+pub(super) const NO_FILL: u16 = 205;
+pub(super) const NO_STROKE: u16 = 206;
+pub(super) const WRAP: u16 = 207;
+pub(super) const UNDERLINE: u16 = 208;
+pub(super) const VERTICAL: u16 = 209;
 const PADDING: u16 = 210;
-const LABEL_BACK: u16 = 211;
+pub(super) const LABEL_BACK: u16 = 211;
 const LABEL_BACK_NONE: u16 = 212;
-const FONT: u16 = 213;
-const DOUBLE: u16 = 214;
+pub(super) const FONT: u16 = 213;
+pub(super) const DOUBLE: u16 = 214;
 const HEAD_SIZE: u16 = 215;
-const LABEL_SIZE: u16 = 216;
-const START_LABEL: u16 = 217;
-const END_LABEL: u16 = 218;
-const LABEL_PLACE: u16 = 219;
+pub(super) const LABEL_SIZE: u16 = 216;
+pub(super) const START_LABEL: u16 = 217;
+pub(super) const END_LABEL: u16 = 218;
+pub(super) const LABEL_PLACE: u16 = 219;
 const LABEL_USUAL: u16 = 220;
 const LINK: u16 = 221;
 const TOOLTIP: u16 = 222;
 const ATTRIBUTES: u16 = 223;
 const OPEN_LINK: u16 = 224;
-const PAGE_COLOR: u16 = 225;
-const PAGE_WHITE: u16 = 226;
+pub(super) const PAGE_COLOR: u16 = 225;
+pub(super) const PAGE_WHITE: u16 = 226;
 const FILL_OPACITY: u16 = 227;
 const STROKE_OPACITY: u16 = 228;
-const WIDE: u16 = 229;
+pub(super) const WIDE: u16 = 229;
 const GRADIENT_NONE: u16 = 230;
 /// 続く番号が `GRADIENTS`。
 const GRADIENT: u16 = 231;
@@ -134,6 +134,31 @@ pub(super) fn add_menu(root: HMENU) -> Result<()> {
         )?;
         sub(root, menu, "書式")
     }
+}
+
+/// 右の欄のボタンで出す選択肢（線の種類・グラデーション・矢じり）。
+pub(super) fn popup_for(button: u16) -> Result<HMENU> {
+    let mut items: Vec<(u16, &str)> = vec![];
+    match button {
+        panel::DASH_MENU => items.extend((DASH..).zip(DASHES.iter().map(|d| d.1))),
+        panel::GRADIENT_MENU => {
+            items.push((GRADIENT_NONE, "なし"));
+            items.extend((GRADIENT..).zip(GRADIENTS));
+        }
+        _ => {
+            let first = if button == panel::START_MENU {
+                START
+            } else {
+                END
+            };
+            items.push((first, "なし"));
+            items.extend((first + 1..).zip(HEADS.iter().map(|h| h.2)));
+            items.extend([(0, ""), (HEAD_SIZE, "矢じりの大きさ…")]);
+        }
+    }
+    let menu = unsafe { CreatePopupMenu()? };
+    fill_menu(menu, &items)?;
+    Ok(menu)
 }
 
 /// 選んでいる最初の図形と線。
@@ -566,7 +591,7 @@ fn color(id: u16, doc: &Document, selected: &[Id]) -> Option<u32> {
                 .unwrap_or(0xffffff),
         ),
         WIDE_FILL => Some(
-            c.and_then(|c| c.style.wide.and_then(|w| w.fill))
+            c.and_then(|c| c.style.wide.as_ref().and_then(|w| w.fill))
                 .unwrap_or(0xffffff),
         ),
         _ if (GRADIENT..GRADIENT + GRADIENTS.len() as u16).contains(&id) => {
@@ -657,12 +682,12 @@ fn open_link() {
         let link = n
             .map(|n| {
                 if n.style.meta.link.is_empty() {
-                    n.style.picture
+                    n.style.picture.clone()
                 } else {
-                    n.style.meta.link
+                    n.style.meta.link.clone()
                 }
             })
-            .or(c.map(|c| c.style.meta.link))
+            .or(c.map(|c| c.style.meta.link.clone()))
             .unwrap_or_default();
         if web_link(&link) {
             return Some(link);
@@ -706,11 +731,20 @@ impl App {
         self.invalidate();
     }
     pub(super) fn update_style_menu(&self, menu: HMENU) {
+        for (id, checked) in self.style_checks() {
+            let state = if checked { MF_CHECKED } else { MF_UNCHECKED };
+            unsafe {
+                CheckMenuItem(menu, u32::from(id), (MF_BYCOMMAND | state).0);
+            }
+        }
+    }
+    /// 選んだ図形・線で有効になっている書式。
+    pub(super) fn style_checks(&self) -> Vec<(u16, bool)> {
         let tab = &self.tabs[self.tab];
         let (n, c) = first(&tab.doc, &tab.selected);
         let node = n.as_ref().map(|n| &n.style);
         let line = c.as_ref().map(|c| &c.style);
-        let on = |get: fn(&NodeStyle) -> bool| node.is_some_and(get);
+        let on = |get: fn(&NodeStyle) -> bool| node.is_some_and(|n| get(n));
         let mut checks = vec![
             (
                 SHADOW,
@@ -760,12 +794,7 @@ impl App {
                 checks.push((base + 1 + i as u16, head.is_some_and(|h| h.0 && same(h.1))));
             }
         }
-        for (id, checked) in checks {
-            let state = if checked { MF_CHECKED } else { MF_UNCHECKED };
-            unsafe {
-                CheckMenuItem(menu, u32::from(id), (MF_BYCOMMAND | state).0);
-            }
-        }
+        checks
     }
     /// 指した図形のツールチップ。
     pub(super) fn tooltip(&self) -> Option<(Point, String)> {

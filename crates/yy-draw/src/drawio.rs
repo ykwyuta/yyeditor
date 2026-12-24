@@ -215,7 +215,7 @@ fn is_swimlane(frame: &Node, band: &Node) -> bool {
         wrap: false,
         vertical: false,
         padding: [0.; 4],
-        ..frame.style.clone()
+        ..(*frame.style).clone()
     };
     matches!(frame.shape, Shape::Rectangle | Shape::Frame)
         && matches!(band.shape, Shape::Rectangle | Shape::Frame)
@@ -628,8 +628,14 @@ fn write_connector(
     }
     let local = |p: Point| Point::new(p.x - origin.x, p.y - origin.y);
     let mut geometry = String::new();
-    let start = points.first().copied().unwrap_or(doc.line_end(c, false));
-    let end = points.last().copied().unwrap_or(doc.line_end(c, true));
+    let start = points
+        .first()
+        .copied()
+        .unwrap_or_else(|| doc.line_end(c, false));
+    let end = points
+        .last()
+        .copied()
+        .unwrap_or_else(|| doc.line_end(c, true));
     for (p, name) in [(start, "sourcePoint"), (end, "targetPoint")] {
         let p = local(p);
         let _ = write!(

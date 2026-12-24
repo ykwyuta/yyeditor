@@ -1,50 +1,55 @@
 use super::*;
-pub(super) fn add_menus(root: HMENU) -> Result<()> {
+pub(super) const PAGE_ITEMS: &[(u16, &str)] = &[
+    (50, "追加…"),
+    (52, "複製"),
+    (51, "削除"),
+    (0, ""),
+    (53, "名前の変更…"),
+    (54, "寸法の変更…"),
+];
+/// 「ファイル」の下の、出力の設定。
+pub(super) fn add_export_menu(file: HMENU) -> Result<()> {
+    submenu(
+        file,
+        "出力の設定",
+        &[
+            (60, "出力範囲: 現在のページ"),
+            (61, "出力範囲: 図全体"),
+            (62, "出力範囲: 選択範囲"),
+            (0, ""),
+            (63, "SVG の文字をテキストで保持"),
+            (65, "透明な背景"),
+            (66, "方眼紙を出力"),
+            (67, "背景色…"),
+            (68, "余白…"),
+            (EXPORT_OPTIONS, "PNG の倍率…"),
+        ],
+    )?;
+    fill_menu(file, &[(CANCEL, "処理を取消")])
+}
+/// ページのタブの右クリックのメニュー。
+pub(super) fn page_menu(hwnd: HWND) {
     unsafe {
-        for (name, items) in [
-            (
-                "ページ",
-                vec![
-                    (50, "追加…"),
-                    (51, "削除"),
-                    (52, "複製"),
-                    (53, "名前の変更…"),
-                    (54, "寸法の変更…"),
-                ],
-            ),
-            (
-                "出力・共有",
-                vec![
-                    (60, "出力範囲: 現在のページ"),
-                    (61, "出力範囲: 図全体"),
-                    (62, "出力範囲: 選択範囲"),
-                    (63, "SVG の文字をテキストで保持"),
-                    (65, "透明な背景"),
-                    (66, "方眼紙を出力"),
-                    (67, "背景色…"),
-                    (68, "余白…"),
-                    (58, "PNG 画像としてコピー"),
-                    (59, "SVG としてコピー"),
-                    (CANCEL, "処理を取消"),
-                ],
-            ),
-            (
-                "素材・設定",
-                vec![
-                    (55, "素材パックを追加…"),
-                    (56, "素材パックの版を選択…"),
-                    (70, "素材パックの版を削除…"),
-                    (57, ".yyd の関連付けを登録"),
-                ],
-            ),
-        ] {
-            let menu = CreatePopupMenu()?;
-            for (id, label) in items {
-                AppendMenuW(menu, MF_STRING, id as usize, &HSTRING::from(label))?;
+        let mut p = windows::Win32::Foundation::POINT::default();
+        let Ok(menu) = CreatePopupMenu() else {
+            return;
+        };
+        if fill_menu(menu, PAGE_ITEMS).is_ok() && GetCursorPos(&mut p).is_ok() {
+            let id = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                p.x,
+                p.y,
+                Some(0),
+                hwnd,
+                None,
+            )
+            .0 as u16;
+            if id != 0 {
+                command(hwnd, id);
             }
-            AppendMenuW(root, MF_POPUP, menu.0 as usize, &HSTRING::from(name))?;
         }
-        Ok(())
+        let _ = DestroyMenu(menu);
     }
 }
 pub(super) fn copy_shapes(hwnd: HWND, doc: &Document) -> bool {
@@ -113,6 +118,7 @@ impl App {
             for (id, checked) in [
                 (GRID, doc.show_grid),
                 (SNAP, doc.snap),
+                (chrome::GUIDES, self.smart_guides),
                 (JUMPS, doc.jumps),
                 (layers::OWN, doc.own_layers()),
                 (
@@ -133,19 +139,8 @@ impl App {
                     (MF_BYCOMMAND | if checked { MF_CHECKED } else { MF_UNCHECKED }).0,
                 );
             }
-            let scope = self.tabs[self.tab].scope();
-            let units = doc
-                .layout_units_in(&self.tabs[self.tab].selected, scope)
-                .iter()
-                .filter(|u| !u.locked)
-                .count();
             let selection = &self.tabs[self.tab].selected;
-            let container = selection.iter().any(|id| doc.container_of(*id).is_some());
-            let tree = doc.tree();
-            let grouped = container
-                || (doc.nodes.iter().map(|n| (n.id, n.group)))
-                    .chain(doc.connectors.iter().map(|c| (c.id, c.group)))
-                    .any(|(id, g)| tree.unit(g, scope).is_some() && selection.contains(&id));
+            let (units, grouped, container) = self.selection_units();
             for (id, enabled) in [
                 (GROUP, selection.len() >= 2),
                 (UNGROUP, grouped),
@@ -242,28 +237,24 @@ impl App {
             );
         }
     }
-    pub(super) fn refresh_pages(&mut self) {
-        if self.pages_combo.0.is_null() {
-            return;
+    /// 選択に含まれる整列の単位の数、グループがあるか、容器があるか。
+    pub(super) fn selection_units(&self) -> (usize, bool, bool) {
+        let tab = &self.tabs[self.tab];
+        let (doc, scope) = (&tab.doc, tab.scope());
+        if tab.selected.is_empty() {
+            return (0, false, false);
         }
-        unsafe {
-            SendMessageW(self.pages_combo, CB_RESETCONTENT, None, None);
-            for p in &self.tabs[self.tab].doc.pages {
-                let s = HSTRING::from(&p.name);
-                SendMessageW(
-                    self.pages_combo,
-                    CB_ADDSTRING,
-                    None,
-                    Some(LPARAM(s.as_ptr() as isize)),
-                );
-            }
-            SendMessageW(
-                self.pages_combo,
-                CB_SETCURSEL,
-                Some(WPARAM(self.tabs[self.tab].doc.active_page)),
-                None,
-            );
-        }
+        let units = (doc.layout_units_in(&tab.selected, scope).iter())
+            .filter(|u| !u.locked)
+            .count();
+        let selection: std::collections::HashSet<Id> = tab.selected.iter().copied().collect();
+        let container = selection.iter().any(|id| doc.container_of(*id).is_some());
+        let tree = doc.tree();
+        let grouped = container
+            || (doc.nodes.iter().map(|n| (n.id, n.group)))
+                .chain(doc.connectors.iter().map(|c| (c.id, c.group)))
+                .any(|(id, g)| selection.contains(&id) && tree.unit(g, scope).is_some());
+        (units, grouped, container)
     }
     /// 背景色を決めていないページの出力の背景。
     pub(super) fn export_background(&self) -> Option<u32> {
@@ -341,8 +332,8 @@ impl App {
             self.refresh_tabs();
             self.invalidate();
         } else if !tab.selected.is_empty() {
+            self.edit_label();
             unsafe {
-                let _ = SetFocus(Some(self.label));
                 SendMessageW(self.label, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
             }
         }

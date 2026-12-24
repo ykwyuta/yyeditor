@@ -1,6 +1,7 @@
 //! Native yydraw shell; the same portable scene is used on screen and during export.
 mod arrange;
 mod association;
+mod chrome;
 mod colors;
 mod connection_points;
 mod features;
@@ -8,6 +9,7 @@ mod interaction;
 mod layers;
 mod paint;
 mod palette;
+mod panel;
 mod styles;
 mod wire;
 mod work;
@@ -49,6 +51,7 @@ use windows::{
     core::{HSTRING, PCWSTR, Result, w},
 };
 use yy_draw::{
+    guides::{Guides, Targets},
     render::{Export, Renderer},
     *,
 };
@@ -115,52 +118,33 @@ const FIELDS: &[&str] = &[
     "Y",
     "幅",
     "高さ",
-    "文字サイズ (DIP)",
-    "塗り #RRGGBB",
-    "線 #RRGGBB",
+    "文字の大きさ",
+    "塗り",
+    "線",
     "線幅",
-    "ジャンプ (0自動/1優先/2無)",
+    "交差",
     "角の形",
-    "角の半径 (DIP)",
+    "角の半径",
     "文字の位置",
     "文字の基準",
-    "文字色 #RRGGBB",
+    "文字色",
     "線の形",
-    "アイコンの色 #RRGGBB（空欄: 元の色）",
+    "アイコンの色",
 ];
-/// 選択肢から選ぶ欄（角の形・文字の位置・文字の基準・線の形）。
-const CHOICE_FIELDS: [usize; 4] = [9, 11, 12, 14];
+/// 選択肢から選ぶ欄（交差・角の形・文字の位置・文字の基準・線の形）。
+const CHOICE_FIELDS: [usize; 5] = [8, 9, 11, 12, 14];
+/// 線が交差したときの跨ぎ方
+const JUMP_NAMES: [&str; 3] = ["自動", "優先して跨ぐ", "跨がない"];
 const LINE_SHAPES: [&str; 3] = ["直交", "直線（斜め可）", "曲線"];
 fn choices(field: usize) -> Vec<&'static str> {
     match field {
+        8 => JUMP_NAMES.to_vec(),
         9 => vec!["尖角", "丸角"],
         11 => LABEL_POSITIONS.iter().map(|p| p.1).collect(),
         12 => ANCHORS.iter().map(|a| a.1).collect(),
         _ => LINE_SHAPES.to_vec(),
     }
 }
-/// プロパティ欄の位置（列 0 左・1 右・2 全幅、行）。
-fn field_cell(i: usize) -> (u8, i32) {
-    match i {
-        0 => (0, 0),
-        1 => (1, 0),
-        2 => (0, 1),
-        3 => (1, 1),
-        4 => (0, 2),
-        11 => (1, 2),
-        12 => (0, 3),
-        5 => (2, 4),
-        6 => (2, 5),
-        13 => (2, 6),
-        7 => (0, 7),
-        14 => (1, 7),
-        8 => (2, 8),
-        9 => (0, 9),
-        10 => (1, 9),
-        _ => (2, 10),
-    }
-}
-
 #[derive(Clone, Copy)]
 enum Tool {
     Select,
@@ -220,16 +204,21 @@ enum Drag {
         before: Document,
         id: Id,
         start: bool,
+        /// つなげる線（最初に要るときに求める）。
+        lines: Option<yy_draw::nesting::LineTargets>,
     },
     Move {
         before: Document,
         start: Point,
         selection: editing::MoveSelection,
+        /// 動かす図形の枠と、揃える相手（最初に要るときに求める）。
+        targets: Option<Option<(Rect, Targets)>>,
     },
     Resize {
         before: Document,
         id: Id,
         handle: editing::Handle,
+        targets: Option<Targets>,
     },
     Tail {
         before: Document,
@@ -324,7 +313,6 @@ struct App {
     export_text: bool,
     export_margin: f64,
     export_color: u32,
-    pages_combo: HWND,
     library: Document,
     work: Option<yy_draw::jobs::Task<work::Outcome>>,
     frame: Option<(u64, yy_draw::jobs::Task<work::Frame>)>,
@@ -333,7 +321,12 @@ struct App {
     revision: u64,
     close_after: Option<u64>,
     closing_all: bool,
-    guides: Vec<yy_draw::editing::Guide>,
+    guides: Guides,
+    /// 配置ガイドを使うか
+    smart_guides: bool,
+    chrome: chrome::State,
+    panel: panel::State,
+    small_font: HFONT,
     pending_error: Option<String>,
 }
 static NEXT_TAB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -433,6 +426,15 @@ fn run(initial: Option<PathBuf>) -> Result<()> {
             {
                 continue;
             }
+            // 値の欄の Enter、文字の欄の Ctrl+Enter で反映する
+            if msg.message == WM_KEYDOWN
+                && msg.wParam.0 == VK_RETURN.0 as usize
+                && with(|a| a.fields.contains(&msg.hwnd) || a.label == msg.hwnd && key(VK_CONTROL))
+                    .unwrap_or(false)
+            {
+                command(hwnd, APPLY);
+                continue;
+            }
             if msg.message == WM_KEYUP && msg.wParam.0 == VK_SHIFT.0 as usize {
                 with(|a| a.refresh_wire_constraint());
             }
@@ -450,6 +452,7 @@ fn run(initial: Option<PathBuf>) -> Result<()> {
         APP.with(|a| {
             if let Some(a) = a.borrow_mut().take() {
                 let _ = DeleteObject(HGDIOBJ(a.font.0));
+                let _ = DeleteObject(HGDIOBJ(a.small_font.0));
             }
         });
     }
@@ -477,8 +480,22 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 with(|a| a.draw_color_button(item));
                 return LRESULT(1);
             }
+            if item.CtlType == ODT_BUTTON {
+                with(|a| a.draw_icon_button(item));
+                return LRESULT(1);
+            }
             unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
         }
+        // 見出し・チェックボックスの地の色を窓に合わせる
+        WM_CTLCOLORSTATIC => unsafe {
+            use windows::Win32::Graphics::Gdi::*;
+            let dc = HDC(wp.0 as *mut _);
+            let back = colors::colorref(chrome::BACK_COLOR);
+            SetBkColor(dc, back);
+            SetTextColor(dc, colors::colorref(0x243044));
+            SetDCBrushColor(dc, back);
+            LRESULT(GetStockObject(DC_BRUSH).0 as isize)
+        },
         WM_INITMENUPOPUP => {
             with(|a| a.update_menu(HMENU(wp.0 as *mut _)));
             LRESULT(0)
@@ -490,24 +507,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_COMMAND => {
             let id = wp.0 as u16;
             let notification = (wp.0 >> 16) as u16;
-            if id == PAGES && notification == CBN_SELCHANGE as u16 {
-                with(|a| {
-                    if !a.apply_properties() {
-                        return;
-                    }
-                    a.exit_group();
-                    let index = unsafe { SendMessageW(a.pages_combo, CB_GETCURSEL, None, None).0 };
-                    if index >= 0 {
-                        let tab = a.current();
-                        let _ = tab.doc.switch_page(index as usize);
-                        let _ = tab.saved.switch_page(index as usize);
-                        tab.selected.clear();
-                        a.properties();
-                        a.refresh_pages();
-                        a.invalidate();
-                    }
-                });
-            } else if (id == FILTER && notification == EN_CHANGE as u16)
+            if (id == FILTER && notification == EN_CHANGE as u16)
                 || (id == palette::CATEGORY && notification == CBN_SELCHANGE as u16)
             {
                 with(|a| a.rebuild_palette());
@@ -523,14 +523,19 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         a.property_dirty = true;
                         // 文字の位置・基準・線の形は選んだらすぐ反映する
                         if notification == CBN_SELCHANGE as u16
-                            && [11, 12, 14].contains(&usize::from(id - PROP))
+                            && [8, 9, 11, 12, 14].contains(&usize::from(id - PROP))
                             && a.apply_properties()
                         {
                             a.properties();
                         }
                     }
                 });
-            } else {
+            } else if id == LABEL || (PROP..PROP + FIELDS.len() as u16).contains(&id) {
+                // 欄を離れたら反映する
+                if notification == EN_KILLFOCUS as u16 {
+                    with(|a| a.apply_properties());
+                }
+            } else if id != 0 && !App::popup(hwnd, id) {
                 command(hwnd, id);
             }
             LRESULT(0)
@@ -539,6 +544,16 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let header = unsafe { &*(lp.0 as *const NMHDR) };
             if header.idFrom == layers::LIST as usize {
                 return with(|a| a.layer_notify(header, lp)).unwrap_or(LRESULT(0));
+            }
+            if header.idFrom == panel::TABS_ID as usize && header.code == TCN_SELCHANGE {
+                with(|a| a.choose_panel());
+            }
+            if header.idFrom == PAGES as usize && header.code == TCN_SELCHANGE {
+                with(|a| a.choose_page());
+            }
+            if header.idFrom == PAGES as usize && header.code == NM_RCLICK {
+                features::page_menu(hwnd);
+                return LRESULT(1);
             }
             if header.idFrom == TABS as usize && header.code == TCN_SELCHANGE {
                 with(|a| {
@@ -573,7 +588,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             with(|a| {
                 a.tick_zoom(std::time::Instant::now());
             });
-            with(|a| a.poll_thumbnails());
+            with(|a| {
+                a.poll_thumbnails();
+                a.poll_chrome();
+            });
             let next = with(|a| a.poll_work()).flatten();
             if let Some(next) = next {
                 unsafe {
@@ -596,12 +614,15 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let info = unsafe { &mut *(lp.0 as *const MINMAXINFO as *mut MINMAXINFO) };
             let dpi = with(|a| a.dpi).unwrap_or(1.);
             info.ptMinTrackSize.x = (980. * dpi) as i32;
-            info.ptMinTrackSize.y = (800. * dpi) as i32;
+            info.ptMinTrackSize.y = (640. * dpi) as i32;
             LRESULT(0)
         }
         WM_DPICHANGED => {
             with(|a| {
                 a.dpi = (wp.0 as u16) as f64 / 96.;
+                if let Ok(painter) = paint::Painter::new(a.dpi) {
+                    a.painter = painter;
+                }
                 a.palette_state.dpi_changed();
                 a.scale_font();
                 a.rebuild_palette();
@@ -682,7 +703,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     a.drag_offset = Point::default();
                 }
                 if had_drag || had_palette {
-                    a.guides.clear();
+                    a.guides = Guides::default();
                     a.invalidate();
                 }
             });
@@ -746,9 +767,27 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
 impl App {
     fn scale_font(&mut self) {
         unsafe {
-            let old = self.font;
-            self.font = CreateFontW(
-                (-(14. * self.dpi)) as i32,
+            let old = [self.font, self.small_font];
+            self.make_fonts();
+            for h in (self.controls.iter().map(|c| c.0)).chain(self.panel.windows()) {
+                SendMessageW(
+                    h,
+                    WM_SETFONT,
+                    Some(WPARAM(self.font.0 as usize)),
+                    Some(LPARAM(1)),
+                );
+            }
+            for font in old {
+                let _ = DeleteObject(HGDIOBJ(font.0));
+            }
+        }
+    }
+    /// 部品の文字と、図形の一覧の小さい文字。
+    fn make_fonts(&mut self) {
+        let family = HSTRING::from(&self.tabs[self.tab].doc.font_family);
+        let font = |size: f64| unsafe {
+            CreateFontW(
+                (-(size * self.dpi)) as i32,
                 0,
                 0,
                 0,
@@ -761,18 +800,10 @@ impl App {
                 CLIP_DEFAULT_PRECIS,
                 CLEARTYPE_QUALITY,
                 FF_DONTCARE.0 as u32,
-                &HSTRING::from(&self.tabs[self.tab].doc.font_family),
-            );
-            for (h, ..) in &self.controls {
-                SendMessageW(
-                    *h,
-                    WM_SETFONT,
-                    Some(WPARAM(self.font.0 as usize)),
-                    Some(LPARAM(1)),
-                );
-            }
-            let _ = DeleteObject(HGDIOBJ(old.0));
-        }
+                &family,
+            )
+        };
+        (self.font, self.small_font) = (font(13.), font(11.));
     }
     fn new(hwnd: HWND, doc: Document, path: Option<PathBuf>) -> Result<Self> {
         unsafe {
@@ -786,7 +817,7 @@ impl App {
                 drag: None,
                 renderer: Renderer::new(Some(crate::font::BUNDLED_FONT)),
                 routing: router::Cache::default(),
-                painter: paint::Painter::new()?,
+                painter: paint::Painter::new(f64::from(GetDpiForWindow(hwnd)) / 96.)?,
                 palette: HWND::default(),
                 palette_tools: vec![],
                 palette_state: palette::State::default(),
@@ -839,7 +870,6 @@ impl App {
                 export_text: false,
                 export_margin: 16.,
                 export_color: 0xffffff,
-                pages_combo: HWND::default(),
                 library: features::load_library(),
                 work: None,
                 frame: None,
@@ -847,7 +877,11 @@ impl App {
                 revision: 0,
                 close_after: None,
                 closing_all: false,
-                guides: vec![],
+                guides: Guides::default(),
+                smart_guides: chrome::load_guides(),
+                chrome: chrome::State::default(),
+                panel: panel::State::default(),
+                small_font: HFONT::default(),
                 pending_error: None,
             })
         }
@@ -891,62 +925,21 @@ impl App {
     }
     fn create_controls(&mut self) -> Result<()> {
         unsafe {
-            self.font = CreateFontW(
-                (-(14. * self.dpi)) as i32,
-                0,
-                0,
-                0,
-                400,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET,
-                OUT_DEFAULT_PRECIS,
-                CLIP_DEFAULT_PRECIS,
-                CLEARTYPE_QUALITY,
-                FF_DONTCARE.0 as u32,
-                &HSTRING::from(&self.tabs[0].doc.font_family),
-            );
-            for (i, (id, text)) in [
-                (NEW, "新規"),
-                (OPEN, "開く"),
-                (SAVE, "保存"),
-                (SELECT, "選択"),
-                (PAN, "表示移動"),
-                (STRAIGHT, "直線→"),
-                (ORTHO, "直交→"),
-                (CURVE, "曲線→"),
-                (FIT, "全体表示"),
-                (IMPORT, "素材追加"),
-                (SVG, "SVG"),
-                (PNG, "PNG"),
-            ]
-            .iter()
-            .enumerate()
-            {
-                self.control(
-                    w!("BUTTON"),
-                    text,
-                    *id,
-                    WS_TABSTOP,
-                    (6 + i as i32 * 82, 4, 78, 28),
-                )?;
-            }
-            self.pages_combo = self.control(
-                w!("COMBOBOX"),
+            self.make_fonts();
+            self.create_toolbar()?;
+            self.tabs_hwnd = self.control(
+                WC_TABCONTROLW,
                 "",
-                PAGES,
-                WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
-                (-224, 36, 212, 300),
+                TABS,
+                WS_TABSTOP,
+                (0, chrome::TOOLBAR, 1000, 27),
             )?;
-            self.tabs_hwnd =
-                self.control(WC_TABCONTROLW, "", TABS, WS_TABSTOP, (0, 36, 1000, 28))?;
             self.filter = self.control(
                 w!("EDIT"),
                 "",
                 FILTER,
                 WS_BORDER | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-                (6, 72, 248, 24),
+                (6, 68, 248, 24),
             )?;
             SendMessageW(
                 self.filter,
@@ -960,116 +953,22 @@ impl App {
                 PALETTE,
                 WS_BORDER
                     | WS_VSCROLL
-                    | WINDOW_STYLE((LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS) as u32),
-                (6, 130, 248, 600),
+                    | WINDOW_STYLE(
+                        (LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOINTEGRALHEIGHT)
+                            as u32,
+                    ),
+                (6, palette::LIST_TOP, 248, 600),
             )?;
             self.palette_state.category = self.control(
                 w!("COMBOBOX"),
                 "",
                 palette::CATEGORY,
                 WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
-                (6, 100, 248, 500),
+                (6, 96, 248, 500),
             )?;
             palette::install(self.palette, self.hwnd);
-            self.control(
-                w!("STATIC"),
-                "選択した図形・接続線",
-                0,
-                WINDOW_STYLE(0),
-                (-224, 76, 216, 24),
-            )?;
-            self.label = self.control(
-                w!("EDIT"),
-                "",
-                LABEL,
-                WS_BORDER
-                    | WS_TABSTOP
-                    | WS_VSCROLL
-                    | WINDOW_STYLE(
-                        ES_MULTILINE as u32 | ES_AUTOVSCROLL as u32 | ES_WANTRETURN as u32,
-                    ),
-                (-224, 104, 212, 90),
-            )?;
-            SendMessageW(self.label, EM_SETLIMITTEXT, Some(WPARAM(65536)), None);
-            for (i, label) in FIELDS.iter().enumerate() {
-                let (column, row) = field_cell(i);
-                let (x, y, width) = (
-                    -224 + if column == 1 { 110 } else { 0 },
-                    204 + row * 45,
-                    if column == 2 { 212 } else { 102 },
-                );
-                let choice = CHOICE_FIELDS.contains(&i);
-                let color = matches!(i, 5 | 6 | 13 | 15);
-                self.control(w!("STATIC"), label, 0, WINDOW_STYLE(0), (x, y, width, 19))?;
-                let h = self.control(
-                    if choice { w!("COMBOBOX") } else { w!("EDIT") },
-                    "",
-                    PROP + i as u16,
-                    WS_BORDER
-                        | WS_TABSTOP
-                        | WINDOW_STYLE(if choice {
-                            CBS_DROPDOWNLIST as u32 | WS_VSCROLL.0
-                        } else {
-                            ES_AUTOHSCROLL as u32
-                        }),
-                    (
-                        x,
-                        y + 19,
-                        match i {
-                            15 => 96,
-                            _ if color => 154,
-                            _ => width,
-                        },
-                        if choice { 220 } else { 23 },
-                    ),
-                )?;
-                if choice {
-                    for label in choices(i) {
-                        let label = HSTRING::from(label);
-                        SendMessageW(h, CB_ADDSTRING, None, Some(LPARAM(label.as_ptr() as isize)));
-                    }
-                }
-                self.fields.push(h);
-                if color {
-                    self.control(
-                        w!("BUTTON"),
-                        "色…",
-                        match i {
-                            5 => colors::FILL,
-                            6 => colors::LINE,
-                            13 => colors::TEXT,
-                            _ => colors::ICON,
-                        },
-                        WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32),
-                        (if i == 15 { -124 } else { -66 }, y + 19, 54, 23),
-                    )?;
-                }
-                if i == 15 {
-                    self.control(
-                        w!("BUTTON"),
-                        "元の色",
-                        colors::ICON_RESET,
-                        WS_TABSTOP,
-                        (-66, y + 19, 54, 23),
-                    )?;
-                }
-            }
-            // 文字を Markdown として整形して表示する
-            self.markdown_check = self.control(
-                w!("BUTTON"),
-                "Markdown で表示",
-                MARKDOWN,
-                WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
-                (-114, 204 + 3 * 45 + 19, 108, 23),
-            )?;
-            self.control(
-                w!("BUTTON"),
-                "適用",
-                APPLY,
-                WS_TABSTOP,
-                (-224, 707, 100, 28),
-            )?;
-            self.control(w!("STATIC"),"Shift: 上下左右に固定\nShift+Tab: 折れ点を追加\nBackspace: 折れ点を戻す\n線の■をドラッグ: 折れる位置を調整\nCtrl+ホイール: ズーム",0,WINDOW_STYLE(0),(-224,743,218,106))?;
+            self.create_panel()?;
+            self.create_status_bar()?;
             self.create_layer_panel()?;
             self.rebuild_palette();
             Ok(())
@@ -1078,7 +977,8 @@ impl App {
     fn choose_palette(&mut self) {
         let i = unsafe { SendMessageW(self.palette, LB_GETCURSEL, None, None).0 };
         if i >= 0 {
-            if let Some(tool) = self.palette_tools.get(i as usize) {
+            let i = i as usize * self.palette_state.columns.max(1) + self.palette_state.column;
+            if let Some(tool) = self.palette_tools.get(i) {
                 self.tool = *tool;
             }
         }
@@ -1092,13 +992,18 @@ impl App {
                 } else {
                     (x as f64 * self.dpi) as i32
                 };
+                let middle = self.width - self.px(chrome::RIGHT);
                 let w = if h == self.tabs_hwnd {
-                    self.width - (236. * self.dpi) as i32
+                    middle
+                } else if h == self.chrome.pages {
+                    middle - x - self.px(38)
+                } else if h == self.chrome.status {
+                    middle - x
                 } else {
                     (w as f64 * self.dpi) as i32
                 };
                 let height = if h == self.palette {
-                    (self.height - ((138 + layers::PANEL + 4) as f64 * self.dpi) as i32).max(20)
+                    (self.height - self.px(palette::LIST_TOP + layers::PANEL + 8)).max(20)
                 } else {
                     (height as f64 * self.dpi) as i32
                 };
@@ -1108,17 +1013,31 @@ impl App {
                 } else {
                     (y as f64 * self.dpi) as i32
                 };
-                let _ = MoveWindow(h, x, y, w, height, true);
+                let _ = MoveWindow(h, x, y, w.max(1), height, true);
             }
         }
+        self.layout_panel();
         self.invalidate();
     }
     fn viewport(&self) -> (i32, i32, u32, u32) {
         let l = (palette::WIDTH as f64 * self.dpi) as i32;
-        let top = (70. * self.dpi) as i32;
-        let w = (self.width - l - (236. * self.dpi) as i32).max(1) as u32;
-        let h = (self.height - top).max(1) as u32;
+        let top = self.px(chrome::TOP);
+        let w = (self.width - l - self.px(chrome::RIGHT)).max(1) as u32;
+        let bottom = self.px(chrome::STATUS + chrome::PAGE_ROW);
+        let h = (self.height - top - bottom).max(1) as u32;
         (l, top, w, h)
+    }
+    /// 画面に見えている文書の範囲。
+    fn visible_rect(&self) -> Option<Rect> {
+        let (_, _, w, h) = self.viewport();
+        let tab = &self.tabs[self.tab];
+        let scale = self.dpi * tab.zoom;
+        Some(Rect {
+            x: tab.origin.x,
+            y: tab.origin.y,
+            w: f64::from(w) / scale,
+            h: f64::from(h) / scale,
+        })
     }
     fn document_point(&self, p: Point) -> Point {
         let (l, t, _, _) = self.viewport();
@@ -1195,37 +1114,8 @@ impl App {
         }
         true
     }
-    fn status(&self, s: &str) {
-        unsafe {
-            let _ = SetWindowTextW(self.hwnd, &HSTRING::from(format!("yydraw — {s}")));
-        }
-    }
     fn refresh_tabs(&mut self) {
-        unsafe {
-            SendMessageW(self.tabs_hwnd, TCM_DELETEALLITEMS, None, None);
-            for (i, t) in self.tabs.iter().enumerate() {
-                let name = t
-                    .path
-                    .as_ref()
-                    .or(t.imported.as_ref())
-                    .and_then(|p| p.file_name())
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| format!("図{}", i + 1));
-                let name = HSTRING::from(format!("{}{}", if t.dirty() { "* " } else { "" }, name));
-                let item = TCITEMW {
-                    mask: TCIF_TEXT,
-                    pszText: windows::core::PWSTR(name.as_ptr() as *mut _),
-                    ..Default::default()
-                };
-                SendMessageW(
-                    self.tabs_hwnd,
-                    TCM_INSERTITEMW,
-                    Some(WPARAM(i)),
-                    Some(LPARAM((&item as *const TCITEMW) as isize)),
-                );
-            }
-            SendMessageW(self.tabs_hwnd, TCM_SETCURSEL, Some(WPARAM(self.tab)), None);
-        }
+        self.show_tabs();
         self.refresh_pages();
         self.refresh_layers();
         self.status(if self.tabs[self.tab].editing.is_some() {
@@ -1234,7 +1124,7 @@ impl App {
             match self.tool {
                 Tool::Pan => PAN_HINT,
                 Tool::Connect(_) => CONNECT_HINT,
-                _ => "方眼紙 / 表示の移動: 「表示移動」・中ボタンか Space+ドラッグ・ホイール / F1 操作ガイド",
+                _ => "ドラッグで範囲選択 / Space+ドラッグ・中ボタン・ホイールで表示を移動 / Ctrl+ホイールで拡大縮小 / F1 操作ガイド",
             }
         });
     }
@@ -1297,11 +1187,6 @@ impl App {
         let mut overlay: Vec<_> = (0..4)
             .map(|i| (screen(corners[i]), screen(corners[(i + 1) % 4]), 0xb7bfcc))
             .collect();
-        overlay.extend(
-            self.guides
-                .iter()
-                .map(|(a, b)| (screen(*a), screen(*b), 0xd243ac)),
-        );
         // 容器の折りたたみのつまみ
         if tab.zoom >= 0.4 {
             for (group, r) in tab.folds() {
@@ -1378,11 +1263,8 @@ impl App {
                 .map(|thumb| paint::Layer {
                     pixels: &thumb.pixels,
                     size: (thumb.size, thumb.size),
-                    position: Point::new(
-                        drag.current.x - 36. * scale,
-                        drag.current.y - 36. * scale,
-                    ),
-                    destination: (72. * scale, 72. * scale),
+                    position: screen(Point::new(drag.ghost().x, drag.ghost().y)),
+                    destination: (drag.ghost().w * scale, drag.ghost().h * scale),
                     key: format!("palette:{}:{}", drag.key, thumb.size),
                     opacity: 0.8,
                 })
@@ -1449,6 +1331,12 @@ impl App {
             origin,
             origin_label,
             badge: self.drag_badge(),
+            lines: (self.guides.lines.iter())
+                .map(|l| (screen(l.a), screen(l.b)))
+                .collect(),
+            spans: (self.guides.spans.iter())
+                .map(|s| (screen(s.a), screen(s.b), format!("{:.0}", s.length())))
+                .collect(),
         };
         self.painter
             .paint(
@@ -1495,7 +1383,7 @@ impl App {
                 format!("{:06X}", n.fill),
                 format!("{:06X}", n.stroke),
                 n.line_width.to_string(),
-                "0".into(),
+                JUMP_NAMES[0].into(),
                 values[9].clone(),
                 values[10].clone(),
                 LABEL_POSITIONS[n.text.position.index() as usize].1.into(),
@@ -1510,9 +1398,9 @@ impl App {
             values[6] = format!("{:06X}", c.color);
             values[7] = c.width.to_string();
             values[8] = match c.jump {
-                Jump::Auto => "0",
-                Jump::Always => "1",
-                Jump::Never => "2",
+                Jump::Auto => JUMP_NAMES[0],
+                Jump::Always => JUMP_NAMES[1],
+                Jump::Never => JUMP_NAMES[2],
             }
             .into();
             values[9] = if c.corner_radius > 0. {
@@ -1602,7 +1490,7 @@ impl App {
             .map(|(i, v)| self.property_values.get(i) != Some(v))
             .collect();
         for (i, value) in values.iter().enumerate() {
-            if changed[i] && i != 8 && !CHOICE_FIELDS.contains(&i) {
+            if changed[i] && !CHOICE_FIELDS.contains(&i) {
                 let valid = if i == 15 && value.trim().is_empty() {
                     true
                 } else if matches!(i, 5 | 6 | 13 | 15) {
@@ -1713,8 +1601,8 @@ impl App {
                 }
                 if changed[8] {
                     c.jump = match values[8].as_str() {
-                        "1" => Jump::Always,
-                        "2" => Jump::Never,
+                        v if v == JUMP_NAMES[1] => Jump::Always,
+                        v if v == JUMP_NAMES[2] => Jump::Never,
                         _ => Jump::Auto,
                     };
                 }
@@ -1881,7 +1769,7 @@ impl App {
                 let start = if key(VK_MENU) {
                     start
                 } else {
-                    tab.onto_line(start, q, None)
+                    tab.onto_line(start, q)
                 };
                 self.drag = Some(Drag::Connect {
                     start,
@@ -1925,6 +1813,7 @@ impl App {
                             before: doc.clone(),
                             id: *id,
                             handle,
+                            targets: None,
                         });
                         return;
                     }
@@ -1969,6 +1858,7 @@ impl App {
                         before: doc.clone(),
                         id,
                         start,
+                        lines: None,
                     });
                     return;
                 }
@@ -2038,6 +1928,7 @@ impl App {
                             before: self.tabs[self.tab].doc.clone(),
                             id,
                             handle,
+                            targets: None,
                         }
                     } else {
                         Drag::Move {
@@ -2047,6 +1938,7 @@ impl App {
                                 &self.tabs[self.tab].doc,
                                 &self.tabs[self.tab].selected,
                             ),
+                            targets: None,
                         }
                     });
                     self.drag_offset = Point::default();
@@ -2069,7 +1961,9 @@ impl App {
     fn drag_badge(&self) -> Option<(Point, String)> {
         let tab = &self.tabs[self.tab];
         let (at, text) = match &self.drag {
-            Some(Drag::Resize { before, id, handle }) => {
+            Some(Drag::Resize {
+                before, id, handle, ..
+            }) => {
                 let (old, new) = (before.node(*id)?.rect, tab.doc.node(*id)?.rect);
                 let text = format!(
                     "{:.0} × {:.0}  (元 {:.0} × {:.0}, {:+.0}, {:+.0})",
@@ -2123,11 +2017,14 @@ impl App {
         if let Some(drag) = &mut self.palette_state.drag {
             drag.current = p;
             drag.active |= p.distance(drag.start) > 4. * self.dpi;
+            self.move_palette_drag(p);
             self.invalidate_overlay();
             return;
         }
         let q = self.document_point(p);
+        let view = self.visible_rect();
         let tab = &mut self.tabs[self.tab];
+        let moved = |d: Point| d.distance(Point::default()) * tab.zoom > 3.;
         match &mut self.drag {
             Some(Drag::Waypoint { id, index, .. }) => {
                 let q = if key(VK_MENU) {
@@ -2157,10 +2054,14 @@ impl App {
                     c.waypoints = waypoints;
                 }
             }
-            Some(Drag::Endpoint { id, start, .. }) => {
+            Some(Drag::Endpoint {
+                id, start, lines, ..
+            }) => {
                 let mut endpoint = tab.usable(tab.doc.attach_near(q, 10. / tab.zoom));
-                if !key(VK_MENU) {
-                    endpoint = tab.onto_line(endpoint, q, Some(*id));
+                if !key(VK_MENU) && matches!(endpoint, Endpoint::Free(_)) {
+                    let lines =
+                        lines.get_or_insert_with(|| tab.doc.line_targets(Some(*id), tab.allowed()));
+                    endpoint = lines.attach(q, 6. / tab.zoom).unwrap_or(endpoint);
                 }
                 if let Some(c) = tab.doc.connectors.iter_mut().find(|c| c.id == *id) {
                     c.attach(!*start, endpoint);
@@ -2170,32 +2071,59 @@ impl App {
                 before,
                 start,
                 selection,
+                targets,
             }) => {
                 let mut d = Point::new(q.x - start.x, q.y - start.y);
+                self.guides = Guides::default();
                 if !key(VK_MENU) {
-                    d = tab.doc.snap_point(d);
-                    let (aligned, guides) =
-                        yy_draw::editing::align(before, &tab.selected, d, 5. / tab.zoom);
-                    d = aligned;
-                    self.guides = guides;
-                } else {
-                    self.guides.clear();
+                    let grid = tab.doc.snap_point(d);
+                    let targets = targets.get_or_insert_with(|| {
+                        let bounds = Targets::bounds(before, &tab.selected)?;
+                        let targets = Targets::new(before, &tab.selected, view, tab.allowed());
+                        Some((bounds, targets))
+                    });
+                    // 少し動かしただけのクリックで、近くの図形へ吸い付かないようにする
+                    d = match targets {
+                        Some((bounds, targets)) if self.smart_guides && moved(d) => {
+                            let (d, guides) = targets.movement(*bounds, d, grid, 6. / tab.zoom);
+                            self.guides = guides;
+                            d
+                        }
+                        _ => grid,
+                    };
                 }
                 selection.apply(&mut tab.doc, d);
                 self.drag_offset = d;
             }
-            Some(Drag::Resize { before, id, handle }) => {
-                let q = if key(VK_MENU) {
+            Some(Drag::Resize {
+                before,
+                id,
+                handle,
+                targets,
+            }) => {
+                self.guides = Guides::default();
+                let original = before.node(*id).unwrap();
+                let grid = original.unturned(if key(VK_MENU) {
                     q
                 } else {
                     tab.doc.snap_point(q)
+                });
+                // 回した図形は辺が揃わないので、ガイドは出さない
+                let guided = self.smart_guides && !key(VK_MENU) && original.style.rotation == 0.;
+                let q = if guided {
+                    let targets = targets
+                        .get_or_insert_with(|| Targets::new(before, &[*id], view, tab.allowed()));
+                    targets.resize_point(original.rect, *handle, q, grid, 6. / tab.zoom)
+                } else {
+                    grid
                 };
                 if let Some(n) = tab.doc.nodes.iter_mut().find(|n| n.id == *id) {
-                    let original = before.node(*id).unwrap();
                     let keep_ratio = n.shape == Shape::Icon && !n.style.outline || key(VK_SHIFT);
                     n.rect = original.rect;
-                    let q = original.unturned(q);
                     n.reframe(handle.resize(original.rect, q, keep_ratio, 16.));
+                    if let (true, Some(targets)) = (guided, targets) {
+                        self.guides = targets.resized(n.rect, *handle, 10. / tab.zoom);
+                    }
                 }
             }
             Some(Drag::Rotate { id, .. }) => {
@@ -2308,7 +2236,7 @@ impl App {
                         let before = tab.doc.clone();
                         let mut end = tab.usable(draft.endpoint(&tab.doc, 10. / tab.zoom));
                         if !key(VK_MENU) && !key(VK_SHIFT) {
-                            end = tab.onto_line(end, draft.current, None);
+                            end = tab.onto_line(end, draft.current);
                         }
                         let id = tab.doc.connect(start, end, orthogonal && !draft.manual);
                         let c = tab.doc.connectors.last_mut().unwrap();
@@ -2330,7 +2258,7 @@ impl App {
         }
         self.refresh_tabs();
         self.properties();
-        self.guides.clear();
+        self.guides = Guides::default();
         self.invalidate();
     }
 }
@@ -2350,84 +2278,135 @@ fn text(hwnd: HWND) -> String {
     }
 }
 
-fn menu() -> Result<HMENU> {
-    unsafe {
-        let root = CreateMenu()?;
-        for (name, items) in [
-            (
-                "ファイル",
-                vec![
-                    (NEW, "新規\tCtrl+N"),
-                    (OPEN, "開く…\tCtrl+O"),
-                    (SAVE, "保存\tCtrl+S"),
-                    (SAVE_AS, "名前を付けて保存…"),
-                    (SVG, "SVG にエクスポート…"),
-                    (PNG, "PNG にエクスポート…"),
-                    (DRAWIO, "draw.io にエクスポート…"),
-                    (EXPORT_OPTIONS, "出力の設定…"),
-                    (IMPORT, "SVG・PNG 素材を追加…"),
-                    (36, "素材フォルダを追加…"),
-                    (CLOSE, "タブを閉じる\tCtrl+W"),
-                ],
-            ),
-            (
-                "編集",
-                vec![
-                    (UNDO, "元に戻す\tCtrl+Z"),
-                    (REDO, "やり直す\tCtrl+Y"),
-                    (CUT, "切り取り\tCtrl+X"),
-                    (COPY, "コピー\tCtrl+C"),
-                    (PASTE, "貼り付け\tCtrl+V"),
-                    (DUPLICATE, "複製\tCtrl+D"),
-                    (DELETE, "削除\tDelete"),
-                    (SELECT_ALL, "すべて選択\tCtrl+A"),
-                ],
-            ),
-            ("配置", arrange::ITEMS.to_vec()),
-            (
-                "レイヤー",
-                vec![
-                    (layers::ADD, "レイヤーを追加"),
-                    (layers::REMOVE, "今のレイヤーを削除"),
-                    (layers::UP, "今のレイヤーを手前へ"),
-                    (layers::DOWN, "今のレイヤーを奥へ"),
-                    (layers::MOVE_HERE, "選択を今のレイヤーへ移動"),
-                    (layers::OWN, "このページだけのレイヤーにする"),
-                ],
-            ),
-            (
-                "表示・接続",
-                vec![
-                    (SELECT, "選択ツール\tEsc"),
-                    (PAN, "表示移動ツール（ドラッグで方眼紙をずらす）"),
-                    (STRAIGHT, "直線・矢印"),
-                    (ORTHO, "直交線・矢印"),
-                    (CURVE, "曲線・矢印"),
-                    (GRID, "方眼紙の表示"),
-                    (SNAP, "格子に吸着"),
-                    (JUMPS, "交差でアーチを描く"),
-                    (37, "格子間隔…"),
-                    (38, "アーチの半径…"),
-                    (39, "フォント…"),
-                    (40, "選択線の終点矢印を切り替え"),
-                    (41, "選択線の始点矢印を切り替え"),
-                    (42, "選択線の破線を切り替え"),
-                    (RESET_ROUTE, "選択線の折れ点をリセット"),
-                    (FIT, "図全体を表示"),
-                ],
-            ),
-            ("ヘルプ", vec![(HELP, "操作ガイド\tF1")]),
-        ] {
-            let popup = CreatePopupMenu()?;
-            for (id, label) in items {
-                AppendMenuW(popup, MF_STRING, id as usize, &HSTRING::from(label))?;
-            }
-            AppendMenuW(root, MF_POPUP, popup.0 as usize, &HSTRING::from(name))?;
-        }
-        styles::add_menu(root)?;
-        features::add_menus(root)?;
-        Ok(root)
+/// メニューの項目を足す。番号 0 は区切り。
+fn fill_menu(menu: HMENU, items: &[(u16, &str)]) -> Result<()> {
+    for (id, label) in items {
+        let flags = if *id == 0 { MF_SEPARATOR } else { MF_STRING };
+        unsafe { AppendMenuW(menu, flags, usize::from(*id), &HSTRING::from(*label))? };
     }
+    Ok(())
+}
+/// `parent` に、`items` を並べた下の階層のメニューを足す。
+fn submenu(parent: HMENU, name: &str, items: &[(u16, &str)]) -> Result<HMENU> {
+    unsafe {
+        let popup = CreatePopupMenu()?;
+        fill_menu(popup, items)?;
+        AppendMenuW(parent, MF_POPUP, popup.0 as usize, &HSTRING::from(name))?;
+        Ok(popup)
+    }
+}
+fn menu() -> Result<HMENU> {
+    let root = unsafe { CreateMenu()? };
+    let file = submenu(
+        root,
+        "ファイル",
+        &[
+            (NEW, "新規\tCtrl+N"),
+            (OPEN, "開く…\tCtrl+O"),
+            (SAVE, "保存\tCtrl+S"),
+            (SAVE_AS, "名前を付けて保存…\tCtrl+Shift+S"),
+            (0, ""),
+            (SVG, "SVG にエクスポート…"),
+            (PNG, "PNG にエクスポート…"),
+            (DRAWIO, "draw.io にエクスポート…"),
+        ],
+    )?;
+    features::add_export_menu(file)?;
+    fill_menu(file, &[(0, ""), (CLOSE, "タブを閉じる\tCtrl+W")])?;
+    submenu(
+        root,
+        "編集",
+        &[
+            (UNDO, "元に戻す\tCtrl+Z"),
+            (REDO, "やり直す\tCtrl+Y"),
+            (0, ""),
+            (CUT, "切り取り\tCtrl+X"),
+            (COPY, "コピー\tCtrl+C"),
+            (58, "PNG 画像としてコピー"),
+            (59, "SVG としてコピー"),
+            (PASTE, "貼り付け\tCtrl+V"),
+            (DUPLICATE, "複製\tCtrl+D"),
+            (DELETE, "削除\tDelete"),
+            (0, ""),
+            (SELECT_ALL, "すべて選択\tCtrl+A"),
+        ],
+    )?;
+    submenu(
+        root,
+        "表示",
+        &[
+            (chrome::ZOOM_IN, "拡大\tCtrl++"),
+            (chrome::ZOOM_OUT, "縮小\tCtrl+-"),
+            (chrome::ZOOM_100, "100%\tCtrl+0"),
+            (FIT, "図全体を表示\tCtrl+Shift+0"),
+            (0, ""),
+            (GRID, "方眼紙の表示"),
+            (SNAP, "方眼に吸着"),
+            (37, "方眼の間隔…"),
+            (chrome::GUIDES, "配置ガイド"),
+            (0, ""),
+            (SELECT, "選択ツール\tEsc"),
+            (PAN, "表示移動ツール（ドラッグで方眼紙をずらす）"),
+            (0, ""),
+            (39, "フォント…"),
+        ],
+    )?;
+    let arrange = submenu(root, "配置", arrange::ORDER)?;
+    submenu(arrange, "整列", arrange::ALIGN)?;
+    submenu(arrange, "回転・反転", arrange::TURN)?;
+    fill_menu(arrange, &[(0, "")])?;
+    fill_menu(arrange, arrange::GROUPS)?;
+    submenu(arrange, "容器", arrange::CONTAINERS)?;
+    submenu(
+        root,
+        "線",
+        &[
+            (STRAIGHT, "直線・矢印"),
+            (ORTHO, "直交線・矢印"),
+            (CURVE, "曲線・矢印"),
+            (0, ""),
+            (40, "選択線の終点矢印を切り替え"),
+            (41, "選択線の始点矢印を切り替え"),
+            (42, "選択線の破線を切り替え"),
+            (RESET_ROUTE, "選択線の折れ点をリセット"),
+            (0, ""),
+            (JUMPS, "交差でアーチを描く"),
+            (38, "アーチの半径…"),
+        ],
+    )?;
+    styles::add_menu(root)?;
+    submenu(root, "ページ", features::PAGE_ITEMS)?;
+    submenu(
+        root,
+        "レイヤー",
+        &[
+            (layers::ADD, "レイヤーを追加"),
+            (layers::REMOVE, "今のレイヤーを削除"),
+            (layers::UP, "今のレイヤーを手前へ"),
+            (layers::DOWN, "今のレイヤーを奥へ"),
+            (0, ""),
+            (layers::MOVE_HERE, "選択を今のレイヤーへ移動"),
+            (layers::OWN, "このページだけのレイヤーにする"),
+        ],
+    )?;
+    submenu(
+        root,
+        "素材",
+        &[
+            (IMPORT, "SVG・PNG 素材を追加…"),
+            (36, "素材フォルダを追加…"),
+            (0, ""),
+            (55, "素材パックを追加…"),
+            (56, "素材パックの版を選択…"),
+            (70, "素材パックの版を削除…"),
+        ],
+    )?;
+    submenu(
+        root,
+        "ヘルプ",
+        &[(HELP, "操作ガイド\tF1"), (57, ".yyd の関連付けを登録")],
+    )?;
+    Ok(root)
 }
 fn shortcut(hwnd: HWND, k: u16) -> bool {
     if with(|a| a.wire_key(k)).unwrap_or(false) {
@@ -2467,6 +2446,12 @@ fn shortcut(hwnd: HWND, k: u16) -> bool {
                 }
             }
             0x48 if shift => FLIP_H,
+            0x46 if shift => FRONT,
+            0x42 if shift => BACK,
+            0xbb | 0x6b => chrome::ZOOM_IN,
+            0xbd | 0x6d => chrome::ZOOM_OUT,
+            0x30 if shift => FIT,
+            0x30 | 0x60 => chrome::ZOOM_100,
             0x58 => CUT,
             0x47 => {
                 if shift {
@@ -2482,9 +2467,7 @@ fn shortcut(hwnd: HWND, k: u16) -> bool {
             0x2e => DELETE,
             0x1b => SELECT,
             0x71 => {
-                with(|a| unsafe {
-                    let _ = SetFocus(Some(a.label));
-                });
+                with(|a| a.edit_label());
                 return true;
             }
             0x70 => HELP,
@@ -2543,6 +2526,23 @@ fn command(hwnd: HWND, id: u16) {
         features::handle(hwnd, id);
         return;
     }
+    if matches!(id, chrome::ZOOM_IN | chrome::ZOOM_OUT | chrome::ZOOM_100) {
+        with(|a| a.zoom_command(id));
+        return;
+    }
+    if id == chrome::GUIDES {
+        with(|a| a.toggle_guides());
+        return;
+    }
+    let id = match id {
+        chrome::FILL_COLOR => colors::FILL,
+        chrome::LINE_COLOR => colors::LINE,
+        chrome::PAGE_REFERENCE => {
+            let page = with(|a| a.layout_reference == layout::Reference::Page).unwrap_or(false);
+            if page { ALIGN_SELECTION } else { ALIGN_PAGE }
+        }
+        id => id,
+    };
     if [colors::FILL, colors::LINE, colors::TEXT, colors::ICON].contains(&id) {
         colors::choose(hwnd, id);
         return;
@@ -3820,13 +3820,19 @@ mod tests {
                     .add_node(Shape::Triangle, Point::new(80., 80.), None);
                 a.refresh_pages();
             });
-            let combo = with(|a| a.pages_combo).unwrap();
-            SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(0)), None);
+            let pages = with(|a| a.chrome.pages).unwrap();
+            assert_eq!(SendMessageW(pages, TCM_GETITEMCOUNT, None, None).0, 2);
+            SendMessageW(pages, TCM_SETCURSEL, Some(WPARAM(0)), None);
+            let header = NMHDR {
+                hwndFrom: pages,
+                idFrom: PAGES as usize,
+                code: TCN_SELCHANGE,
+            };
             SendMessageW(
                 hwnd,
-                WM_COMMAND,
-                Some(WPARAM(PAGES as usize | ((CBN_SELCHANGE as usize) << 16))),
-                Some(LPARAM(combo.0 as isize)),
+                WM_NOTIFY,
+                Some(WPARAM(PAGES as usize)),
+                Some(LPARAM(&header as *const _ as isize)),
             );
             assert_eq!(with(|a| a.tabs[0].doc.active_page).unwrap(), 0);
             command(hwnd, 52);
@@ -4056,9 +4062,7 @@ mod tests {
                 let units = t.doc.layout_units(&t.selected);
                 assert_eq!(units[0].bounds.center().x, t.doc.page_bounds().w / 2.);
                 let menu = CreatePopupMenu().unwrap();
-                for &(id, label) in arrange::ITEMS {
-                    AppendMenuW(menu, MF_STRING, id as usize, &HSTRING::from(label)).unwrap();
-                }
+                fill_menu(menu, arrange::ALIGN).unwrap();
                 a.update_menu(menu);
                 assert_ne!(
                     GetMenuState(menu, DISTRIBUTE as u32, MF_BYCOMMAND) & MF_GRAYED.0,
@@ -4346,6 +4350,208 @@ mod tests {
             });
             drop(window);
         }
+    }
+    /// `doc` を開いた、CI の画面にも収まる大きさの窓を作る。
+    fn open_window(doc: Document) -> TestWindow {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            crate::font::register_gdi();
+            let _ = InitCommonControlsEx(&INITCOMMONCONTROLSEX {
+                dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+                dwICC: ICC_TAB_CLASSES | ICC_LISTVIEW_CLASSES,
+            });
+            RegisterClassExW(&WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                hInstance: GetModuleHandleW(None).unwrap().into(),
+                lpszClassName: CLASS,
+                lpfnWndProc: Some(proc),
+                ..Default::default()
+            });
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                CLASS,
+                w!("yydraw guides test"),
+                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                0,
+                0,
+                1024,
+                768,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let window = TestWindow(hwnd);
+            let mut app = App::new(hwnd, doc, None).unwrap();
+            let mut client = RECT::default();
+            GetClientRect(hwnd, &mut client).unwrap();
+            app.width = client.right;
+            app.height = client.bottom;
+            app.create_controls().unwrap();
+            app.layout();
+            app.refresh_tabs();
+            app.properties();
+            app.poll_chrome();
+            APP.with(|a| *a.borrow_mut() = Some(app));
+            window
+        }
+    }
+    #[test]
+    fn yydraw_guides_appear_only_while_dragging_and_panel_follows_selection() {
+        let mut doc = Document::default();
+        for (x, y) in [(40., 40.), (201., 160.)] {
+            doc.add_node(Shape::Rectangle, Point::new(x, y), None);
+            let n = doc.nodes.last_mut().unwrap();
+            n.rect = Rect {
+                x,
+                y,
+                w: 100.,
+                h: 60.,
+            };
+        }
+        let window = open_window(doc);
+        let hwnd = window.0;
+        let screen = |p: Point| {
+            with(|a| {
+                let (l, t, _, _) = a.viewport();
+                let (origin, scale) = (a.tabs[0].origin, a.dpi * a.tabs[0].zoom);
+                Point::new(
+                    f64::from(l) + (p.x - origin.x) * scale,
+                    f64::from(t) + (p.y - origin.y) * scale,
+                )
+            })
+            .unwrap()
+        };
+        let mouse = |target: HWND, msg, p: Point| unsafe {
+            let lp = LPARAM(((p.y as i32) << 16 | (p.x as i32 & 0xffff)) as isize);
+            SendMessageW(target, msg, Some(WPARAM(1)), Some(lp));
+        };
+        let rect = |i: usize| with(|a| a.tabs[0].doc.nodes[i].rect).unwrap();
+        let fields = || with(|a| a.visible_fields()).unwrap();
+        let guides = || with(|a| (a.guides.lines.len(), a.guides.spans.len())).unwrap();
+        assert!(fields().is_empty(), "未選択では図の設定だけを出す");
+
+        // 左端が 3 だけ離れた位置まで動かすと、方眼（8）ではなく相手の 201 に揃う
+        mouse(hwnd, WM_LBUTTONDOWN, screen(Point::new(90., 70.)));
+        mouse(hwnd, WM_MOUSEMOVE, screen(Point::new(248., 70.)));
+        assert_eq!(rect(0).x, 201.);
+        assert_eq!(guides(), (2, 0));
+        with(|a| a.paint().unwrap());
+        mouse(hwnd, WM_LBUTTONUP, screen(Point::new(248., 70.)));
+        assert_eq!(guides(), (0, 0), "離したら消える");
+        assert_eq!(rect(0).x, 201.);
+        with(|a| a.poll_chrome());
+        assert_eq!(fields(), [5, 6, 7]);
+        command(hwnd, UNDO);
+        assert_eq!(rect(0).x, 40., "1 回の操作として戻せる");
+
+        // 右下のつまみで、相手と同じ高さ・幅へ
+        with(|a| {
+            a.tabs[0].doc.nodes[1].rect.w = 131.;
+            a.tabs[0].doc.nodes[1].rect.h = 83.;
+            a.tabs[0].selected = vec![a.tabs[0].doc.nodes[0].id];
+            a.properties();
+        });
+        mouse(hwnd, WM_LBUTTONDOWN, screen(Point::new(140., 100.)));
+        mouse(hwnd, WM_MOUSEMOVE, screen(Point::new(174., 120.)));
+        assert_eq!((rect(0).w, rect(0).h), (131., 83.));
+        assert_eq!(guides().1, 4);
+        with(|a| a.paint().unwrap());
+        mouse(hwnd, WM_LBUTTONUP, screen(Point::new(174., 120.)));
+        assert_eq!(guides(), (0, 0));
+
+        // 一覧から引き出したときも揃い、見えていた位置に置く
+        let list = with(|a| a.palette).unwrap();
+        mouse(list, WM_LBUTTONDOWN, Point::new(16., 20.));
+        mouse(hwnd, WM_MOUSEMOVE, screen(Point::new(300., 290.)));
+        let size = shapes::default_size(Shape::Rectangle);
+        let near = Point::new(203. + size.0 / 2., 290.);
+        mouse(hwnd, WM_MOUSEMOVE, screen(near));
+        assert!(guides().0 > 0);
+        let place = with(|a| a.palette_state.drag.as_ref().unwrap().place).unwrap();
+        assert_eq!(place.unwrap().x, 201.);
+        with(|a| a.paint().unwrap());
+        mouse(hwnd, WM_LBUTTONUP, screen(near));
+        assert_eq!(guides(), (0, 0));
+        assert_eq!(Some(Point::new(rect(2).x, rect(2).y)), place);
+        command(hwnd, UNDO);
+
+        // 切ると方眼だけに合わせる
+        command(hwnd, chrome::GUIDES);
+        let before = rect(0);
+        mouse(hwnd, WM_LBUTTONDOWN, screen(Point::new(90., 70.)));
+        mouse(hwnd, WM_MOUSEMOVE, screen(Point::new(248., 70.)));
+        assert_eq!((rect(0).x, guides()), (before.x + 160., (0, 0)));
+        mouse(hwnd, WM_LBUTTONUP, screen(Point::new(248., 70.)));
+        command(hwnd, UNDO);
+        command(hwnd, chrome::GUIDES);
+
+        // 線を選ぶと線の欄に替わり、交差の選択肢が効く
+        with(|a| {
+            let ids: Vec<_> = a.tabs[0].doc.nodes.iter().map(|n| n.id).collect();
+            let line = a.tabs[0].doc.connect(
+                Endpoint::Attached {
+                    node: ids[0],
+                    side: 1,
+                },
+                Endpoint::Attached {
+                    node: ids[1],
+                    side: 3,
+                },
+                true,
+            );
+            a.tabs[0].selected = vec![line];
+            a.properties();
+            a.poll_chrome();
+        });
+        assert_eq!(fields(), [6, 7, 8, 9, 10, 14]);
+        let jump = with(|a| a.fields[8]).unwrap();
+        unsafe {
+            SendMessageW(jump, CB_SETCURSEL, Some(WPARAM(2)), None);
+            let wp = WPARAM((PROP + 8) as usize | ((CBN_SELCHANGE as usize) << 16));
+            SendMessageW(hwnd, WM_COMMAND, Some(wp), None);
+        }
+        assert_eq!(
+            with(|a| a.tabs[0].doc.connectors[0].jump).unwrap(),
+            Jump::Never
+        );
+        // 文字の編集はその欄を開き、選択を外すと図の設定に戻る
+        with(|a| a.edit_label());
+        assert_eq!(fields(), [13]);
+        with(|a| {
+            a.tabs[0].selected.clear();
+            a.properties();
+            a.poll_chrome();
+        });
+        assert!(fields().is_empty());
+        // 倍率のボタンはキャンバスの中央を保つ
+        command(hwnd, chrome::ZOOM_IN);
+        with(|a| {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            a.tick_zoom(end);
+            assert!((a.tabs[0].zoom - 1.3225).abs() < 1e-6);
+        });
+        command(hwnd, chrome::ZOOM_100);
+        with(|a| {
+            a.tick_zoom(std::time::Instant::now() + std::time::Duration::from_secs(1));
+            assert!((a.tabs[0].zoom - 1.).abs() < 1e-9);
+        });
+        // 格子の一覧は左右のキーで隣へ動く
+        unsafe {
+            SendMessageW(list, LB_SETCURSEL, Some(WPARAM(0)), None);
+            with(|a| a.palette_state.column = 0);
+            for _ in 0..4 {
+                SendMessageW(list, WM_KEYDOWN, Some(WPARAM(0x27)), None);
+            }
+            assert_eq!(SendMessageW(list, LB_GETCURSEL, None, None).0, 1);
+        }
+        with(|a| {
+            assert_eq!(a.palette_state.column, 1);
+            let chosen = a.palette_state.items[4].tool;
+            assert!(matches!((a.tool, chosen), (Tool::Shape(x), Tool::Shape(y)) if x == y));
+        });
+        drop(window);
     }
     #[test]
     fn yydraw_layers_group_edit_and_curves() {

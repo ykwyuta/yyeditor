@@ -11,6 +11,7 @@ pub mod editing;
 pub mod format;
 pub mod geometry;
 pub mod groups;
+pub mod guides;
 pub mod jobs;
 pub mod label;
 pub mod layers;
@@ -29,7 +30,7 @@ pub mod tint;
 pub use nesting::GroupInfo;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-pub use style::{Head, HeadKind, LineLabel, LineStyle, Meta, NodeStyle, Place, Wide};
+pub use style::{Head, HeadKind, LineLabel, LineStyle, Meta, NodeStyle, Place, Styled, Wide};
 
 pub type Id = u64;
 pub type Result<T> = std::result::Result<T, String>;
@@ -343,7 +344,7 @@ pub struct Node {
     pub layer: Id,
     /// 回転・透明度・破線など。NSTX チャンクに保存する。
     #[serde(skip)]
-    pub style: NodeStyle,
+    pub style: Styled<NodeStyle>,
 }
 /// お絵描きソフトのレイヤー。`Document::layers` の後ろほど手前に描く。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -412,7 +413,7 @@ pub struct Connector {
     pub layer: Id,
     /// 矢じり・文字の位置など。LSTX チャンクに保存する。
     #[serde(skip)]
-    pub style: LineStyle,
+    pub style: Styled<LineStyle>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Asset {
@@ -566,7 +567,7 @@ impl Document {
             text: TextStyle::default(),
             icon_color: None,
             layer: self.active_layer,
-            style: NodeStyle::default(),
+            style: Default::default(),
         });
         id
     }
@@ -590,7 +591,7 @@ impl Document {
             text: TextStyle::default(),
             curved: false,
             layer: self.active_layer,
-            style: LineStyle::default(),
+            style: Default::default(),
         });
         id
     }
@@ -885,6 +886,12 @@ impl History {
             }
             self.redo.clear();
         }
+    }
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
     }
     pub fn undo(&mut self, doc: &mut Document) {
         if let Some(d) = self.undo.pop() {

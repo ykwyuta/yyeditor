@@ -25,6 +25,54 @@ pub const DOUBLE_GAP: f64 = 4.;
 /// 接続線の文字の既定の大きさ。
 pub const LINE_FONT_SIZE: f64 = 14.;
 
+/// 追加の書式の入れ物。既定のままなら実体を持たず、図形・線の複製と比較を軽くする
+/// （編集のたびに文書全体を複製・比較するため）。中身は `Deref` でそのまま読み書きできる。
+#[derive(Clone, Debug)]
+pub struct Styled<T>(Option<std::boxed::Box<T>>);
+/// `Styled` に入れる書式の、読むだけのときに見せる既定値。
+pub trait Plain: Default + PartialEq + 'static {
+    fn plain() -> &'static Self;
+}
+impl Plain for NodeStyle {
+    fn plain() -> &'static Self {
+        static PLAIN: std::sync::LazyLock<NodeStyle> = std::sync::LazyLock::new(Default::default);
+        &PLAIN
+    }
+}
+impl Plain for LineStyle {
+    fn plain() -> &'static Self {
+        static PLAIN: std::sync::LazyLock<LineStyle> = std::sync::LazyLock::new(Default::default);
+        &PLAIN
+    }
+}
+impl<T> Default for Styled<T> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+impl<T: Plain> From<T> for Styled<T> {
+    fn from(style: T) -> Self {
+        Self((style != *T::plain()).then(|| std::boxed::Box::new(style)))
+    }
+}
+impl<T: Plain> std::ops::Deref for Styled<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        self.0.as_deref().unwrap_or_else(|| T::plain())
+    }
+}
+impl<T: Plain> std::ops::DerefMut for Styled<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.0.get_or_insert_with(Default::default)
+    }
+}
+impl<T: Plain> PartialEq for Styled<T> {
+    fn eq(&self, other: &Self) -> bool {
+        // 書き換えて既定に戻したものは、実体があっても既定と等しい
+        self.0.is_none() && other.0.is_none() || **self == **other
+    }
+}
+
 /// 図形の追加の書式。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NodeStyle {

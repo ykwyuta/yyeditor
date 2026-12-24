@@ -41,6 +41,15 @@ impl<'a> Router<'a> {
 }
 impl Index {
     pub fn new(doc: &Document) -> Self {
+        let mut index = Self::nodes_only(doc);
+        index.lines = carriers(doc);
+        for line in index.lines.keys().copied().collect::<Vec<_>>() {
+            index.trace_line(line, MAX_CHAIN + 1);
+        }
+        index
+    }
+    /// 線につながる端のない線だけを求めるときの索引。
+    fn nodes_only(doc: &Document) -> Self {
         let obstacles = doc
             .nodes
             .iter()
@@ -61,18 +70,14 @@ impl Index {
                 }
             }
         }
-        let mut index = Self {
+        Self {
             nodes: doc.nodes.iter().map(|n| (n.id, port_frame(n))).collect(),
-            lines: carriers(doc),
+            lines: HashMap::new(),
             paths: HashMap::new(),
             obstacles,
             tiles,
             large,
-        };
-        for line in index.lines.keys().copied().collect::<Vec<_>>() {
-            index.trace_line(line, MAX_CHAIN + 1);
         }
-        index
     }
     /// 線 `line` の、割合 `at` の位置。
     pub fn on_line(&self, line: Id, at: f64) -> Point {
@@ -475,24 +480,31 @@ impl Incremental {
         // 前回から変わった障害物の範囲（前の位置と今の位置）
         let mut changed: Vec<Rect> = vec![];
         let mut nodes: HashMap<Id, (Node, Option<Rect>)> = HashMap::with_capacity(doc.nodes.len());
+        // 変わっていない図形は、前回の形をそのまま使う
+        let mut before = std::mem::take(&mut self.nodes);
+        let old_obstacles: HashSet<Id> = (before.iter())
+            .filter(|(_, n)| n.1.is_some())
+            .map(|(id, _)| *id)
+            .collect();
         for n in &doc.nodes {
-            let entry = (port_frame(n), obstacle(n));
-            match self.nodes.get(&n.id) {
-                Some((_, old)) if *old == entry.1 => {}
-                Some((_, old)) => changed.extend(old.iter().chain(entry.1.iter()).copied()),
-                None => changed.extend(entry.1),
-            }
+            let entry = match before.remove(&n.id) {
+                Some(old) if same_frame(&old.0, n) => old,
+                old => {
+                    let entry = (port_frame(n), obstacle(n));
+                    let was = old.and_then(|o| o.1);
+                    if was != entry.1 {
+                        changed.extend(was.into_iter().chain(entry.1));
+                    }
+                    entry
+                }
+            };
             nodes.insert(n.id, entry);
         }
-        for (id, (_, old)) in &self.nodes {
-            if !nodes.contains_key(id) {
-                changed.extend(*old);
-            }
-        }
+        changed.extend(before.into_values().filter_map(|(_, old)| old));
         let order: Vec<Id> = doc
             .nodes
             .iter()
-            .filter(|n| obstacle(n).is_some())
+            .filter(|n| nodes[&n.id].1.is_some())
             .map(|n| n.id)
             .collect();
         // 前回からある障害物の並び順が変わっていれば、すべて求め直す
@@ -500,47 +512,76 @@ impl Incremental {
             .order
             .iter()
             .filter(|id| nodes.contains_key(id) && nodes[id].1.is_some());
-        let kept_new = order
-            .iter()
-            .filter(|id| self.nodes.get(id).is_some_and(|n| n.1.is_some()));
+        let kept_new = order.iter().filter(|id| old_obstacles.contains(id));
         if !kept_old.eq(kept_new) {
             self.routes.clear();
         }
-        let routes: Vec<Route> = doc
-            .connectors
-            .iter()
-            .map(|c| {
-                let reuse = self.routes.get(&c.id).filter(|t| {
-                    // 相手の線の経路に従う線は、毎回求め直す
-                    rests(c).next().is_none()
-                        && same_path(&t.connector, c)
-                        && t.ends
-                            .iter()
-                            .all(|(id, old)| nodes.get(id).is_some_and(|n| n.0 == *old))
-                        && attached(c).count() == t.ends.len()
-                        && !t
-                            .areas
-                            .iter()
-                            .any(|a| changed.iter().any(|r| overlap(*r, *a)))
+        let mut trace = |c: &Connector| {
+            let reuse = self.routes.get(&c.id).filter(|t| {
+                same_path(&t.connector, c)
+                    && t.ends
+                        .iter()
+                        .all(|(id, old)| nodes.get(id).is_some_and(|n| n.0 == *old))
+                    && attached(c).count() == t.ends.len()
+                    && !t
+                        .areas
+                        .iter()
+                        .any(|a| changed.iter().any(|r| overlap(*r, *a)))
+            });
+            if let Some(t) = reuse {
+                return t.route.clone();
+            }
+            let mut areas = vec![];
+            let route = index
+                .get_or_init(|| Index::nodes_only(doc))
+                .traced(c, &mut areas);
+            self.routes.insert(
+                c.id,
+                Traced {
+                    connector: c.clone(),
+                    ends: attached(c)
+                        .filter_map(|id| nodes.get(&id).map(|n| (id, n.0.clone())))
+                        .collect(),
+                    areas,
+                    route: route.clone(),
+                },
+            );
+            route
+        };
+        let mut routes: Vec<Option<Route>> = (doc.connectors.iter())
+            .map(|c| rests(c).next().is_none().then(|| trace(c)))
+            .collect();
+        // 線につながる端は、相手の線の経路が決まってから、その位置の自由な端として求める
+        let mut waiting: Vec<usize> = (0..routes.len()).filter(|i| routes[*i].is_none()).collect();
+        if !waiting.is_empty() {
+            let order: HashMap<Id, usize> = (doc.connectors.iter().enumerate())
+                .map(|(i, c)| (c.id, i))
+                .collect();
+            while !waiting.is_empty() {
+                let count = waiting.len();
+                waiting.retain(|i| {
+                    let mut c = doc.connectors[*i].clone();
+                    for e in [&mut c.start, &mut c.end] {
+                        if let Endpoint::OnLine { line, at } = *e {
+                            let p = match order.get(&line).map(|i| &routes[*i]) {
+                                Some(None) => return true,
+                                Some(Some(r)) => crate::geometry::along(&r.points, at, 0.),
+                                None => Point::default(),
+                            };
+                            *e = Endpoint::Free(p);
+                        }
+                    }
+                    routes[*i] = Some(trace(&c));
+                    false
                 });
-                if let Some(t) = reuse {
-                    return t.route.clone();
+                if waiting.len() == count {
+                    break; // 循環（検査を通らない文書だけ）
                 }
-                let mut areas = vec![];
-                let route = index.get_or_init(|| Index::new(doc)).traced(c, &mut areas);
-                self.routes.insert(
-                    c.id,
-                    Traced {
-                        connector: c.clone(),
-                        ends: attached(c)
-                            .filter_map(|id| nodes.get(&id).map(|n| (id, n.0.clone())))
-                            .collect(),
-                        areas,
-                        route: route.clone(),
-                    },
-                );
-                route
-            })
+            }
+        }
+        let whole = std::cell::OnceCell::new();
+        let routes = (routes.into_iter().zip(&doc.connectors))
+            .map(|(r, c)| r.unwrap_or_else(|| whole.get_or_init(|| Index::new(doc)).route(c)))
             .collect();
         let ids: HashSet<Id> = doc.connectors.iter().map(|c| c.id).collect();
         self.routes.retain(|id, _| ids.contains(id));
@@ -572,11 +613,26 @@ fn port_frame(n: &Node) -> Node {
         text: TextStyle::default(),
         icon_color: None,
         layer: 0,
-        style: NodeStyle {
-            rotation: n.style.rotation,
-            ..Default::default()
+        style: if n.style.rotation == 0. {
+            Default::default()
+        } else {
+            NodeStyle {
+                rotation: n.style.rotation,
+                ..Default::default()
+            }
+            .into()
         },
     }
+}
+/// `port_frame` が写すところが同じ図形か。
+fn same_frame(a: &Node, b: &Node) -> bool {
+    a.id == b.id
+        && a.shape == b.shape
+        && a.rect == b.rect
+        && a.flip_h == b.flip_h
+        && a.flip_v == b.flip_v
+        && a.tail == b.tail
+        && a.style.rotation == b.style.rotation
 }
 #[derive(Default)]
 pub struct Cache {
@@ -589,15 +645,7 @@ impl Cache {
         let lines = carriers(doc);
         let unchanged = (self.index.as_ref()).is_some_and(|index| index.lines == lines)
             && self.geometry.len() == doc.nodes.len()
-            && self.geometry.iter().zip(&doc.nodes).all(|(old, n)| {
-                old.id == n.id
-                    && old.shape == n.shape
-                    && old.rect == n.rect
-                    && old.flip_h == n.flip_h
-                    && old.flip_v == n.flip_v
-                    && old.tail == n.tail
-                    && old.style.rotation == n.style.rotation
-            });
+            && (self.geometry.iter().zip(&doc.nodes)).all(|(old, n)| same_frame(old, n));
         if unchanged {
             return;
         }

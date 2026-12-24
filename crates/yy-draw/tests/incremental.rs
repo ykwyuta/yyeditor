@@ -244,10 +244,24 @@ fn large_screen(x: f64, y: f64) -> Export {
     }
 }
 /// 表示範囲を画素単位でずらしたときは前回の画像をずらして新しく見えた帯だけを描く。
-/// 毎回すべてを描いた画像とほぼ同じ（線の縁のぼかしがわずかに違うだけ）になる。
+/// 画像の端に掛かる図形や、画面より大きい容器・長い線があっても、毎回すべてを描いた画像と同じになる。
 #[test]
 fn panned_frames_reuse_the_previous_image() {
     let mut d = large();
+    // 画面をはみ出す容器（グラデーションと影付き）と、端から端への長い線、線につながる線
+    let head = d.add_node(Shape::Rectangle, Point::new(-60., 180.), None);
+    let n = d.nodes.last_mut().unwrap();
+    (n.rect.w, n.rect.h) = (1500., 500.);
+    n.style.gradient = Some((0xffcc00, 4));
+    n.style.shadow = true;
+    let inside = [d.nodes[31].id, d.nodes[42].id];
+    d.make_container(&[head, inside[0], inside[1]], None)
+        .unwrap();
+    let end = |node, side| Endpoint::Attached { node, side };
+    let (first, last) = (d.nodes[0].id, d.nodes[79].id);
+    let line = d.connect(end(first, 0), end(last, 2), true);
+    let node = d.nodes[24].id;
+    d.connect(Endpoint::OnLine { line, at: 0.5 }, end(node, 2), false);
     let renderer = Renderer::new(None);
     let scale = 1.25;
     let mut x = -5.;
@@ -266,30 +280,9 @@ fn panned_frames_reuse_the_previous_image() {
         let options = large_screen(x, y);
         let reused = renderer.raster(&d, &options, scale).unwrap();
         let fresh = Renderer::new(None).raster(&d, &options, scale).unwrap();
-        // 画像の端から 32 画素以内は、端で切った塗りの違いが出る（UI では画面外の余白）
-        let (w, h) = (reused.width() as usize, reused.height() as usize);
-        let inner = |i: &usize| {
-            let (x, y) = (i % w, i / w);
-            x >= 32 && y >= 32 && x + 32 < w && y + 32 < h
-        };
-        let pairs: Vec<_> = reused
-            .data()
-            .chunks_exact(4)
-            .zip(fresh.data().chunks_exact(4))
-            .enumerate()
-            .filter(|(i, _)| inner(i))
-            .map(|(_, p)| p)
-            .collect();
-        let worst = pairs
-            .iter()
-            .flat_map(|(a, b)| a.iter().zip(b.iter()).map(|(x, y)| x.abs_diff(*y)))
-            .max()
-            .unwrap();
-        let differing = pairs.iter().filter(|(a, b)| a != b).count();
         assert!(
-            worst <= 8 && differing * 1000 < pairs.len(),
-            "step {step}: {differing} of {} pixels differ (max {worst})",
-            pairs.len()
+            reused.data() == fresh.data(),
+            "step {step}: panned image differs"
         );
     }
 }

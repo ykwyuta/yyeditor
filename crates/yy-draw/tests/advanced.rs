@@ -101,15 +101,6 @@ fn explicit_junction_splits_crossing_without_a_jump() {
     d.validate().unwrap();
 }
 #[test]
-fn guides_snap_edges_and_centers() {
-    let mut d = Document::default();
-    let a = d.add_node(Shape::Rectangle, p(0., 0.), None);
-    d.add_node(Shape::Rectangle, p(200., 160.), None);
-    let (delta, guides) = editing::align(&d, &[a], p(198., 157.), 5.);
-    assert_eq!(delta, p(200., 160.));
-    assert_eq!(guides.len(), 2);
-}
-#[test]
 fn pages_roundtrip_and_legacy_files_migrate() {
     let legacy = format::decode(include_bytes!("data/legacy.yyd")).unwrap();
     assert_eq!(legacy.pages.len(), 1);

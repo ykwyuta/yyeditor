@@ -60,7 +60,7 @@ fn meta() -> Meta {
 }
 fn decorated() -> Document {
     let mut d = sample();
-    d.nodes[0].style = NodeStyle {
+    *d.nodes[0].style = NodeStyle {
         rotation: 30.,
         opacity: 50,
         fill_opacity: 40,
@@ -77,7 +77,7 @@ fn decorated() -> Document {
         meta: meta(),
         ..Default::default()
     };
-    d.nodes[1].style = NodeStyle {
+    *d.nodes[1].style = NodeStyle {
         no_fill: true,
         vertical: true,
         gradient: Some((0x00ff00, 4)),
@@ -88,7 +88,7 @@ fn decorated() -> Document {
     c.arrow_start = true;
     c.dashed = true;
     c.label = "主".into();
-    c.style = LineStyle {
+    *c.style = LineStyle {
         start: Head {
             kind: HeadKind::ErMany,
             filled: false,
@@ -365,5 +365,107 @@ fn styles_survive_draw_io() {
     assert!(xml.contains(&format!("dashPattern={};", dash.join(" "))));
     let back =
         drawio_import::import(xml.as_bytes(), renderer(), &jobs::Control::default()).unwrap();
-    assert_eq!(back.connectors[0].style, LineStyle::default());
+    assert_eq!(*back.connectors[0].style, LineStyle::default());
+}
+/// 影・半透明の重ね合わせは自前の計算なので、Resvg だけで描いた画像と同じ見た目か確かめる。
+#[test]
+fn faded_shapes_look_the_same_as_plain_resvg() {
+    let mut d = Document::default();
+    for (i, shape) in [
+        Shape::Rectangle,
+        Shape::Ellipse,
+        Shape::Cylinder,
+        Shape::Cloud,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // 隣と重ね、端は画像の外へ出す
+        d.add_node(
+            shape,
+            Point::new(i as f64 * 90. - 30., i as f64 * 25. - 10.),
+            None,
+        );
+        let n = d.nodes.last_mut().unwrap();
+        n.fill = 0x40a0e0;
+        n.style.shadow = true;
+        n.style.opacity = if i % 2 == 0 { 100 } else { 45 };
+        n.style.rotation = i as f64 * 20.;
+    }
+    assert_same_as_plain_resvg(&d, rect(0., 0., 330., 170.));
+}
+/// グラデーションの色は表から引くので、Resvg だけで描いた画像と同じ見た目か確かめる。
+#[test]
+fn gradients_look_the_same_as_plain_resvg() {
+    let mut d = Document::default();
+    for i in 0..10 {
+        let shape = [Shape::Rectangle, Shape::Cylinder, Shape::Cloud][i % 3];
+        d.add_node(
+            shape,
+            p((i % 5) as f64 * 140. - 20., (i / 5) as f64 * 110. - 10.),
+            None,
+        );
+        let n = d.nodes.last_mut().unwrap();
+        n.fill = 0x2040c0;
+        n.style.gradient = Some((0xffcc00, (i % 5) as u8));
+        n.style.rotation = if i % 2 == 0 { 0. } else { 35. };
+        n.style.fill_opacity = if i < 5 { 100 } else { 60 };
+    }
+    // 画面より大きく、升目に分けて描く図形
+    d.add_node(Shape::Ellipse, p(-50., 230.), None);
+    let n = d.nodes.last_mut().unwrap();
+    (n.rect.w, n.rect.h) = (900., 400.);
+    n.style.gradient = Some((0x00ff80, 4));
+    assert_same_as_plain_resvg(&d, rect(0., 0., 700., 560.));
+}
+/// 書き出しと画面用のどちらの描き方でも、Resvg だけで描いた画像とほぼ同じことを確かめる。
+fn assert_same_as_plain_resvg(d: &Document, bounds: Rect) {
+    let scale = 1.3;
+    for background in [Some(0xffffff), None] {
+        let options = Export {
+            bounds,
+            background,
+            grid: false,
+            text: false,
+            selected: vec![],
+        };
+        let ours = Renderer::new(None).raster(d, &options, scale).unwrap();
+        let tree = resvg::usvg::Tree::from_str(&render::scene(d, &options), &Default::default());
+        let mut plain = resvg::tiny_skia::Pixmap::new(ours.width(), ours.height()).unwrap();
+        resvg::render(
+            &tree.unwrap(),
+            resvg::tiny_skia::Transform::from_scale(scale as f32, scale as f32),
+            &mut plain.as_mut(),
+        );
+        let differences = (ours.data().iter().zip(plain.data())).map(|(a, b)| a.abs_diff(*b));
+        // 書き出しは色の丸めの違いだけ。画面用は断片ごとに位置の端数をそろえるため、縁の画素が
+        // tiny-skia の縁の刻み（1/4 画素）1 つ分まで違い得る
+        let far = differences.clone().filter(|d| *d > 3).count();
+        let most = differences.max().unwrap();
+        let (allowed, limit) = if background.is_some() {
+            (0, 3)
+        } else {
+            (3, 64)
+        };
+        assert!(
+            far * 1000 <= ours.data().len() * allowed && most <= limit,
+            "{background:?}: {far} of {} values differ, up to {most}",
+            ours.data().len(),
+        );
+    }
+}
+/// 既定に戻した書式は、触っていない書式と等しく、保存もされない。
+#[test]
+fn styles_set_back_to_the_default_equal_untouched_ones() {
+    let mut d = Document::default();
+    d.add_node(Shape::Rectangle, Point::new(0., 0.), None);
+    let before = d.clone();
+    d.nodes[0].style.shadow = true;
+    assert_ne!(d, before);
+    d.nodes[0].style.shadow = false;
+    assert_eq!(d, before);
+    assert_eq!(
+        format::encode(&d).unwrap(),
+        format::encode(&before).unwrap()
+    );
 }
