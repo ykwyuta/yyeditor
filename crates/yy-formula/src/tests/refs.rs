@@ -390,7 +390,7 @@ fn writes_like_excel() {
         ("=SUM(OFFSET(A1,{0;1},0))", "=SUM(OFFSET(A1,@{0;1},0))"),
         ("=A1:INDEX(A1:A2,2)", "=@A1:INDEX(A1:A2,2)"),
     ] {
-        let x = from_legacy(parse(f).unwrap(), &|_| false);
+        let x = from_legacy(parse(f).unwrap(), &|_| None);
         assert_eq!(formula_text(&x), want);
         assert_eq!(formula_text(&parse(want).unwrap()), want);
     }

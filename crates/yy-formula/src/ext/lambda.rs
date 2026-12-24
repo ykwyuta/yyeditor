@@ -147,6 +147,9 @@ impl Source {
 
 /// 呼んだ結果を 1 つの値にする（配列は全体を `#CALC!` にする）。
 fn single(r: Raw, cx: &Context<'_>) -> Result<Val, Error> {
+    if matches!(r, Raw::Many(..)) {
+        return Err(Error::Calc);
+    }
     match r.val(cx) {
         Val::Array(a) if a.data.len() == 1 => Ok(a.data[0].clone()),
         Val::Array(_) => Err(Error::Calc),
@@ -156,8 +159,8 @@ fn single(r: Raw, cx: &Context<'_>) -> Result<Val, Error> {
 }
 
 /// `SINGLE(値)`（`@` と同じ）。
-pub(super) fn single_value(args: &[Expr], cx: &Context<'_>) -> Val {
-    eval(&Expr::At(Box::new(args[0].clone())), cx)
+pub(super) fn single_value(args: &[Expr], cx: &Context<'_>) -> Raw {
+    resolve(&Expr::At(Box::new(args[0].clone())), cx)
 }
 
 /// 引数の数が合わなければ `#VALUE!`（要素ごとではなく全体）。

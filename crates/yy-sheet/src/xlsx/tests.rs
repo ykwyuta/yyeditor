@@ -191,6 +191,38 @@ fn reads_every_value_type() {
 }
 
 #[test]
+fn keeps_furigana() {
+    let mut b = Book::new(
+        "<row r=\"1\"><c r=\"A1\" t=\"s\"><v>0</v></c><c r=\"B1\"><f>PHONETIC(A1)</f><v>0</v></c></row>\
+         <row r=\"2\"><c r=\"A2\" t=\"s\"><v>1</v></c><c r=\"B2\"><f>PHONETIC(A2)</f><v>0</v></c></row>\
+         <row r=\"3\"><c r=\"A3\" t=\"s\"><v>2</v></c><c r=\"B3\"><f>PHONETIC(A3)</f><v>0</v></c></row>\
+         <row r=\"4\"><c r=\"A4\" t=\"inlineStr\"><is><t>漢x</t><rPh sb=\"0\" eb=\"1\"><t>カン</t></rPh></is></c><c r=\"B4\"><f>PHONETIC(A4)</f><v>0</v></c></row>\
+         <row r=\"5\"><c r=\"A5\" t=\"s\"><v>3</v></c><c r=\"B5\"><f>PHONETIC(A5)</f><v>0</v></c></row>",
+    );
+    b.strings(
+        "<si><t>東</t><rPh sb=\"0\" eb=\"1\"><t>ヒガシ</t></rPh><phoneticPr fontId=\"1\"/></si>\
+         <si><t>東</t></si>\
+         <si><t>東</t><rPh sb=\"0\" eb=\"1\"><t>あずま&amp;</t></rPh><phoneticPr fontId=\"1\" type=\"Hiragana\"/></si>\
+         <si><t>壊</t><rPh sb=\"5\" eb=\"4294967295\"><t>ア</t></rPh><rPh><t/></rPh></si>",
+    );
+    let (ctx, l) = b.open();
+    let check = |mut book: Workbook| {
+        book.sheets[0].formulas.touch_all();
+        crate::formula::recalc(&mut book, &ctx);
+        let list = ["ヒガシ", "東", "あずま&", "カンx", "壊"];
+        for (r, want) in list.into_iter().enumerate() {
+            assert_eq!(at(&ctx, &book, 0, r as u64, 1), want.into());
+        }
+        book
+    };
+    let book = check(l.book);
+    assert_eq!(book.sheets[0].rubies.len(), 3);
+    let (l, lost) = round(&ctx, &book);
+    assert!(lost.is_empty(), "{lost:?}");
+    check(l.book);
+}
+
+#[test]
 fn reads_formulas_with_saved_values() {
     // 保存されていた値をそのまま見せる（わざと計算と違う値にしてある）
     let mut b = Book::new(
@@ -1019,6 +1051,7 @@ fn malformed_tables_and_links_do_not_fail() {
         let Ok((ctx, l)) = b.try_open() else { continue };
         let mut book = l.book;
         book.sheets.iter_mut().for_each(|s| s.formulas.touch_all());
+        book.sheets[0].formulas.touch_all();
         crate::formula::recalc(&mut book, &ctx);
         let (l, _) = round(&ctx, &book);
         assert_eq!(l.book.sheets.len(), 2, "{part} {to}");

@@ -10,7 +10,11 @@ type R = Result<Val, Error>;
 
 /// 参照の範囲（参照でなければエラー）。
 fn areas(e: &Expr, cx: &Context<'_>) -> Result<Vec<(usize, Area)>, Error> {
-    match resolve(e, cx) {
+    areas_of(resolve(e, cx))
+}
+
+fn areas_of(r: Raw) -> Result<Vec<(usize, Area)>, Error> {
+    match r {
         Raw::R(s, a) => Ok(vec![(s, a)]),
         Raw::Areas(l) => Ok(l),
         Raw::Span(a, b, x) => Ok((a..=b).map(|s| (s, x)).collect()),
@@ -25,7 +29,8 @@ pub(super) fn areas_count(args: &[Expr], cx: &Context<'_>) -> Val {
 }
 
 pub(super) fn isref(args: &[Expr], cx: &Context<'_>) -> Val {
-    Val::Bool(!matches!(resolve(&args[0], cx), Raw::V(_)))
+    // 参照の配列（`OFFSET(A1,{0;1},0)`）は参照とみなされない
+    Val::Bool(!matches!(resolve(&args[0], cx), Raw::V(_) | Raw::Many(..)))
 }
 
 /// 参照のセルごとに `f` を呼ぶ（1 つのセルなら 1 つの値）。
@@ -116,23 +121,42 @@ pub(super) fn cell(args: &[Expr], cx: &Context<'_>) -> Val {
         let r = (cx.row as i64 + cx.offset).max(0) as u64;
         vec![(cx.sheet, Area::cell(r, cx.col))]
     };
+    let mut many = None;
     let list = if args.len() < 2 {
         own()
     } else {
-        match areas(&args[1], cx) {
-            Ok(l) => l,
-            Err(e) => return Val::Err(e),
+        match resolve(&args[1], cx) {
+            r @ Raw::Many(..) => {
+                many = Some(r);
+                Vec::new()
+            }
+            r => match areas_of(r) {
+                Ok(l) => l,
+                Err(e) => return Val::Err(e),
+            },
         }
     };
-    let kind = eval(&args[0], cx);
-    let own_cell = args.len() < 2;
-    lift(&[kind], &|v| {
-        done(match &v[0] {
+    let one = |kind: &Val, list: &[(usize, Area)]| {
+        done(match kind {
             Val::Err(e) => Err(*e),
-            Val::Text(t) => about(&t.to_ascii_lowercase(), &list, own_cell, cx),
+            Val::Text(t) => about(&t.to_ascii_lowercase(), list, args.len() < 2, cx),
             _ => Err(Error::Value),
         })
-    })
+    };
+    let kind = eval(&args[0], cx);
+    if let Some(Raw::Many(rows, cols, each)) = many {
+        // 参照の配列は 1 つずつ調べる
+        let at = (0..each.len()).map(|i| Val::Num(i as f64)).collect();
+        let at = Val::Array(std::sync::Arc::new(crate::Array::new(rows, cols, at)));
+        return lift(&[kind, at], &|v| match &v[1] {
+            Val::Num(i) => match &each[*i as usize] {
+                Ok(r) => one(&v[0], &[*r]),
+                Err(e) => Val::Err(*e),
+            },
+            _ => Val::Err(Error::NA),
+        });
+    }
+    lift(&[kind], &|v| one(&v[0], &list))
 }
 
 /// ブックのフォルダーとファイルの名前。
@@ -461,8 +485,7 @@ pub(super) fn trimrange(args: &[Expr], cx: &Context<'_>) -> Raw {
     }
 }
 
-/// `PHONETIC(参照)`: ふりがな。ふりがなは保存していないので、ひらがなをカタカナにし、ほかの字はそのまま返す
-/// （ふりがなのないセルでの Excel の答えと同じ）。
+/// `PHONETIC(参照)`: ふりがな（`.xlsx` から読んだもの）。ふりがなのない字は、ひらがなをカタカナにして返す。
 pub(super) fn phonetic(args: &[Expr], cx: &Context<'_>) -> Val {
     let go = || -> R {
         let mut out = String::new();
@@ -473,11 +496,9 @@ pub(super) fn phonetic(args: &[Expr], cx: &Context<'_>) -> Val {
                     if let Val::Text(t) = cx.grid.get(s, r, c)
                         && cx.grid.formula(s, r, c).is_none()
                     {
-                        out.extend(t.chars().map(|c| match c {
-                            'ぁ'..='ゖ' | 'ゝ' | 'ゞ' => {
-                                char::from_u32(c as u32 + 0x60).unwrap_or(c)
-                            }
-                            c => c,
+                        out.push_str(&cx.grid.phonetic(s, r, c, &t).unwrap_or_else(|| {
+                            // ふりがなのない字はそのまま（ひらがなはカタカナ）
+                            crate::kana(&t, crate::Kana::Katakana)
                         }));
                     }
                 }

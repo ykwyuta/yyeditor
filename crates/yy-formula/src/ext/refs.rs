@@ -18,7 +18,7 @@ fn found(r: At, cx: &Context<'_>) -> At {
 }
 
 /// 引数に配列があれば要素ごとに `f` を呼んで、参照の配列にする。
-fn each(vals: &[Val], cx: &Context<'_>, f: &dyn Fn(&[Val]) -> At) -> Raw {
+pub(super) fn each(vals: &[Val], cx: &Context<'_>, f: &dyn Fn(&[Val]) -> At) -> Raw {
     let arrays = || {
         vals.iter().filter_map(|v| match v {
             Val::Array(a) => Some(a),

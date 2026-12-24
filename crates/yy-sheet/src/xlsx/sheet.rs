@@ -18,6 +18,7 @@ use super::{Lost, MAX_COLS, MAX_ROWS};
 use crate::chunk::{self, Builder, CellRef, Chunk, Data};
 use crate::column::{Column, Piece};
 use crate::formula::{Formula, Kept, find_name, refs};
+use crate::ruby::{Rubies, Ruby};
 use crate::shared::Shared;
 use crate::sheet::Table;
 use crate::style::{Layer, Rect, Styles};
@@ -649,6 +650,7 @@ struct Cell {
     value: String,
     has_value: bool,
     formula: Option<FormulaXml>,
+    ruby: Option<Arc<Ruby>>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -686,6 +688,7 @@ struct Reader<'a> {
     arrays: Vec<ArrayRun>,
     masters: HashMap<u32, (u64, u32, Expr)>,
     strings: &'a Strings,
+    rubies: Rubies,
     rich: u64,
     tables: u64,
 }
@@ -724,6 +727,18 @@ impl Reader<'_> {
 
     fn cell(&mut self, c: Cell, sys: yy_numfmt::DateSystem) -> io::Result<()> {
         let v = self.value(&c, sys)?;
+        if c.formula.is_none() && self.rubies.len() < crate::ruby::MAX_CELLS {
+            let ruby = match c.kind {
+                CellKind::Shared => {
+                    let i = c.value.trim().parse().ok();
+                    i.and_then(|i| self.strings.ruby(i)).cloned()
+                }
+                _ => c.ruby,
+            };
+            if let Some(r) = ruby {
+                self.rubies.insert((c.row, c.col), r);
+            }
+        }
         let (row, col) = (c.row, c.col);
         // 再計算のたびに変わる式があふれたセルには、中身のない `<f ca="1"/>` が付く
         let formula = c
@@ -745,9 +760,7 @@ impl Reader<'_> {
         self.cells.head_formula |= row == 0;
         let legacy = |r: &Runs<'_>, e: Expr| {
             yy_formula::from_legacy(e, &|n| {
-                find_name(r.book, r.index, n).is_some_and(|n| {
-                    matches!(&*n.formula.expr, Expr::Ref(r) if r.area.r0 != r.area.r1 || r.area.c0 != r.area.c1)
-                })
+                find_name(r.book, r.index, n).map(|n| n.formula.expr.clone())
             })
         };
         let links = self.runs.book.links.clone();
@@ -903,6 +916,7 @@ pub(super) fn read(input: Input<'_>, r: EntryReader, meter: &mut Meter<'_>) -> i
         arrays: Vec::new(),
         masters: HashMap::new(),
         strings,
+        rubies: Rubies::new(),
         rich: 0,
         tables: 0,
     };
@@ -940,8 +954,11 @@ pub(super) fn read(input: Input<'_>, r: EntryReader, meter: &mut Meter<'_>) -> i
         if inline {
             // `<is>` の中身
             inline = false;
-            rd.rich += u64::from(rich_text(&mut x, &mut text)?);
+            let (rich, ruby) = rich_text(&mut x, &mut text)?;
+            rd.rich += u64::from(rich);
             if let Some(c) = &mut cell {
+                let ruby = ruby.and_then(|r| r.finish(&decode_x(&text)));
+                c.ruby = ruby.map(Arc::new);
                 std::mem::swap(&mut c.value, &mut text);
                 c.has_value = true;
             }
@@ -1146,6 +1163,7 @@ pub(super) fn read(input: Input<'_>, r: EntryReader, meter: &mut Meter<'_>) -> i
     lost.add_n("データテーブル（値は残ります）", rd.tables);
     sheet.styles = styles.finish(xfs, lost);
     rd.cells.finish(&mut sheet)?;
+    sheet.rubies = Arc::new(rd.rubies);
     let runs = rd.runs;
     // 見出しの行にかかる共有式はない（1 行目に式があれば見出しにしない）
     sheet.formulas.cells = Arc::new(runs.cells);

@@ -17,6 +17,7 @@ use super::xml::{esc, escape};
 use super::zip::{EntryWriter, ZipWriter};
 use super::{Lost, MAX_COLS, MAX_ROWS, Progress, cancelled, draw, parts, styles};
 use crate::formula::{Formula, find_name};
+use crate::ruby::{Kind, Rubies, Ruby};
 use crate::style::{Layer, Style};
 use crate::tables::{TableDef, find_table};
 use crate::{CellError, Context, Sheet, Value, Workbook};
@@ -106,6 +107,8 @@ struct Saver<'a> {
     renamed: bool,
     styles: styles::Writer,
     strings: Strings,
+    /// 書いているシートのふりがな
+    rubies: Arc<Rubies>,
     lost: Lost,
     dynamic: bool,
     done: u64,
@@ -116,27 +119,59 @@ struct Saver<'a> {
 #[derive(Default)]
 struct Strings {
     index: HashMap<Arc<str>, u32>,
+    /// ふりがなのある文字列
+    rubies: HashMap<Arc<Ruby>, u32>,
     xml: String,
     used: u64,
 }
 
 impl Strings {
-    fn id(&mut self, s: &Arc<str>) -> Option<u32> {
-        if let Some(i) = self.index.get(s) {
+    fn len(&self) -> usize {
+        self.index.len() + self.rubies.len()
+    }
+
+    fn id(&mut self, s: &Arc<str>, ruby: Option<&Arc<Ruby>>) -> Option<u32> {
+        let found = match ruby {
+            Some(r) => self.rubies.get(r),
+            None => self.index.get(s),
+        };
+        if let Some(i) = found {
             self.used += 1;
             return Some(*i);
         }
-        if self.index.len() >= MAX_SHARED_COUNT || self.xml.len() >= MAX_SHARED {
+        if self.len() >= MAX_SHARED_COUNT || self.xml.len() >= MAX_SHARED {
             return None;
         }
-        let i = self.index.len() as u32;
-        self.index.insert(s.clone(), i);
+        let i = self.len() as u32;
+        match ruby {
+            Some(r) => self.rubies.insert(r.clone(), i),
+            None => self.index.insert(s.clone(), i),
+        };
         self.xml.push_str("<si>");
         text_element(s, &mut self.xml);
+        if let Some(r) = ruby {
+            ruby_element(r, &mut self.xml);
+        }
         self.xml.push_str("</si>");
         self.used += 1;
         Some(i)
     }
+}
+
+/// `<rPh>`・`<phoneticPr>`。
+fn ruby_element(r: &Ruby, o: &mut String) {
+    for (a, b, read) in &r.runs {
+        let _ = write!(o, "<rPh sb=\"{a}\" eb=\"{b}\">");
+        text_element(read, o);
+        o.push_str("</rPh>");
+    }
+    let kind = match r.kind {
+        Kind::Katakana => "",
+        Kind::Half => " type=\"halfwidthKatakana\"",
+        Kind::Hiragana => " type=\"Hiragana\"",
+        Kind::Plain => " type=\"noConversion\"",
+    };
+    let _ = write!(o, "<phoneticPr fontId=\"0\"{kind}/>");
 }
 
 /// `<t>`。端の空白・改行が消えないようにする。
@@ -181,6 +216,7 @@ fn save_to(
         renamed,
         styles: styles::Writer::new(),
         strings: Strings::default(),
+        rubies: Arc::default(),
         lost: Lost::default(),
         dynamic: false,
         done: 0,
@@ -264,7 +300,7 @@ fn save_to(
             out,
             "{HEAD}<sst xmlns=\"{MAIN}\" count=\"{}\" uniqueCount=\"{}\">",
             w.strings.used,
-            w.strings.index.len()
+            w.strings.len()
         )?;
         out.write_all(w.strings.xml.as_bytes())?;
         out.write_all(b"</sst>")
@@ -830,6 +866,7 @@ impl Saver<'_> {
         out: &mut EntryWriter<'_>,
     ) -> io::Result<()> {
         let s = &self.book.sheets[si];
+        self.rubies = s.rubies.clone();
         let step = block_rows(s.table.cols());
         // 結果のある列
         let mut result_cols: Vec<u32> = Vec::new();
@@ -948,9 +985,7 @@ impl Saver<'_> {
         match &f.kept {
             Some(k) => k.array,
             None => yy_formula::needs_array(&f.expr, &|n| {
-                find_name(self.book, sheet, n).is_some_and(|n| {
-                    matches!(&*n.formula.expr, Expr::Ref(r) if r.area.r0 != r.area.r1 || r.area.c0 != r.area.c1)
-                })
+                find_name(self.book, sheet, n).map(|n| n.formula.expr.clone())
             }),
         }
     }
@@ -1162,11 +1197,17 @@ impl Saver<'_> {
                     let _ = write!(o, " t=\"str\"{cm}>{xml}<v>");
                     escape(&t, true, o);
                     o.push_str("</v></c>");
-                } else if let Some(i) = self.strings.id(&t) {
+                    return;
+                }
+                let ruby = self.rubies.get(&(r, c.col)).filter(|x| x.text == t);
+                if let Some(i) = self.strings.id(&t, ruby) {
                     let _ = write!(o, " t=\"s\"><v>{i}</v></c>");
                 } else {
                     o.push_str(" t=\"inlineStr\"><is>");
                     text_element(&t, o);
+                    if let Some(r) = ruby {
+                        ruby_element(r, o);
+                    }
                     o.push_str("</is></c>");
                 }
             }

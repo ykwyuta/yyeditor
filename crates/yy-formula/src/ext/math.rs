@@ -29,6 +29,37 @@ fn over(a: f64, b: f64) -> Result<f64, Error> {
     }
 }
 
+// 双曲線関数は、Excel と最後のけたまで合う式で求める（0 の近くは桁落ちのない標準の関数）
+
+fn sinh_of(x: f64) -> f64 {
+    if x.abs() < 1.0 {
+        x.sinh()
+    } else {
+        (x.exp() - (-x).exp()) / 2.0
+    }
+}
+
+fn cosh_of(x: f64) -> f64 {
+    (x.exp() + (-x).exp()) / 2.0
+}
+
+fn tanh_of(x: f64) -> f64 {
+    // 大きい値では指数関数があふれる
+    if !(1.0..=300.0).contains(&x.abs()) {
+        return x.tanh();
+    }
+    let (p, q) = (x.exp(), (-x).exp());
+    (p - q) / (p + q)
+}
+
+fn atanh_of(x: f64) -> f64 {
+    if x.abs() < 0.01 {
+        x.atanh()
+    } else {
+        ((1.0 + x) / (1.0 - x)).ln() / 2.0
+    }
+}
+
 fn positive(x: f64) -> Result<f64, Error> {
     if x > 0.0 { Ok(x) } else { Err(Error::Num) }
 }
@@ -46,9 +77,9 @@ unary! {
     asin => |x| Ok(x.asin());
     acos => |x| Ok(x.acos());
     atan => |x| Ok(x.atan());
-    sinh => |x| Ok(x.sinh());
-    cosh => |x| Ok(x.cosh());
-    tanh => |x| Ok(x.tanh());
+    sinh => |x| Ok(sinh_of(x));
+    cosh => |x| Ok(cosh_of(x));
+    tanh => |x| Ok(tanh_of(x));
     degrees => |x| Ok(x.to_degrees());
     radians => |x| Ok(x.to_radians());
     asinh => |x| {
@@ -58,15 +89,15 @@ unary! {
         if r.is_finite() { Ok(r.copysign(x)) } else { Err(Error::Num) }
     };
     acosh => |x| if x < 1.0 { Err(Error::Num) } else { Ok((x + (x * x - 1.0).sqrt()).ln()) };
-    atanh => |x| if x.abs() >= 1.0 { Err(Error::Num) } else { Ok(x.atanh()) };
-    acoth => |x| if x.abs() <= 1.0 { Err(Error::Num) } else { Ok((1.0 / x).atanh()) };
+    atanh => |x| if x.abs() >= 1.0 { Err(Error::Num) } else { Ok(atanh_of(x)) };
+    acoth => |x| if x.abs() <= 1.0 { Err(Error::Num) } else { Ok(atanh_of(1.0 / x)) };
     acot => |x| Ok(std::f64::consts::FRAC_PI_2 - x.atan());
     cot => |x| super::trig::sin_cos(x).and_then(|(s, c)| over(c, s));
     csc => |x| super::trig::sin_cos(x).and_then(|(s, _)| over(1.0, s));
     sec => |x| super::trig::sin_cos(x).and_then(|(_, c)| over(1.0, c));
-    coth => |x| over(1.0, x.tanh());
-    csch => |x| over(1.0, x.sinh());
-    sech => |x| over(1.0, x.cosh());
+    coth => |x| over(1.0, tanh_of(x));
+    csch => |x| over(1.0, sinh_of(x));
+    sech => |x| over(1.0, cosh_of(x));
     even => |x| Ok(away(x, |a| (a / 2.0).ceil() * 2.0));
     odd => |x| Ok(if x == 0.0 { 1.0 } else { away(x, |a| ((a - 1.0) / 2.0).ceil().max(0.0) * 2.0 + 1.0) });
     fact => |x| {

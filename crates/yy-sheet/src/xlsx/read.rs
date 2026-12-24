@@ -1,5 +1,6 @@
 //! `.xlsx` を開く: 部品のつながり（関連）・ブック・共有文字列。シートの中身は [`super::sheet`]。
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read as _, Seek as _};
 use std::path::Path;
@@ -14,6 +15,7 @@ use super::zip::{Zip, invalid};
 use super::{Loaded, Lost, Progress, cancelled, draw, parts, sheet, styles};
 use crate::formula::{Formula, Name};
 use crate::links::Link;
+use crate::ruby::{Kind, Ruby};
 use crate::tables::find_table;
 use crate::{Context, Sheet, Workbook};
 
@@ -24,6 +26,9 @@ const MAX_NAMES: usize = 65_536;
 /// 共有文字列の、合計の長さと数の上限。
 const MAX_STRINGS: u64 = 4 << 30;
 const MAX_STRING_COUNT: usize = 100_000_000;
+/// 1 つの文字列のふりがなの大きさ（バイト）と、ブック全体のふりがなの大きさ（バイト）
+const MAX_READING: usize = 100_000;
+const MAX_RUBY: usize = 256 << 20;
 /// 書式・ブックなどの小さい部品の大きさの上限。
 pub(super) const MAX_PART: u64 = 256 << 20;
 
@@ -105,6 +110,9 @@ pub(super) struct Strings {
     ends: Vec<usize>,
     /// 文字ごとの書式が付いた文字列か
     rich: Vec<bool>,
+    rubies: HashMap<usize, Arc<Ruby>>,
+    /// 持っているふりがなの大きさ（バイト）
+    ruby_bytes: usize,
 }
 
 impl Strings {
@@ -114,8 +122,19 @@ impl Strings {
         Some((&self.text[start..end], self.rich[i]))
     }
 
-    fn push(&mut self, s: &str, rich: bool) -> io::Result<()> {
-        self.text.push_str(&decode_x(s));
+    pub(super) fn ruby(&self, i: usize) -> Option<&Arc<Ruby>> {
+        self.rubies.get(&i)
+    }
+
+    fn push(&mut self, s: &str, rich: bool, ruby: Option<RubyXml>) -> io::Result<()> {
+        let s = &*decode_x(s);
+        self.text.push_str(s);
+        if self.ruby_bytes < MAX_RUBY
+            && let Some(r) = ruby.and_then(|r| r.finish(s))
+        {
+            self.ruby_bytes += s.len() + r.runs.iter().map(|r| 32 + r.2.len()).sum::<usize>();
+            self.rubies.insert(self.ends.len(), Arc::new(r));
+        }
         self.ends.push(self.text.len());
         self.rich.push(rich);
         if self.text.len() as u64 > MAX_STRINGS || self.ends.len() > MAX_STRING_COUNT {
@@ -125,8 +144,29 @@ impl Strings {
     }
 }
 
-/// `<si>`・`<is>` の中の文字（ふりがなを除く）と、文字ごとの書式があるか。
-pub(super) fn rich_text<R: io::Read>(x: &mut Xml<R>, out: &mut String) -> io::Result<bool> {
+/// 読んだままのふりがな。
+#[derive(Default)]
+pub(super) struct RubyXml {
+    runs: Vec<(u32, u32, String)>,
+    kind: Kind,
+}
+
+impl RubyXml {
+    pub(super) fn finish(mut self, text: &str) -> Option<Ruby> {
+        for r in &mut self.runs {
+            r.2 = decode_x(&r.2).into_owned();
+        }
+        Ruby::new(text, self.runs, self.kind)
+    }
+}
+
+/// `<si>`・`<is>` の中の文字と、文字ごとの書式があるか、ふりがな。
+pub(super) fn rich_text<R: io::Read>(
+    x: &mut Xml<R>,
+    out: &mut String,
+) -> io::Result<(bool, Option<RubyXml>)> {
+    let mut reads = RubyXml::default();
+    let mut size = 0;
     out.clear();
     let mut rich = false;
     let mut open = 1usize;
@@ -137,9 +177,26 @@ pub(super) fn rich_text<R: io::Read>(x: &mut Xml<R>, out: &mut String) -> io::Re
             Event::Start(t) => {
                 open += 1;
                 match t.name {
-                    "rPh" => ruby = open,
+                    "rPh" => {
+                        ruby = open;
+                        if reads.runs.len() <= MAX_READING {
+                            reads.runs.push((
+                                t.num("sb").unwrap_or(u32::MAX),
+                                t.num("eb").unwrap_or(0),
+                                String::new(),
+                            ));
+                        }
+                    }
+                    "phoneticPr" => {
+                        reads.kind = match t.raw("type") {
+                            Some("halfwidthKatakana") => Kind::Half,
+                            Some("Hiragana") => Kind::Hiragana,
+                            Some("noConversion") => Kind::Plain,
+                            _ => Kind::Katakana,
+                        };
+                    }
                     "rPr" => rich = true,
-                    "t" => take = ruby == 0,
+                    "t" => take = true,
                     _ => {}
                 }
             }
@@ -150,13 +207,27 @@ pub(super) fn rich_text<R: io::Read>(x: &mut Xml<R>, out: &mut String) -> io::Re
                 take = false;
                 open -= 1;
             }
-            Event::Text(t) if take => out.push_str(&unescape(t)),
-            Event::Raw(t) if take => out.push_str(t),
+            Event::Text(_) | Event::Raw(_) if !take => {}
+            Event::Text(t) if ruby == 0 => out.push_str(&unescape(t)),
+            Event::Raw(t) if ruby == 0 => out.push_str(t),
+            // ふりがなは Excel の文字列の上限まで
+            Event::Text(t) => {
+                size += t.len();
+                if let Some(r) = reads.runs.last_mut().filter(|_| size <= MAX_READING) {
+                    r.2.push_str(&unescape(t));
+                }
+            }
+            Event::Raw(t) => {
+                size += t.len();
+                if let Some(r) = reads.runs.last_mut().filter(|_| size <= MAX_READING) {
+                    r.2.push_str(t);
+                }
+            }
             Event::Eof => break,
-            _ => {}
         }
     }
-    Ok(rich)
+    let found = !reads.runs.is_empty() && reads.runs.len() <= MAX_READING;
+    Ok((rich, found.then_some(reads)))
 }
 
 /// 進み（圧縮した大きさで数える）。
@@ -186,8 +257,8 @@ fn strings(zip: &Zip, part: &str, m: &mut Meter<'_>) -> io::Result<Strings> {
     loop {
         match x.next()? {
             Event::Start(t) if t.name == "si" => {
-                let rich = rich_text(&mut x, &mut buf)?;
-                out.push(&buf, rich)?;
+                let (rich, ruby) = rich_text(&mut x, &mut buf)?;
+                out.push(&buf, rich, ruby)?;
                 if out.ends.len() % 4096 == 0 {
                     m.at(x.inner().consumed())?;
                 }

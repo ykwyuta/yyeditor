@@ -25,6 +25,22 @@ fn basis(v: &[Val], i: usize, cx: &Context<'_>) -> Result<u8, Error> {
     Ok(b as u8)
 }
 
+/// 基準の範囲・数値の引数の種類の順に調べる（日付の前後などより先に、Excel と同じエラーにする）。
+fn numbers_ok(
+    v: &[Val],
+    basis_at: usize,
+    numbers: std::ops::Range<usize>,
+    cx: &Context<'_>,
+) -> Result<(), Error> {
+    if v.len() > basis_at && n(v, basis_at, cx).is_ok() {
+        basis(v, basis_at, cx)?;
+    }
+    for i in numbers {
+        n(v, i, cx)?;
+    }
+    Ok(())
+}
+
 /// 2 つの日付の間の日数。
 fn between(a: f64, b: f64, basis: u8, cx: &Context<'_>) -> N {
     match basis {
@@ -46,6 +62,8 @@ struct Coupon {
     next: f64,
     /// 受渡日の後の利払いの回数（満期を含む）
     count: f64,
+    /// 前の利払日が日付の始まりより前か（`prev` は 0 になる）
+    early: bool,
 }
 
 impl Coupon {
@@ -53,6 +71,16 @@ impl Coupon {
     /// 月末の証券では利払日の間の日数と合わないことがある。
     fn counted(&self, cx: &Context<'_>) -> N {
         let step = 12 / self.freq as i32;
+        if self.early {
+            // 日付の始まりより前にかかる期間は、暦が同じになる 400 年後で数える
+            let (y, m, d) = super::date::ymd(self.next, cx.sys)?;
+            let day = super::date::last_day(y + 400, m);
+            // Excel の 1900 年 2 月は 29 日まである
+            let last = d == if (y, m) == (1900, 2) { 29 } else { day };
+            let end = yy_numfmt::date::serial_from_date(cx.sys, y + 400, m, d.min(day));
+            let end = end.ok_or(Error::Num)?;
+            return Ok(end - shifted(end, -step, last, cx)?);
+        }
         let mut end = self.maturity;
         loop {
             let clip = month_clip(end, -step, cx.sys)?;
@@ -75,28 +103,51 @@ impl Coupon {
         basis: u8,
         cx: &Context<'_>,
     ) -> Result<Coupon, Error> {
+        let c = Coupon::dates(settle, maturity, freq, basis, cx)?;
+        need(!c.early)?;
+        Ok(c)
+    }
+
+    fn dates(
+        settle: f64,
+        maturity: f64,
+        freq: f64,
+        basis: u8,
+        cx: &Context<'_>,
+    ) -> Result<Coupon, Error> {
         need(matches!(freq as i64, 1 | 2 | 4) && settle < maturity)?;
         let step = 12 / freq as i32;
         // 満期から戻る
         let mut k = ((maturity - settle) / 30.5 / f64::from(step)) as i32;
         k = (k - 1).max(0);
-        while month_after(maturity, -k * step, cx.sys)? > settle {
+        let back = |k: i32| match k {
+            0 => Some(maturity),
+            _ => month_after(maturity, -k * step, cx.sys).ok(),
+        };
+        while back(k).is_some_and(|d| d > settle) {
             k += 1;
         }
-        let next = month_after(maturity, -(k - 1) * step, cx.sys)?;
-        let prev = month_after(maturity, -k * step, cx.sys)?;
+        // 見積もりが日付の始まりより前まで行き過ぎたら戻す
+        while k > 1 && back(k - 1).is_none() {
+            k -= 1;
+        }
+        let next = back(k - 1).ok_or(Error::Num)?;
+        let prev = back(k);
         Ok(Coupon {
             maturity,
             settle,
             freq,
             basis,
-            prev,
+            prev: prev.unwrap_or(0.0),
             next,
             count: f64::from(k),
+            early: prev.is_none(),
         })
     }
 
+    /// `freq` 番目から利払いの回数と基準がある引数を読む（その前の 2 番目からは数値）。
     fn of(v: &[Val], cx: &Context<'_>, freq: usize) -> Result<Coupon, Error> {
+        numbers_ok(v, freq + 1, 2..freq, cx)?;
         Coupon::new(
             day(v, 0, cx)?,
             day(v, 1, cx)?,
@@ -124,6 +175,7 @@ impl Coupon {
     fn left(&self, cx: &Context<'_>) -> N {
         Ok(match self.basis {
             // 2 月の末日の利払日に受け渡すと、その日を 30 日とみなして数える
+            0 if self.early => days_us_ends(self.settle, self.next, cx.sys)?,
             0 if self.settle == self.prev
                 && !is_month_end(self.maturity, cx.sys)?
                 && is_month_end(self.settle, cx.sys)?
@@ -142,7 +194,12 @@ macro_rules! coupon {
     ($($name:ident: $f:expr;)*) => {$(
         pub(super) fn $name(v: &[Val], cx: &Context<'_>) -> R {
             let f: fn(&Coupon, &Context<'_>) -> N = $f;
-            out(f(&Coupon::of(v, cx, 2)?, cx)?)
+            super::own_errors(v)?;
+            let (s, m) = (day(v, 0, cx)?, day(v, 1, cx)?);
+            // 日付の前後は、回数・基準の種類より先に調べる
+            need(s < m)?;
+            let (freq, basis) = (n(v, 2, cx)?.trunc(), basis(v, 3, cx)?);
+            out(f(&Coupon::dates(s, m, freq, basis, cx)?, cx)?)
         }
     )*};
 }
@@ -153,7 +210,7 @@ coupon! {
     coupdaysnc: |c, cx| c.left(cx);
     coupncd: |c, _| Ok(c.next);
     couppcd: |c, _| Ok(c.prev);
-    coupnum: |c, _| Ok(c.count);
+    coupnum: |c, _| need(!c.early).map(|()| c.count);
 }
 
 // ---- 利付債 ----------------------------------------------------------------------------
@@ -262,6 +319,7 @@ struct OddFirst {
 
 impl OddFirst {
     fn new(v: &[Val], cx: &Context<'_>) -> Result<OddFirst, Error> {
+        numbers_ok(v, 8, 4..8, cx)?;
         let (s, m, i, c) = (
             day(v, 0, cx)?,
             day(v, 1, cx)?,
@@ -377,6 +435,7 @@ pub(super) fn oddfyield(v: &[Val], cx: &Context<'_>) -> R {
 
 /// 最後の利払いから満期・受渡日までと、受渡日から満期までの期間の数。
 fn odd_last(v: &[Val], cx: &Context<'_>) -> Result<([f64; 3], f64), Error> {
+    numbers_ok(v, 7, 3..7, cx)?;
     let (s, m, l) = (day(v, 0, cx)?, day(v, 1, cx)?, day(v, 2, cx)?);
     let freq = n(v, 6, cx)?.trunc();
     let basis = basis(v, 7, cx)?;
@@ -434,6 +493,7 @@ pub(super) fn oddlyield(v: &[Val], cx: &Context<'_>) -> R {
 
 /// 受渡日・満期日・基準と、その間の年数。
 fn term(v: &[Val], at: usize, cx: &Context<'_>) -> Result<(f64, f64, f64), Error> {
+    numbers_ok(v, at, 2..at.min(v.len()), cx)?;
     let (s, m) = (day(v, 0, cx)?, day(v, 1, cx)?);
     let b = basis(v, at, cx)?;
     need(s < m)?;
@@ -479,6 +539,7 @@ pub(super) fn yielddisc(v: &[Val], cx: &Context<'_>) -> R {
 
 /// 発行日から満期・受渡日までと、受渡日から満期までの年数。
 fn at_maturity(v: &[Val], cx: &Context<'_>) -> Result<[f64; 3], Error> {
+    numbers_ok(v, 5, 3..5, cx)?;
     let (s, m, i) = (day(v, 0, cx)?, day(v, 1, cx)?, day(v, 2, cx)?);
     let b = basis(v, 5, cx)?;
     need(s < m && i <= s)?;
@@ -508,7 +569,13 @@ pub(super) fn yieldmat(v: &[Val], cx: &Context<'_>) -> R {
 }
 
 pub(super) fn accrintm(v: &[Val], cx: &Context<'_>) -> R {
-    let (_, _, t) = term(v, 4, cx)?;
+    // 発行日に受け渡せば利息は 0
+    let (_, _, t) = if day(v, 0, cx) == day(v, 1, cx) {
+        basis(v, 4, cx)?;
+        (0.0, 0.0, 0.0)
+    } else {
+        term(v, 4, cx)?
+    };
     let rate = n(v, 2, cx)?;
     let par = if matches!(v.get(3), None | Some(Val::Empty)) {
         1000.0
@@ -520,6 +587,7 @@ pub(super) fn accrintm(v: &[Val], cx: &Context<'_>) -> R {
 }
 
 pub(super) fn accrint(v: &[Val], cx: &Context<'_>) -> R {
+    numbers_ok(v, 6, 3..6, cx)?;
     let (i, first, s) = (day(v, 0, cx)?, day(v, 1, cx)?, day(v, 2, cx)?);
     let rate = n(v, 3, cx)?;
     let par = if matches!(v.get(4), None | Some(Val::Empty)) {
@@ -574,6 +642,7 @@ pub(super) fn accrint(v: &[Val], cx: &Context<'_>) -> R {
 
 /// 満期までの日数（1 年以内）。
 fn bill(v: &[Val], cx: &Context<'_>) -> N {
+    n(v, 2, cx)?;
     let (s, m) = (day(v, 0, cx)?, day(v, 1, cx)?);
     need(s < m && m <= month_after(s, 12, cx.sys)?)?;
     Ok(m - s)
@@ -944,51 +1013,54 @@ pub(super) fn xnpv(args: &[Expr], cx: &Context<'_>) -> Val {
 /// 内部利益率。Excel と同じ手順（0 と推定値の間から、解を挟むまで倍々に広げて二分法で詰める）で求める。
 /// Excel は途中で打ち切った値を返すので、最後のけたまで合わせるには同じ区間から始める必要がある。
 fn xirr_of(f: &[(f64, f64)], guess: f64) -> N {
-    // 値と、大きさの合計
     let at = |r: f64| {
-        f.iter().fold((0.0, 0.0), |(s, t), (v, d)| {
-            let x = v / (1.0 + r).powf(d / 365.0);
-            (s + x, t + x.abs())
-        })
+        f.iter()
+            .fold(0.0, |s, (v, d)| s + v / (1.0 + r).powf(d / 365.0))
     };
-    let start = at(0.0).0;
+    // 初めの額と同じ符号か（初めの額が 0 なら、Excel はいつも同じとみなして 0 のそばの値を返す）
+    let first = f[0].0;
+    let same = |x: f64| first == 0.0 || x * first > 0.0;
+    let start = at(0.0);
     let width = if guess == 0.0 { 1e-5 } else { guess.abs() };
-    let bracket = |up: bool| {
-        if !up && width >= 1.0 {
-            return None;
-        }
-        let (mut a, mut fa) = (0.0, start);
-        let mut b = if up { width } else { -width };
-        while b < 1e15 && b > -1.0 + 1e-12 {
-            let fb = at(b).0;
-            if fa * fb <= 0.0 {
-                return Some((a, fa, b));
-            }
-            (a, fa) = (b, fb);
-            b = if up { b * 2.0 } else { (b - 1.0) / 2.0 };
-        }
-        None
-    };
-    // 負の推定値からは、0 % のときの合計が初めの額と逆の符号（解が正の側）なら探さない
-    let first = f.iter().map(|x| x.0).find(|v| *v != 0.0).unwrap_or(0.0);
+    let most = f.iter().fold(0.0, |m: f64, x| m.max(x.0.abs()));
+    let scale = most.min(first.abs().max(1000.0));
+    // 0 % のときの合計が初めの額と逆の符号なら、解は正の側にある。同じ符号でも初めの額の 2 倍を
+    // 超えると、Excel は正の側だけを探す
+    let up = guess >= 0.0 && (!same(start) || start.abs() > 2.0 * first.abs());
     need(guess >= 0.0 || start * first >= 0.0)?;
-    let found = if guess >= 0.0 { bracket(true) } else { None };
-    let (mut a, fa, mut b) = found.or_else(|| bracket(false)).ok_or(Error::Num)?;
-    // 解の側の端から挟む（符号の変わらない側は `a`）
-    let mut m = f64::midpoint(a, b);
-    for _ in 0..200 {
-        m = f64::midpoint(a, b);
-        let (fm, size) = at(m);
-        if (b - a).abs() / 2.0 <= 1e-8 * (m.abs() + 0.5) && fm.abs() <= 1e-8 * size {
-            break;
-        }
-        if fm * fa > 0.0 {
-            a = m;
+    need(up || width < 1.0)?;
+    let (mut a, mut b) = (0.0, if up { width } else { -width });
+    // 正の側ではちょうど 0 も見つけたとみなし、負の側ではみなさない
+    let found = |x: f64| {
+        if up {
+            x == 0.0 || same(x)
         } else {
+            x * first < 0.0
+        }
+    };
+    // 広げる回数の上限も Excel と同じ
+    let mut left = if up { 72 } else { 28 };
+    while !found(at(b)) {
+        need(left > 0)?;
+        left -= 1;
+        a = b;
+        b = if up { b * 2.0 } else { (b - 1.0) / 2.0 };
+    }
+    loop {
+        let m = f64::midpoint(a, b);
+        let x = at(m);
+        let near = x.abs() <= 2e-8 * scale || a == 0.0 && same(start) && up;
+        if (b - a).abs() / 2.0 <= 1e-8 * (m.abs() + 0.5) && near {
+            return Ok(m);
+        }
+        // 区間を詰めきっても合計が 0 に近付かない
+        need(m != a && m != b)?;
+        if found(x) {
             b = m;
+        } else {
+            a = m;
         }
     }
-    Ok(m)
 }
 
 pub(super) fn xirr(args: &[Expr], cx: &Context<'_>) -> Val {

@@ -28,6 +28,7 @@ pub mod fixed;
 pub mod formula;
 pub mod links;
 pub mod query;
+pub mod ruby;
 pub mod shared;
 pub mod sheet;
 pub mod store;

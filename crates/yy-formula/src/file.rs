@@ -85,16 +85,50 @@ fn one_cell(e: &Expr) -> bool {
     }
 }
 
+/// 定義された名前の中身を引く関数（引数の名前など、定義されていなければ `None`）。
+pub type NameOf<'a> = &'a dyn Fn(&str) -> Option<std::sync::Arc<Expr>>;
+
+/// 1 つの値に決まらない名前か。Excel は、1 つのセルと定数のほかの名前（計算する式も）をそう扱う。
+fn spreads(name: &str, of: NameOf<'_>) -> bool {
+    of(name).is_some_and(|e| {
+        let mut e = &*e;
+        while let Expr::Neg(x) | Expr::Plus(x) = e {
+            e = x;
+        }
+        match e {
+            Expr::Num(_) | Expr::Text(_) | Expr::Bool(_) | Expr::Err(_) => false,
+            e => !one_cell(e) || has_sheets(e),
+        }
+    })
+}
+
+/// `Sheet1:Sheet3!A1` か。
+fn has_sheets(e: &Expr) -> bool {
+    matches!(e, Expr::Ref(r) if r.sheet.as_deref().is_some_and(|s| split_sheet(s).2.is_some()))
+}
+
 /// 複数のセルの参照を返すことがある式（Excel が古い形式の式に `@` を付けるもの）か。
-fn may_spread(e: &Expr) -> bool {
+fn may_spread(e: &Expr, of: NameOf<'_>) -> bool {
     let nonzero = |a: Option<&Expr>| matches!(a, Some(Expr::Num(n)) if n.trunc() != 0.0);
     match e {
         Expr::Call(Func::Range | Func::Trim(..) | Func::Cross, _) => true,
         Expr::Call(Func::Lib(l), args) => match l.name() {
             "INDIRECT" | "TRIMRANGE" => true,
-            "OFFSET" => args.len() > 3 || !args.first().is_some_and(one_cell),
+            "OFFSET" => {
+                args.len() > 3
+                    || !args.first().is_some_and(|a| match a {
+                        Expr::Name(n) => !spreads(n, of),
+                        a => one_cell(a),
+                    })
+            }
             "INDEX" => {
                 let line = matches!(args.first(), Some(Expr::Ref(r)) if r.area.r0 == r.area.r1 || r.area.c0 == r.area.c1);
+                let rest = nonzero(args.get(1)) && nonzero(args.get(2));
+                if let Some(Expr::Name(n)) = args.first() {
+                    // 範囲の名前なら、Excel は 1 つのセルとみなす
+                    let area = of(n).is_none_or(|e| matches!(*e, Expr::Ref(_)));
+                    return !(rest || area || !spreads(n, of));
+                }
                 !(nonzero(args.get(1)) && (nonzero(args.get(2)) || (args.len() < 3 && line)))
             }
             _ => false,
@@ -130,10 +164,10 @@ fn children(e: &Expr, place: Place, f: &mut dyn FnMut(&Expr, Place)) {
     }
 }
 
-/// 配列の式として書かないと Excel で結果が変わる（要素ごとの計算を含む）か。`is_range` は定義された
-/// 名前が複数のセルを指すか。
-pub fn needs_array(e: &Expr, is_range: &dyn Fn(&str) -> bool) -> bool {
-    fn go(e: &Expr, place: Place, is_range: &dyn Fn(&str) -> bool) -> bool {
+/// 配列の式として書かないと Excel で結果が変わる（要素ごとの計算を含む）か。`of` は定義された
+/// 名前の中身。
+pub fn needs_array(e: &Expr, of: NameOf<'_>) -> bool {
+    fn go(e: &Expr, place: Place, of: NameOf<'_>) -> bool {
         match e {
             Expr::Ref(r) => {
                 let sheets = r
@@ -142,9 +176,9 @@ pub fn needs_array(e: &Expr, is_range: &dyn Fn(&str) -> bool) -> bool {
                     .is_some_and(|s| split_sheet(s).2.is_some());
                 return place == Place::Scalar && (sheets || multi(&r.area));
             }
-            Expr::Name(n) => return place == Place::Scalar && is_range(n),
+            Expr::Name(n) => return place == Place::Scalar && spreads(n, of),
             Expr::Table(t) => return place == Place::Scalar && !t.is_cell(),
-            e if place == Place::Scalar && may_spread(e) => return true,
+            e if place == Place::Scalar && may_spread(e, of) => return true,
             Expr::Call(Func::Spilled, _) => return place == Place::Scalar,
             // ふつうの式では、Excel が `OFFSET(A1,@{0;1},0)` のように `@` を付ける
             Expr::Array(_) => return place == Place::Scalar,
@@ -152,6 +186,7 @@ pub fn needs_array(e: &Expr, is_range: &dyn Fn(&str) -> bool) -> bool {
             Expr::Call(Func::Row, args)
                 if args.iter().any(|a| match a {
                     Expr::Ref(r) => r.area.r0 != r.area.r1,
+                    Expr::Name(n) => spreads(n, of),
                     Expr::Table(t) => !t.is_cell(),
                     _ => false,
                 }) =>
@@ -166,6 +201,7 @@ pub fn needs_array(e: &Expr, is_range: &dyn Fn(&str) -> bool) -> bool {
                     || (matches!(l.name(), "COLUMN")
                         && args.iter().any(|a| match a {
                             Expr::Ref(r) => r.area.c0 != r.area.c1,
+                            Expr::Name(n) => spreads(n, of),
                             Expr::Table(t) => !t.is_cell(),
                             _ => false,
                         })) =>
@@ -175,22 +211,22 @@ pub fn needs_array(e: &Expr, is_range: &dyn Fn(&str) -> bool) -> bool {
             _ => {}
         }
         let mut any = false;
-        children(e, place, &mut |x, p| any = any || go(x, p, is_range));
+        children(e, place, &mut |x, p| any = any || go(x, p, of));
         any
     }
-    go(e, Place::Scalar, is_range)
+    go(e, Place::Scalar, of)
 }
 
 /// Excel のファイルのふつうの式（配列の式でないもの）を yysheet の式にする: 1 つの値を期待する場所の
 /// 範囲に `@` を付ける。
-pub fn from_legacy(e: Expr, is_range: &dyn Fn(&str) -> bool) -> Expr {
-    fn go(e: Expr, place: Place, is_range: &dyn Fn(&str) -> bool) -> Expr {
+pub fn from_legacy(e: Expr, of: NameOf<'_>) -> Expr {
+    fn go(e: Expr, place: Place, of: NameOf<'_>) -> Expr {
         let inner = if place == Place::Array {
             Place::Array
         } else {
             Place::Scalar
         };
-        let sub = |x: Box<Expr>, p: Place| Box::new(go(*x, p, is_range));
+        let sub = |x: Box<Expr>, p: Place| Box::new(go(*x, p, of));
         match e {
             Expr::Ref(r) if place == Place::Scalar && multi(&r.area) => {
                 Expr::At(Box::new(Expr::Ref(r)))
@@ -198,11 +234,11 @@ pub fn from_legacy(e: Expr, is_range: &dyn Fn(&str) -> bool) -> Expr {
             Expr::Table(t) if place == Place::Scalar && !t.is_cell() => {
                 Expr::At(Box::new(Expr::Table(t)))
             }
-            Expr::Name(n) if place == Place::Scalar && is_range(&n) => {
+            Expr::Name(n) if place == Place::Scalar && spreads(&n, of) => {
                 Expr::At(Box::new(Expr::Name(n)))
             }
-            e if place == Place::Scalar && may_spread(&e) => {
-                Expr::At(Box::new(go(e, Place::Range, is_range)))
+            e if place == Place::Scalar && may_spread(&e, of) => {
+                Expr::At(Box::new(go(e, Place::Range, of)))
             }
             Expr::Neg(x) => Expr::Neg(sub(x, inner)),
             Expr::Plus(x) => Expr::Plus(sub(x, inner)),
@@ -219,7 +255,7 @@ pub fn from_legacy(e: Expr, is_range: &dyn Fn(&str) -> bool) -> Expr {
                         {
                             Expr::At(Box::new(a))
                         }
-                        (_, p) => go(a, p, is_range),
+                        (_, p) => go(a, p, of),
                     })
                     .collect();
                 Expr::Call(f, args)
@@ -227,7 +263,7 @@ pub fn from_legacy(e: Expr, is_range: &dyn Fn(&str) -> bool) -> Expr {
             e => e,
         }
     }
-    go(e, Place::Scalar, is_range)
+    go(e, Place::Scalar, of)
 }
 
 fn any(e: &Expr, f: &dyn Fn(&Expr) -> bool) -> bool {
@@ -636,7 +672,9 @@ mod tests {
     use crate::{formula_text, parse};
 
     fn legacy(s: &str) -> String {
-        formula_text(&from_legacy(parse(s).unwrap(), &|n| n == "列"))
+        formula_text(&from_legacy(parse(s).unwrap(), &|n| {
+            (n == "列").then(|| std::sync::Arc::new(parse("=A1:A9").unwrap()))
+        }))
     }
 
     #[test]
@@ -662,7 +700,7 @@ mod tests {
 
     #[test]
     fn detects_array_formulas() {
-        let no = |_: &str| false;
+        let no = |_: &str| None;
         for s in [
             "=A1:A3*2",
             "=SUM(A1:A3*2)",
@@ -680,6 +718,40 @@ mod tests {
             "=XLOOKUP(A1,B:B,C:C)",
         ] {
             assert!(!needs_array(&parse(s).unwrap(), &no), "{s}");
+        }
+    }
+
+    /// 名前を使う式を、本物の Excel が配列の式として保存するかどうか。
+    #[test]
+    fn names_make_array_formulas_like_excel() {
+        let of = |n: &str| {
+            let f = match n {
+                "one" => "=Sheet1!$A$1",
+                "con" => "=-0.1",
+                "rng" => "=Sheet1!$A$1:$C$1",
+                "fml" => "=Sheet1!$A$1*2",
+                "nest" => "=con",
+                _ => return None,
+            };
+            Some(std::sync::Arc::new(parse(f).unwrap()))
+        };
+        for (f, want) in [
+            ("=one", false),
+            ("=con+1", false),
+            ("=INDEX(one,1)", false),
+            ("=rng", true),
+            ("=SUM(rng)", false),
+            ("=INDEX(rng,1)", false),
+            ("=ROW(rng)", true),
+            ("=OFFSET(rng,0,0)", true),
+            ("=OFFSET(one,0,0)", false),
+            ("=fml", true),
+            ("=IF(1,fml)", true),
+            ("=INDEX(fml,1)", true),
+            ("=INDEX(fml,1,1)", false),
+            ("=nest+1", true),
+        ] {
+            assert_eq!(needs_array(&parse(f).unwrap(), &of), want, "{f}");
         }
     }
 

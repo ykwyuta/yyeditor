@@ -1,8 +1,7 @@
 //! 指数平滑法の予測（`FORECAST.ETS`・`FORECAST.ETS.CONFINT`・`FORECAST.ETS.SEASONALITY`・`FORECAST.ETS.STAT`）。
 //!
 //! 加法型の誤差・傾き・季節（AAA）。始めの状態・更新の式・誤差の区間・信頼区間は Excel の答えから確かめた
-//! ものと同じ。平滑化の係数は Excel が選ぶ候補の中から誤差の平方和が最小のものを選ぶ（始めの状態を決める
-//! データが 10 個を超えると、Excel が別の候補を選ぶことがある）。
+//! ものと同じ。平滑化の係数は Excel が選ぶ候補の中から誤差が最小のものを選ぶ（[`State::score`]）。
 
 use super::date::{month_clip, month_last, ymd};
 use super::dist::norm_s_inv;
@@ -32,22 +31,30 @@ const PLAIN: [[f64; 3]; 7] = [
     [0.1, 0.099, NONE],
     [0.002, 0.001, NONE],
 ];
-const SEASONAL: [[f64; 3]; 15] = [
+const SEASONAL: [[f64; 3]; 23] = [
     [0.751, 0.001, 0.001],
     [0.501, 0.001, 0.001],
     [0.251, 0.001, 0.001],
     [0.126, 0.001, 0.001],
-    [0.998, 0.099, 0.001],
     [0.9, 0.001, 0.099],
     [0.75, 0.001, 0.249],
-    [0.75, 0.749, 0.249],
-    [0.25, 0.001, 0.749],
+    [0.5, 0.001, 0.499],
     [0.251, 0.001, 0.25],
+    [0.25, 0.001, 0.749],
     [0.1, 0.001, 0.899],
     [0.002, 0.001, 0.125],
     [0.002, 0.001, 0.25],
     [0.002, 0.001, 0.5],
     [0.002, 0.001, 0.75],
+    [0.998, 0.099, 0.001],
+    [0.998, 0.249, 0.001],
+    [0.833333, 0.75, 0.0833333],
+    [0.75, 0.749, 0.249],
+    [0.5, 0.25, 0.001],
+    [0.333333, 0.166667, 0.5],
+    [0.251, 0.25, 0.001],
+    [0.251, 0.25, 0.25],
+    [0.1, 0.099, 0.899],
 ];
 
 /// 0 から始まる番号に対する回帰直線の傾き。
@@ -115,6 +122,28 @@ impl State {
             self.season[i % k] += g * e;
             f(e);
         }
+    }
+}
+
+impl State {
+    /// 係数の良さ（小さいほど良い）: 誤差の平方和。10 個を超えるデータは、始めの 6 割で学び、残りの 4 割は
+    /// その時点からまとめて予測した誤差を使う（データが季節 2 回分に満たない `short` では分けない）。
+    fn score(mut self, z: &[f64], coef: [f64; 3], short: bool) -> f64 {
+        let n = z.len();
+        let learn = if n > 10 && !short {
+            (6 * n).div_ceil(10)
+        } else {
+            n
+        };
+        let mut sum = 0.0;
+        self.run(&z[..learn], coef, &mut |e| sum += e * e);
+        let k = self.season.len();
+        for (i, v) in z.iter().enumerate().skip(learn) {
+            let ahead = (i + 1 - learn) as f64;
+            let e = v - (self.level + ahead * self.trend + self.season[i % k]);
+            sum += e * e;
+        }
+        sum
     }
 }
 
@@ -300,7 +329,94 @@ impl Data {
     }
 }
 
-/// 季節の長さを見つける（見つからなければ 0）。傾きを除いた自己相関の、始めの山を選ぶ。
+/// 複素数の列の高速フーリエ変換（長さは 2 の累乗）。
+fn fft(v: &mut [(f64, f64)]) {
+    let n = v.len();
+    let mut j = 0;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j |= bit;
+        if i < j {
+            v.swap(i, j);
+        }
+    }
+    let mut len = 2;
+    while len <= n {
+        let half = len / 2;
+        let turn: Vec<(f64, f64)> = (0..half)
+            .map(|k| {
+                let (s, c) = (-std::f64::consts::PI * k as f64 / half as f64).sin_cos();
+                (c, s)
+            })
+            .collect();
+        for part in v.chunks_exact_mut(len) {
+            let (a, b) = part.split_at_mut(half);
+            for ((a, b), w) in a.iter_mut().zip(b).zip(&turn) {
+                let t = times(*b, *w);
+                *b = (a.0 - t.0, a.1 - t.1);
+                *a = (a.0 + t.0, a.1 + t.1);
+            }
+        }
+        len *= 2;
+    }
+}
+
+fn times(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    (a.0 * b.0 - a.1 * b.1, a.0 * b.1 + a.1 * b.0)
+}
+
+/// 周期図: `n / j` 点の周期の強さ（`j` = 0〜n/2）。どの長さでも速い Bluestein の方法を使う。
+fn periodogram(z: &[f64]) -> Vec<f64> {
+    let n = z.len();
+    let size = (2 * n).next_power_of_two();
+    let turn = |i: usize| {
+        let k = (i as u128 * i as u128 % (2 * n as u128)) as f64;
+        let (s, c) = (std::f64::consts::PI * k / n as f64).sin_cos();
+        (c, s)
+    };
+    let mut a = vec![(0.0, 0.0); size];
+    let mut b = vec![(0.0, 0.0); size];
+    for (i, v) in z.iter().enumerate() {
+        let w = turn(i);
+        a[i] = (v * w.0, -v * w.1);
+        b[i] = w;
+        b[(size - i) % size] = w;
+    }
+    fft(&mut a);
+    fft(&mut b);
+    // 逆変換は、共役にしてもう一度変換する
+    for (a, b) in a.iter_mut().zip(&b) {
+        let t = times(*a, *b);
+        *a = (t.0, -t.1);
+    }
+    fft(&mut a);
+    let scale = (size as f64) * (size as f64);
+    a[..=n / 2]
+        .iter()
+        .map(|(x, y)| (x * x + y * y) / scale)
+        .collect()
+}
+
+/// 自己相関（ずれ 0 の値を 1 とする）。
+fn correlation(z: &[f64]) -> Vec<f64> {
+    let mut a: Vec<(f64, f64)> = z.iter().map(|v| (*v, 0.0)).collect();
+    a.resize((2 * z.len()).next_power_of_two(), (0.0, 0.0));
+    fft(&mut a);
+    for v in &mut a {
+        *v = (v.0 * v.0 + v.1 * v.1, 0.0);
+    }
+    fft(&mut a);
+    a[..z.len()].iter().map(|v| v.0 / a[0].0).collect()
+}
+
+/// 季節の長さを見つける（見つからなければ 0）。
+///
+/// Excel の決め方は公開されていない。傾きを除いたデータの周期図の最も強い周期が十分に強いとき、その周期と
+/// 2 倍・3 倍の近くから、自己相関がはっきり山になる長さを選ぶ（Excel の答え 857 件と比べて決めた近似）。
 fn detect(y: &[f64]) -> usize {
     let n = y.len();
     let t = slope(y.iter().copied());
@@ -316,16 +432,37 @@ fn detect(y: &[f64]) -> usize {
     if all <= 1e-20 * size {
         return 0;
     }
-    let r = |k: usize| z[k..].iter().zip(&z).map(|(a, b)| a * b).sum::<f64>() / all;
-    let (mut before, mut now) = (r(1.min(n - 1)), r(2.min(n - 1)));
-    for k in 2..(n / 2).min(MAX_SEASON + 1) {
-        let next = r(k + 1);
-        if now > 0.27 && now > before && now > next {
-            return k;
-        }
-        (before, now) = (now, next);
+    let n = n as f64;
+    let power = periodogram(&z);
+    let total: f64 = power[1..].iter().sum();
+    let Some((j, top)) = (1..).zip(&power[1..]).max_by(|a, b| a.1.total_cmp(b.1)) else {
+        return 0;
+    };
+    if top / total * (n / 14.0).sqrt().sqrt() <= 0.44 {
+        return 0;
     }
-    0
+    let j = f64::from(j);
+    let near = (n / j).round_ties_even() as usize;
+    let last = ((0.4 * n + 1e-9) as usize).min(MAX_SEASON);
+    let r = correlation(&z);
+    let hill = |k: usize| r[k] - r[(k / 2).max(1)];
+    let mut best = (0.2, 0);
+    for i in 1..=3 {
+        let i = f64::from(i);
+        let mut from = ((i * n / (j + 0.5) - 1e-9).ceil() as usize).max(2);
+        let mut to = ((i * n / (j - 0.5) + 1e-9) as usize).min(last);
+        if i == 1.0 && (2..=last).contains(&near) {
+            (from, to) = (from.min(near), to.max(near));
+        }
+        for k in from..=to {
+            // 周期図の周期そのものを優先し、倍の長さは控えめにする
+            let v = hill(k) - 0.2 * (i - 1.0) + if k == near { 0.1 } else { 0.0 };
+            if v > best.0 {
+                best = (v, k);
+            }
+        }
+    }
+    best.1
 }
 
 /// 当てはめたモデル。
@@ -359,8 +496,7 @@ impl Model {
         let list: &[[f64; 3]] = if m < 2 { &PLAIN } else { &SEASONAL };
         let mut best = (f64::INFINITY, list[0]);
         for c in list {
-            let mut sum = 0.0;
-            start.clone().run(&z, *c, &mut |e| sum += e * e);
+            let sum = start.clone().score(&z, *c, y.len() < 2 * m);
             if sum < best.0 {
                 best = (sum, *c);
             }

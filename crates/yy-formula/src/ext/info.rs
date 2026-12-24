@@ -1,7 +1,7 @@
 //! 値の種類を調べる関数・論理の関数。
 
 use super::n;
-use crate::eval::{Context, compare, eval, zip};
+use crate::eval::{Context, Raw, compare, eval, zip};
 use crate::func::{and_or_values, truth};
 use crate::parse::Expr;
 use crate::{Error, Val};
@@ -123,37 +123,51 @@ pub(super) fn ifna(args: &[Expr], cx: &Context<'_>) -> Val {
 }
 
 /// `SWITCH(式, 値1, 結果1, …, [既定])`。
-pub(super) fn switch(args: &[Expr], cx: &Context<'_>) -> Val {
+pub(super) fn switch(args: &[Expr], cx: &Context<'_>) -> Raw {
     let key = eval(&args[0], cx);
     if let Val::Array(_) = key {
         // 配列なら要素ごと（値・結果はすべて計算する）
         let vals: Vec<Val> = std::iter::once(key)
             .chain(args[1..].iter().map(|a| eval(a, cx)))
             .collect();
-        return super::lift(&vals, &|v| pick(&v[0], v.len() - 1, &|i| v[i + 1].clone()));
+        return Raw::V(super::lift(&vals, &|v| {
+            pick(&v[0], v.len() - 1, &|i| v[i + 1].clone())
+        }));
     }
-    pick(&key, args.len() - 1, &|i| match &args[i + 1] {
+    // 選んだものは参照のまま返す
+    let count = args.len() - 1;
+    let at = chosen(&key, count, &|i| eval_or_zero(&args[i + 1], cx));
+    match at {
+        Ok(i) => match &args[i + 1] {
+            Expr::Missing => Raw::V(Val::Num(0.0)),
+            e => crate::eval::resolve(e, cx),
+        },
+        Err(e) => Raw::err(e),
+    }
+}
+
+fn eval_or_zero(e: &Expr, cx: &Context<'_>) -> Val {
+    match e {
         Expr::Missing => Val::Num(0.0),
         e => eval(e, cx),
-    })
+    }
 }
 
 fn pick(key: &Val, count: usize, get: &dyn Fn(usize) -> Val) -> Val {
+    chosen(key, count, get).map_or_else(Val::Err, get)
+}
+
+/// 選ぶ結果の位置（`count` 個の「値・結果」の並びの中）。
+fn chosen(key: &Val, count: usize, get: &dyn Fn(usize) -> Val) -> Result<usize, Error> {
     if let Val::Err(e) = key {
-        return Val::Err(*e);
+        return Err(*e);
     }
     let mut i = 0;
     while i + 1 < count {
-        match compare(key.cell(), get(i).cell()) {
-            Ok(o) if o.is_eq() => return get(i + 1),
-            Ok(_) => {}
-            Err(e) => return Val::Err(e),
+        if compare(key.cell(), get(i).cell())?.is_eq() {
+            return Ok(i + 1);
         }
         i += 2;
     }
-    if i < count {
-        get(i)
-    } else {
-        Val::Err(Error::NA)
-    }
+    if i < count { Ok(i) } else { Err(Error::NA) }
 }

@@ -29,11 +29,12 @@ pub use adjust::{Edit, adjust};
 pub use assist::{
     FuncInfo, RefSpan, Typing, area_text, functions, refs_in, sheet_prefix, toggle_abs, typing,
 };
-pub use collate::cmp_text;
+pub use collate::{Kana, cmp_text, kana, sort_text};
 pub use eval::{Context, Lambda, Scope, eval};
 pub use file::{
-    FileError, evaluable, for_file, from_legacy, has_lambda, has_subtotal, is_dynamic, is_volatile,
-    map_tables, names_in, needs_array, parse_file, parse_kept, rename_sheets, tables_in,
+    FileError, NameOf, evaluable, for_file, from_legacy, has_lambda, has_subtotal, is_dynamic,
+    is_volatile, map_tables, names_in, needs_array, parse_file, parse_kept, rename_sheets,
+    tables_in,
 };
 pub use index::{Cache, ExactIndex};
 pub use parse::{Area, AreaKind, BinOp, Expr, Func, ParseError, Ref, Rounding, parse};
@@ -245,6 +246,11 @@ pub trait Grid {
     /// `SUMIFS` をまとめて計算する。
     fn stable(&self, _sheet: usize, _area: &Area) -> bool {
         false
+    }
+
+    /// `text` のセルのふりがな（なければ `None`）。
+    fn phonetic(&self, _sheet: usize, _row: u64, _col: u32, _text: &str) -> Option<String> {
+        None
     }
 
     /// 定義された名前の中身（`sheet` は式のあるシート）。

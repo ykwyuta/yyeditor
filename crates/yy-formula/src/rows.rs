@@ -243,7 +243,7 @@ fn run(n: &Node, vals: &[Val], cx: &Context<'_>) -> Val {
             if let Val::Err(e) = k {
                 return Val::Err(e);
             }
-            match index.find(k.cell(), *last) {
+            match index.find(k.cell(), *last, true) {
                 Some(i) => cx.grid.get(*sheet, area.r0 + i as u64, area.c0),
                 None => match not_found {
                     Some(n) => run(n, vals, cx),

@@ -15,6 +15,8 @@ pub(super) fn counta(args: &[Expr], cx: &Context<'_>) -> Val {
             Arg::V(v) if !matches!(v, Val::Array(_)) => {
                 n += u64::from(!matches!(v, Val::Empty) || matches!(e, Expr::Missing));
             }
+            // 配列の要素は、空のセルから来たものも数える
+            Arg::V(Val::Array(a)) => n += a.data.len() as u64,
             a => each_cell_any_order(&a, cx, &mut |c| n += u64::from(!matches!(c, Cell::Empty))),
         }
     }

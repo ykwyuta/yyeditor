@@ -652,9 +652,18 @@ pub(super) fn textafter(args: &[Expr], cx: &Context<'_>) -> Val {
     around(args, cx, false)
 }
 
+/// `VALUETOTEXT`・`ARRAYTOTEXT` の形式（0 は簡潔、1 は厳密。ほかは `#VALUE!`）。
+pub(super) fn strict(v: &Val, cx: &Context<'_>) -> Result<bool, Error> {
+    match crate::eval::num(v, cx.sys)?.trunc() {
+        0.0 => Ok(false),
+        1.0 => Ok(true),
+        _ => Err(Error::Value),
+    }
+}
+
 /// `VALUETOTEXT(値, [形式])`: 形式 1 は文字列を引用符で囲む。
 pub(super) fn valuetotext(v: &[Val], cx: &Context<'_>) -> R {
-    let strict = n_or(v, 1, 0.0, cx)? != 0.0;
+    let strict = strict(v.get(1).unwrap_or(&Val::Empty), cx)?;
     Ok(Val::text(&match &v[0] {
         Val::Err(e) => e.text().to_owned(),
         Val::Num(x) => general(*x),

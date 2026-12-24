@@ -240,10 +240,11 @@ pub(super) fn irr(args: &[Expr], cx: &Context<'_>) -> Val {
 }
 
 /// ユーロに移った国の通貨: 1 ユーロの値（EU が固定した換算率）と、計算する小数の桁数。
-const EURO: [(&str, f64, i32); 21] = [
+const EURO: [(&str, f64, i32); 22] = [
     ("EUR", 1.0, 2),
     ("ATS", 13.7603, 2),
     ("BEF", 40.3399, 0),
+    ("BGN", 1.95583, 2),
     ("CYP", 0.585274, 2),
     ("DEM", 1.95583, 2),
     ("EEK", 15.6466, 2),
@@ -266,25 +267,29 @@ const EURO: [(&str, f64, i32); 21] = [
 
 /// `EUROCONVERT(数値, 変換元通貨, 変換先通貨, [最大精度], [計算精度])`。
 pub(super) fn euroconvert(v: &[Val], cx: &Context<'_>) -> R {
-    let x = n(v, 0, cx)?;
+    // Excel のアドインは VBA で書かれていて、TRUE を -1 とする
+    let x = match v[0] {
+        Val::Bool(b) => -f64::from(u8::from(b)),
+        _ => n(v, 0, cx)?,
+    };
     let find = |i: usize| {
-        let name = s(v, i)?.trim().to_ascii_uppercase();
+        let name = s(v, i)?.to_ascii_uppercase();
         EURO.iter()
             .find(|e| e.0 == name)
             .copied()
             .ok_or(Error::Value)
     };
-    let ((_, from, _), (_, to, digits)) = (find(1)?, find(2)?);
+    let ((source, from, _), (target, to, digits)) = (find(1)?, find(2)?);
     let full = n_or(v, 3, 0.0, cx)? != 0.0;
     let mut euro = x / from;
     if v.len() > 4 && !matches!(v[4], Val::Empty) {
-        let places = n(v, 4, cx)?.trunc();
-        if !(3.0..=15.0).contains(&places) {
+        let places = n(v, 4, cx)?.round_ties_even();
+        if places < 3.0 {
             return Err(Error::Value);
         }
-        euro = round_to(euro, places as i32, Rounding::HalfUp);
+        euro = round_to(euro, places.min(300.0) as i32, Rounding::HalfUp);
     }
-    if from == to {
+    if source == target {
         return Ok(Val::Num(x));
     }
     let y = euro * to;

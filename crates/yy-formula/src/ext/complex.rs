@@ -114,6 +114,39 @@ fn show(z: C) -> R {
     }))
 }
 
+/// Excel は、正規化数で表せないほど小さい値を 0 とする。
+fn tiny(x: f64) -> f64 {
+    if x < f64::MIN_POSITIVE { 0.0 } else { x }
+}
+
+/// 指数関数から求めた `(sinh x, cosh x)`。
+fn exp_pair(x: f64) -> (f64, f64) {
+    let p = x.exp();
+    ((p - 1.0 / p) / 2.0, (p + 1.0 / p) / 2.0)
+}
+
+/// Excel の `sinh`（0 の近くだけ級数、ほかは指数関数の差）。
+fn sinh(x: f64) -> f64 {
+    if x.abs() > 709.0 {
+        // 指数関数があふれても、半分にした値は表せることがある
+        return x.sinh();
+    }
+    if x.abs() > 0.01 {
+        return (x.exp() - (-x).exp()) / 2.0;
+    }
+    let (mut sum, mut term, mut k) = (0.0, x, 1.0);
+    while sum + term != sum {
+        sum += term;
+        term *= x * x / ((k + 1.0) * (k + 2.0));
+        k += 2.0;
+    }
+    sum
+}
+
+fn cosh(x: f64) -> f64 {
+    (x.exp() + (-x).exp()) / 2.0
+}
+
 impl C {
     fn with(self, re: f64, im: f64) -> C {
         C { re, im, ..self }
@@ -137,7 +170,107 @@ impl C {
         ))
     }
 
-    /// 平方根で求めた絶対値（`IMLOG10`・`IMLOG2` 用。あふれるときは [`C::abs`]）。
+    fn abs(self) -> f64 {
+        self.re.hypot(self.im)
+    }
+
+    // 三角関数・双曲線関数は、Excel と同じ式で求める（桁落ちや最後のけたも同じになる）
+
+    fn sin(self) -> Result<C, Error> {
+        let ((s, c), (sh, ch)) = (sin_cos(self.re)?, exp_pair(self.im));
+        Ok(self.with(s * ch, c * sh))
+    }
+
+    fn cos(self) -> Result<C, Error> {
+        let ((s, c), (sh, ch)) = (sin_cos(self.re)?, exp_pair(self.im));
+        Ok(self.with(c * ch, -(s * sh)))
+    }
+
+    fn sinh(self) -> Result<C, Error> {
+        let (s, c) = sin_cos(self.im)?;
+        Ok(self.with(c * sinh(self.re), s * self.re.cosh()))
+    }
+
+    fn cosh(self) -> Result<C, Error> {
+        let (s, c) = sin_cos(self.im)?;
+        Ok(self.with(c * self.re.cosh(), s * sinh(self.re)))
+    }
+
+    /// `(a + bi) / d`。
+    fn over(self, a: f64, b: f64, d: f64) -> Result<C, Error> {
+        need(d != 0.0)?;
+        Ok(self.with(a / d, b / d))
+    }
+
+    /// `(a + bi) / d`。分母があふれるときは、その平方根に近い `h` で 2 回割る（表せないほど小さければ 0）。
+    fn over_square(self, a: f64, b: f64, d: f64, h: f64) -> Result<C, Error> {
+        if d.is_finite() {
+            return self.over(a, b, d);
+        }
+        let part = |v: f64| {
+            let v = v / h / h;
+            if v.is_normal() { v } else { 0.0 }
+        };
+        Ok(self.with(part(a), part(b)))
+    }
+
+    /// `tan`・`cot` に共通の `(sin 2a, sinh 2b)` と分母（`square` は引く 2 乗）。
+    fn halves(self, square: impl Fn(f64, f64) -> f64) -> Result<[f64; 3], Error> {
+        let (s, c) = sin_cos(self.re)?;
+        let (sh, ch) = ((2.0 * self.im).sinh(), exp_pair(2.0 * self.im).1);
+        let (double, _) = sin_cos(2.0 * self.re)?;
+        Ok([double, sh, 2.0 * ((ch + 1.0) / 2.0 - square(s, c))])
+    }
+
+    fn tan(self) -> Result<C, Error> {
+        if self.im == 0.0 {
+            sin_cos(self.re)?;
+            return Ok(self.with(self.re.tan(), 0.0));
+        }
+        let [s, sh, d] = self.halves(|s, _| s * s)?;
+        if d.is_infinite() {
+            return Ok(self.with(0.0, 1f64.copysign(self.im)));
+        }
+        self.over(s, sh, d)
+    }
+
+    fn cot(self) -> Result<C, Error> {
+        if self.im == 0.0 {
+            let (s, c) = sin_cos(self.re)?;
+            return self.over(c, 0.0, s);
+        }
+        let [s, sh, d] = self.halves(|_, c| c * c)?;
+        if d.is_infinite() {
+            return Ok(self.with(0.0, -1f64.copysign(self.im)));
+        }
+        self.over(s, -sh, d)
+    }
+
+    fn sec(self) -> Result<C, Error> {
+        let ((s, c), (_, ch)) = (sin_cos(self.re)?, exp_pair(self.im));
+        let sh = self.im.sinh();
+        let square = (exp_pair(2.0 * self.im).1 - 1.0) / 2.0;
+        self.over_square(c * ch, s * sh, c * c + square, ch)
+    }
+
+    fn csc(self) -> Result<C, Error> {
+        let ((s, c), (_, ch)) = (sin_cos(self.re)?, exp_pair(self.im));
+        let sh = self.im.sinh();
+        let square = (exp_pair(2.0 * self.im).1 - 1.0) / 2.0;
+        self.over_square(s * ch, -(c * sh), s * s + square, ch)
+    }
+
+    fn sech(self) -> Result<C, Error> {
+        let ((s, c), sh) = (sin_cos(self.im)?, sinh(self.re));
+        self.over_square(c * self.re.cosh(), -(s * sh), c * c + sh * sh, sh)
+    }
+
+    fn csch(self) -> Result<C, Error> {
+        let ((s, c), sh) = (sin_cos(self.im)?, sinh(self.re));
+        self.over_square(c * sh, -(s * cosh(self.re)), s * s + sh * sh, sh)
+    }
+
+    /// 平方根で求めた絶対値（あふれるときは [`C::abs`]）。
     fn root(self) -> f64 {
         let d = self.re * self.re + self.im * self.im;
         if d.is_finite() && d > f64::MIN_POSITIVE {
@@ -147,92 +280,28 @@ impl C {
         }
     }
 
-    fn abs(self) -> f64 {
-        self.re.hypot(self.im)
-    }
-
-    /// `(sin x cosh y, cos x sinh y, cos x cosh y, sin x sinh y)`。
-    fn parts(x: f64, y: f64, naive: bool) -> Result<[f64; 4], Error> {
-        let (s, c) = sin_cos(x)?;
-        let (sh, ch) = if naive {
-            // `IMSIN`・`IMCOS` の双曲線関数は、Excel と同じく指数関数の和と差で求める（桁落ちも同じになる）
-            let p = y.exp();
-            ((p - 1.0 / p) / 2.0, (p + 1.0 / p) / 2.0)
-        } else {
-            (y.sinh(), y.cosh())
-        };
-        Ok([s * ch, c * sh, c * ch, s * sh])
-    }
-
-    fn sin(self) -> Result<C, Error> {
-        let [a, b, ..] = C::parts(self.re, self.im, true)?;
-        Ok(self.with(a, b))
-    }
-
-    fn cos(self) -> Result<C, Error> {
-        let [_, _, a, b] = C::parts(self.re, self.im, true)?;
-        Ok(self.with(a, -b))
-    }
-
-    fn sinh(self) -> Result<C, Error> {
-        let [a, b, ..] = C::parts(self.im, self.re, false)?;
-        Ok(self.with(b, a))
-    }
-
-    fn cosh(self) -> Result<C, Error> {
-        let [_, _, a, b] = C::parts(self.im, self.re, false)?;
-        Ok(self.with(a, b))
-    }
-
-    /// `(a + bi) / d`（分母が無限大なら 0）。
-    fn over(self, a: f64, b: f64, d: f64) -> Result<C, Error> {
-        need(d != 0.0)?;
-        if d.is_infinite() {
-            return Ok(self.with(0.0, 0.0));
+    /// 割り算の逆正接で求めた偏角（`IMLOG10`・`IMLOG2`・`IMSQRT`・`IMPOWER` 用）。
+    fn angle(self) -> f64 {
+        use std::f64::consts::{FRAC_PI_2, PI};
+        if self.re == 0.0 {
+            return if self.im == 0.0 {
+                0.0
+            } else {
+                FRAC_PI_2.copysign(self.im)
+            };
         }
-        Ok(self.with(a / d, b / d))
+        let t = (self.im / self.re).atan();
+        match (self.re < 0.0, self.im < 0.0) {
+            (false, _) => t,
+            (true, false) => t + PI,
+            (true, true) => t - PI,
+        }
     }
 
-    /// 倍角の `(sin 2a, cos 2a, sinh 2b, cosh 2b)`。
-    fn double(a: f64, b: f64) -> Result<[f64; 4], Error> {
-        let (s, c) = sin_cos(2.0 * a)?;
-        Ok([s, c, (2.0 * b).sinh(), (2.0 * b).cosh()])
-    }
-
-    // 三角関数の比は、Excel と同じ倍角の式で求める（0 の近くの桁落ちも同じになる）
-
-    fn tan(self) -> Result<C, Error> {
-        let [s, c, sh, ch] = C::double(self.re, self.im)?;
-        self.over(s, sh, c + ch)
-    }
-
-    fn cot(self) -> Result<C, Error> {
-        let [s, c, sh, ch] = C::double(self.re, self.im)?;
-        self.over(s, -sh, ch - c)
-    }
-
-    fn sec(self) -> Result<C, Error> {
-        let [_, _, a, b] = C::parts(self.re, self.im, false)?;
-        let (_, c) = sin_cos(self.re)?;
-        self.over(a, b, c * c + self.im.sinh().powi(2))
-    }
-
-    fn csc(self) -> Result<C, Error> {
-        let [a, b, ..] = C::parts(self.re, self.im, false)?;
-        let (s, _) = sin_cos(self.re)?;
-        self.over(a, -b, s * s + (self.im.cosh().powi(2) - 1.0))
-    }
-
-    fn sech(self) -> Result<C, Error> {
-        let [_, _, a, b] = C::parts(self.im, self.re, false)?;
-        let (_, c) = sin_cos(self.im)?;
-        self.over(a, -b, c * c + self.re.sinh().powi(2))
-    }
-
-    fn csch(self) -> Result<C, Error> {
-        let [a, b, ..] = C::parts(self.im, self.re, false)?;
-        let (s, _) = sin_cos(self.im)?;
-        self.over(b, -a, self.re.sinh().powi(2) + s * s)
+    /// 底を変えた対数（`k` は `1 / ln 底`）。
+    fn log(self, k: f64) -> Result<C, Error> {
+        need(self.abs() != 0.0)?;
+        Ok(self.with(self.root().ln() * k, self.angle() * k))
     }
 
     /// 極形式 `r (cos t + i sin t)`。
@@ -310,11 +379,12 @@ unary! {
     imcosh: |z| z.cosh();
     imsech: |z| z.sech();
     imcsch: |z| z.csch();
-    imexp: |z| z.polar(z.re.exp().min(f64::MAX), z.im);
+    imexp: |z| z.polar(tiny(z.re.exp()).min(f64::MAX), z.im);
     imln: |z| z.ln();
-    imlog10: |z| z.ln().map(|l| l.with(z.root().log10(), l.im / std::f64::consts::LN_10));
-    imlog2: |z| z.ln().map(|l| l.with(z.root().ln() / std::f64::consts::LN_2, l.im / std::f64::consts::LN_2));
-    imsqrt: |z| z.polar(z.abs().sqrt(), z.im.atan2(z.re) / 2.0);
+    imlog10: |z| z.log(std::f64::consts::LOG10_E);
+    // Excel は 1 / ln 2 の、15 けた目から違う値を使う
+    imlog2: |z| z.log(1.442_695_040_888_963_7);
+    imsqrt: |z| z.polar(z.root().sqrt(), z.angle() / 2.0);
 }
 
 pub(super) fn impower(v: &[Val], cx: &Context<'_>) -> R {
@@ -329,7 +399,7 @@ pub(super) fn impower(v: &[Val], cx: &Context<'_>) -> R {
     } else {
         (z.abs().ln() * p).exp()
     };
-    show(z.polar(r, z.im.atan2(z.re) * p)?)
+    show(z.polar(r, z.angle() * p)?)
 }
 
 fn pair(v: &[Val], cx: &Context<'_>) -> Result<(C, C), Error> {

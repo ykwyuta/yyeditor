@@ -5,7 +5,7 @@
 //! 読み飛ばす。
 //!
 //! 値の順は Excel と同じ: 数値 < 文字列 < 真偽値 < エラー、空のセルは昇順・降順とも最後。文字列は
-//! 大文字・小文字を区別せずに比べる（[`cmp_text`]）。
+//! 大文字・小文字を区別せず、記号・数字・英字・かな・漢字の順に比べる（[`cmp_text`]）。
 
 use std::cmp::Ordering;
 use std::io;
@@ -22,19 +22,9 @@ use crate::value::Value;
 
 // ---- 文字列の比べ方 --------------------------------------------------------------------
 
-/// 文字列を比べる（大文字・小文字を区別しない。同じなら元の文字の順）。
+/// 文字列を比べる（Excel の日本語の並びの順。同じなら元の文字の順）。
 pub fn cmp_text(a: &str, b: &str) -> Ordering {
-    let mut x = a.chars().flat_map(char::to_lowercase);
-    let mut y = b.chars().flat_map(char::to_lowercase);
-    loop {
-        match (x.next(), y.next()) {
-            (None, None) => return a.cmp(b),
-            (None, Some(_)) => return Ordering::Less,
-            (Some(_), None) => return Ordering::Greater,
-            (Some(p), Some(q)) if p != q => return p.cmp(&q),
-            _ => {}
-        }
-    }
+    yy_formula::cmp_text(a, b).then_with(|| a.cmp(b))
 }
 
 /// 大文字・小文字を区別せずに等しいか。

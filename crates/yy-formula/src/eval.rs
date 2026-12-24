@@ -42,12 +42,15 @@ pub struct Context<'a> {
 pub(crate) const MAX_DEPTH: u32 = 40_000;
 
 /// 参照も含む値（`OFFSET`・`INDEX` などの結果。範囲は使っている範囲に縮める前）。
+/// 参照の並び（作れなかったものはエラー）。
+pub(crate) type Areas = Vec<Result<(usize, Area), Error>>;
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Raw {
     V(Val),
     R(usize, Area),
     /// 参照の配列（`OFFSET(A1,{0;1;2},0)`。行・列の数）
-    Many(usize, usize, Vec<Result<(usize, Area), Error>>),
+    Many(usize, usize, Areas),
     /// 3 次元の参照（始めと終わりのシート。集計の関数だけが受け取れる）
     Span(usize, usize, Area),
     /// 参照の和（`(A1,B2)`。集計の関数などだけが受け取れる）
@@ -66,11 +69,13 @@ impl Raw {
             Raw::Span(..) => Arg::V(Val::Err(Error::Ref)),
             Raw::Areas(_) => Arg::V(Val::Err(Error::Value)),
             // 1 つずつの範囲として受け取る関数（`SUBTOTAL`・`N` など）のほかでは使えない
-            Raw::Many(r, c, _) => Arg::V(Val::Array(Arc::new(Array::new(
-                r,
-                c,
-                vec![Val::Err(Error::Value); r * c],
-            )))),
+            Raw::Many(r, c, list) => {
+                let data = list
+                    .into_iter()
+                    .map(|x| Val::Err(x.err().unwrap_or(Error::Value)))
+                    .collect();
+                Arg::V(Val::Array(Arc::new(Array::new(r, c, data))))
+            }
         }
     }
 
@@ -335,8 +340,14 @@ pub(crate) fn resolve(e: &Expr, cx: &Context<'_>) -> Raw {
         Expr::Call(f, args) if args.iter().any(|a| is_span(a, cx)) => {
             crate::func::over_sheets(f, args, cx)
         }
-        Expr::Call(Func::Lib(l), args) => l.resolve(args, cx),
+        Expr::Call(f @ Func::Lib(l), args) => match func::with_references(f, args, cx) {
+            Some(v) => v,
+            None => l.resolve(args, cx),
+        },
         Expr::Call(Func::If, args) if (2..=3).contains(&args.len()) => func::if_(args, cx),
+        Expr::Call(Func::Ifs, args) => func::ifs_(args, cx),
+        Expr::At(x) => intersect(x, cx),
+        Expr::Call(Func::Xlookup, args) => func::xlookup(args, cx),
         Expr::Call(Func::Range, args) => at(joined(args, cx)),
         Expr::Call(Func::Spilled, args) => at(spilled(args, cx)),
         Expr::Call(Func::Cross, args) => at(crossed(args, cx)),
@@ -583,7 +594,7 @@ pub(crate) fn reference(e: &Expr, cx: &Context<'_>) -> Option<Result<(usize, Are
 }
 
 /// 暗黙の共通部分（`@`）: 1 列の範囲なら式と同じ行、1 行の範囲なら同じ列の値。配列は左上。
-fn intersect(e: &Expr, cx: &Context<'_>) -> Val {
+fn intersect(e: &Expr, cx: &Context<'_>) -> Raw {
     match resolve(e, cx) {
         Raw::R(sheet, a) => {
             let row = (cx.row as i64 + cx.offset).max(0) as u64;
@@ -592,14 +603,20 @@ fn intersect(e: &Expr, cx: &Context<'_>) -> Val {
                 (false, true) if (a.r0..=a.r1).contains(&row) => (row, a.c0),
                 (true, false) if (a.c0..=a.c1).contains(&cx.col) => (a.r0, cx.col),
                 (false, false) if a.contains(row, cx.col) => (row, cx.col),
-                _ => return Val::Err(Error::Value),
+                _ => return Raw::err(Error::Value),
             };
-            cx.grid.get(sheet, r, c)
+            Raw::R(
+                sheet,
+                Area {
+                    abs: a.abs,
+                    ..Area::cell(r, c)
+                },
+            )
         }
-        r => match r.val(cx) {
+        r => Raw::V(match r.val(cx) {
             Val::Array(a) => a.data.first().cloned().unwrap_or_default(),
             v => v,
-        },
+        }),
     }
 }
 
@@ -635,7 +652,7 @@ fn eval_expr(e: &Expr, cx: &Context<'_>) -> Val {
         Expr::Bool(b) => Val::Bool(*b),
         Expr::Err(x) => Val::Err(*x),
         Expr::Ref(_) | Expr::Paren(_) | Expr::Name(_) | Expr::Table(_) => value(arg(e, cx), cx),
-        Expr::At(x) => intersect(x, cx),
+        Expr::At(x) => intersect(x, cx).val(cx),
         Expr::Opaque(_) => Val::Err(Error::Name),
         Expr::Array(rows) => {
             let cols = rows[0].len();
@@ -659,7 +676,10 @@ fn eval_expr(e: &Expr, cx: &Context<'_>) -> Val {
             let b = eval(r, cx);
             zip(&a, &b, &|x, y| binary(*op, x, y, cx.sys))
         }
-        Expr::Call(f, args) => func::call(f, args, cx),
+        Expr::Call(f, args) => match func::with_references(f, args, cx) {
+            Some(v) => v.val(cx),
+            None => func::call(f, args, cx),
+        },
         Expr::Missing => Val::Empty,
     }
 }

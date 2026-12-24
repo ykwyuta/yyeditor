@@ -372,9 +372,9 @@ pub(crate) fn unescape(s: &str) -> Cow<'_, str> {
             rest = r.strip_prefix('\n').unwrap_or(r);
             continue;
         }
-        let hit = rest[..rest.len().min(12)]
-            .bytes()
-            .position(|b| b == b';')
+        let hit = rest.as_bytes()[..rest.len().min(12)]
+            .iter()
+            .position(|b| *b == b';')
             .and_then(|end| {
                 let c = match &rest[1..end] {
                     "amp" => '&',
@@ -542,6 +542,14 @@ mod tests {
         }
         assert!(events(&"<a>".repeat(1000)).is_err());
         assert_eq!(events("").unwrap(), "");
+    }
+
+    #[test]
+    fn unknown_entities_stay() {
+        for s in ["&#x110000;漢字", "&漢字漢字漢字", "&あ;", "&;", "&"] {
+            assert_eq!(unescape(s), s);
+        }
+        assert_eq!(unescape("&#x6F22;&amp;字"), "漢&字");
     }
 
     #[test]

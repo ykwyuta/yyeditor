@@ -685,8 +685,8 @@ fn deep_formulas_do_not_overflow_the_stack() {
                 },
             );
             let _ = formula_text(&e);
-            let _ = for_file(&from_legacy(shift(&e, 1), &|_| false), true, &|_| false);
-            let _ = needs_array(&e, &|_| false);
+            let _ = for_file(&from_legacy(shift(&e, 1), &|_| None), true, &|_| false);
+            let _ = needs_array(&e, &|_| None);
         }
     };
     std::thread::Builder::new()

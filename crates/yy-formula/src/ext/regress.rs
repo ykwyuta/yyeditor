@@ -51,92 +51,121 @@ struct Fit {
     base: (f64, f64),
     /// 残差の平方和
     sse: f64,
-    /// 全体の平方和
-    sst: f64,
+    /// 回帰の平方和
+    reg: f64,
     /// 使った変数の数
     rank: usize,
     /// 残差の自由度
     df: f64,
 }
 
-/// 最小二乗法。大きい変数から順に直交化し、残りがなくなった変数は使わない。
+/// ハウスホルダー変換の軸（`at` 行目から下）。
+struct Mirror {
+    at: usize,
+    v: Vec<f64>,
+    half: f64,
+}
+
+impl Mirror {
+    /// `x` の `at` 行目から下を 1 つの成分にまとめる変換と、その成分（すべて 0 なら `None`）。
+    fn new(x: &[f64], at: usize) -> Option<(Mirror, f64)> {
+        let mut v = x[at..].to_vec();
+        let size = v.iter().map(|a| a * a).sum::<f64>().sqrt();
+        if size == 0.0 {
+            return None;
+        }
+        let to = -size.copysign(v[0]);
+        v[0] -= to;
+        let half = v.iter().map(|a| a * a).sum::<f64>() / 2.0;
+        Some((Mirror { at, v, half }, to))
+    }
+
+    fn apply(&self, z: &mut [f64]) {
+        let z = &mut z[self.at..];
+        let t = self.v.iter().zip(&*z).map(|(a, b)| a * b).sum::<f64>() / self.half;
+        z.iter_mut().zip(&self.v).for_each(|(z, a)| *z -= t * a);
+    }
+}
+
+/// 最小二乗法。Excel と同じく、切片の列、残りの大きい変数の順にハウスホルダー変換をかけて三角にする。
 fn fit(mut xs: Vec<Vec<f64>>, mut y: Vec<f64>, with_base: bool) -> Fit {
     let (n, k) = (y.len(), xs.len());
-    let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
-    let center = |v: &mut Vec<f64>| {
-        if !with_base {
-            return 0.0;
-        }
-        let m = v.iter().sum::<f64>() / n as f64;
-        v.iter_mut().for_each(|x| *x -= m);
-        m
-    };
-    let my = center(&mut y);
-    let mx: Vec<f64> = xs.iter_mut().map(center).collect();
-    let sst = dot(&y, &y);
-    let whole: Vec<f64> = xs.iter().map(|x| dot(x, x)).collect();
-    // `ratio[a][b]`: 変数 b から引いた変数 a の倍率
-    let mut ratio = vec![vec![0.0; k]; k];
+    let square = |v: &[f64]| v.iter().map(|a| a * a).sum::<f64>();
+    let whole: Vec<f64> = xs.iter().map(|x| square(x)).collect();
+    // 切片の列の対角の成分
+    let mut top = 0.0;
+    let first = usize::from(with_base);
+    if with_base && let Some((m, to)) = Mirror::new(&vec![1.0; n], 0) {
+        xs.iter_mut().for_each(|x| m.apply(x));
+        m.apply(&mut y);
+        top = to;
+    }
+    let mut row = first;
     let mut left: Vec<usize> = (0..k).collect();
-    let mut used: Vec<(usize, f64, f64)> = Vec::new();
-    while let Some(at) = (0..left.len()).reduce(|a, b| {
-        let size = |i: usize| dot(&xs[left[i]], &xs[left[i]]);
-        if size(b) > size(a) { b } else { a }
-    }) {
+    // 使った変数と、対角の成分（`None` は、残りがちょうど 0 の変数。Excel は係数を 0 とし、自由度だけを使う）
+    let mut used: Vec<(usize, Option<f64>)> = Vec::new();
+    while row < n
+        && let Some(at) = (0..left.len()).reduce(|a, b| {
+            let size = |i: usize| square(&xs[left[i]][row..]);
+            if size(b) > size(a) { b } else { a }
+        })
+    {
         let p = left.remove(at);
-        let d = dot(&xs[p], &xs[p]);
-        if d <= whole[p] * 1e-26 || d == 0.0 || used.len() + usize::from(with_base) >= n {
+        let d = square(&xs[p][row..]);
+        // 丸めの誤差だけが残った変数は使わない
+        if d > 0.0 && d <= whole[p] * 1e-28 {
             continue;
         }
-        let axis = xs[p].clone();
-        // 誤差を残さないように 2 回引く
-        let remove = |v: &mut [f64]| {
-            let mut t = 0.0;
-            for _ in 0..2 {
-                let f = dot(&axis, v) / d;
-                v.iter_mut().zip(&axis).for_each(|(v, a)| *v -= f * a);
-                t += f;
-            }
-            t
-        };
-        for &b in &left {
-            ratio[p][b] = remove(&mut xs[b]);
+        let found = Mirror::new(&xs[p], row);
+        if let Some((m, _)) = &found {
+            left.iter().for_each(|&b| m.apply(&mut xs[b]));
+            m.apply(&mut y);
         }
-        let b = remove(&mut y);
-        used.push((p, d, b));
+        used.push((p, found.map(|f| f.1)));
+        row += 1;
     }
     let rank = used.len();
-    let df = n as f64 - rank as f64 - f64::from(u8::from(with_base));
-    // 自由度がなければ、ぴったり合っている
-    let sse = if df > 0.0 { dot(&y, &y) } else { 0.0 };
+    let df = (n - row) as f64;
+    let reg = square(&y[first.min(n)..row]);
+    let sse = square(&y[row..]);
     let var = if df > 0.0 { sse / df } else { 0.0 };
-    // 後ろから解く。`inv[i][j]` は直交化した軸 j の、変数 i への効き方
+    // 後ろから解く。`inv[i][j]` は三角の行列の逆行列（最後の行は切片）
     let mut coef = vec![(0.0, 0.0); k];
     let mut inv = vec![vec![0.0; rank]; k];
+    let mut solve = |p: Option<usize>, i: usize, own: usize, d: f64| -> (f64, f64) {
+        let mut b = y[i];
+        let mut line = vec![0.0; rank];
+        for &(q, r) in &used[own..] {
+            if r.is_some() {
+                let f = xs[q][i];
+                b -= f * coef[q].0;
+                line.iter_mut()
+                    .zip(&inv[q])
+                    .for_each(|(a, b)| *a -= f * b / d);
+            }
+        }
+        // 自分の行の成分
+        let mut size = square(&line);
+        if let Some(p) = p {
+            line[own - 1] = 1.0 / d;
+            size = square(&line);
+            inv[p] = line;
+        } else {
+            size += 1.0 / (d * d);
+        }
+        let out = (b / d, (var * size).sqrt());
+        if let Some(p) = p {
+            coef[p] = out;
+        }
+        out
+    };
     for i in (0..rank).rev() {
-        let (p, _, b) = used[i];
-        coef[p].0 = b;
-        inv[p][i] = 1.0;
-        for &(q, ..) in &used[i + 1..] {
-            let f = ratio[p][q];
-            coef[p].0 -= f * coef[q].0;
-            let from = inv[q].clone();
-            inv[p].iter_mut().zip(from).for_each(|(a, b)| *a -= f * b);
+        if let (p, Some(d)) = used[i] {
+            solve(Some(p), first + i, i + 1, d);
         }
     }
-    let spread = |w: &dyn Fn(usize) -> f64| -> f64 {
-        used.iter()
-            .enumerate()
-            .map(|(j, (_, d, _))| w(j) * w(j) / d)
-            .fold(0.0, |a, b| a + b)
-    };
-    for (c, row) in coef.iter_mut().zip(&inv) {
-        c.1 = (var * spread(&|j| row[j])).sqrt();
-    }
     let base = if with_base {
-        let b = my - coef.iter().zip(&mx).map(|(c, m)| c.0 * m).sum::<f64>();
-        let s = spread(&|j| inv.iter().zip(&mx).map(|(r, m)| r[j] * m).sum());
-        (b, (var * (1.0 / n as f64 + s)).sqrt())
+        solve(None, 0, 0, top)
     } else {
         (0.0, 0.0)
     };
@@ -144,7 +173,7 @@ fn fit(mut xs: Vec<Vec<f64>>, mut y: Vec<f64>, with_base: bool) -> Fit {
         coef,
         base,
         sse,
-        sst,
+        reg,
         rank,
         df,
     }
@@ -219,8 +248,9 @@ fn coefficients(args: &[Expr], cx: &Context<'_>, log: bool) -> Val {
         } else {
             na.clone()
         });
-        let reg = (f.sst - f.sse).max(0.0);
-        let r2 = if f.sst == 0.0 { 1.0 } else { reg / f.sst };
+        let reg = f.reg;
+        let all = reg + f.sse;
+        let r2 = if all == 0.0 { 1.0 } else { reg / all };
         let ratio = (reg / f.rank as f64) / (f.sse / f.df);
         let ratio = if ratio.is_finite() {
             Val::Num(ratio)

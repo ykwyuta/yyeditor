@@ -203,7 +203,8 @@ pub(super) fn xmatch(args: &[Expr], cx: &Context<'_>) -> Val {
         let (look, len) = vector(&args[1], cx)?;
         let mode = opt_num(args, 2, 0.0, cx)?;
         let dir = opt_num(args, 3, 1.0, cx)?;
-        if ![0.0, -1.0, 1.0, 2.0].contains(&mode) || ![1.0, -1.0, 2.0, -2.0].contains(&dir) {
+        let mode = f64::from(crate::func::match_mode(mode)?);
+        if ![1.0, -1.0, 2.0, -2.0].contains(&dir) {
             return Err(Error::Value);
         }
         Ok(lift(&[eval(&args[0], cx)], &|v| {
@@ -285,7 +286,10 @@ pub(super) fn index(args: &[Expr], cx: &Context<'_>) -> Raw {
         let r = args.get(1).map_or(Val::Num(0.0), |e| eval(e, cx));
         let c = args.get(2).map(|e| eval(e, cx));
         let one_line = c.is_none() && rows == 1;
-        let vals = [r, c.unwrap_or(Val::Num(if cols == 1 { 1.0 } else { 0.0 }))];
+        let vals = [
+            r,
+            c.unwrap_or(Val::Num(if rows == 1 && cols == 1 { 1.0 } else { 0.0 })),
+        ];
         let pick = |v: &[Val]| -> Result<Raw, Error> {
             let (mut r, mut c) = (n(v, 0, cx)?.trunc(), n(v, 1, cx)?.trunc());
             if one_line {
@@ -299,6 +303,9 @@ pub(super) fn index(args: &[Expr], cx: &Context<'_>) -> Raw {
             }
             let (r, c) = (r as u64, c as u64);
             Ok(match &src {
+                Src::V(a) if r > 0 && c > 0 => {
+                    Raw::V(a.get(r as usize - 1, c as usize - 1).clone())
+                }
                 Src::A(sheet, a) => {
                     let mut p = *a;
                     if r > 0 {
@@ -374,6 +381,7 @@ pub(super) fn column(args: &[Expr], cx: &Context<'_>) -> Val {
         return Val::Num(f64::from(cx.col + 1));
     }
     match reference(&args[0], cx) {
+        Some(Ok((_, a))) if a.c0 == a.c1 => Val::Num(f64::from(a.c0 + 1)),
         Some(Ok((_, a))) => {
             let c1 = a.c1.min(crate::MAX_COL).max(a.c0);
             let data: Vec<Val> = (a.c0..=c1).map(|c| Val::Num(f64::from(c + 1))).collect();
@@ -478,10 +486,13 @@ fn transposed(a: &Array) -> Array {
 }
 
 pub(super) fn transpose(args: &[Expr], cx: &Context<'_>) -> Val {
-    done(matrix(&args[0], cx).map(|a| {
-        let t = transposed(&a);
-        array(t.rows, t.cols, t.data)
-    }))
+    match eval(&args[0], cx) {
+        Val::Array(a) => {
+            let t = transposed(&a);
+            array(t.rows, t.cols, t.data)
+        }
+        v => v,
+    }
 }
 
 pub(super) fn filter(args: &[Expr], cx: &Context<'_>) -> Val {
@@ -531,7 +542,7 @@ pub(super) fn sort_cmp(a: &Val, b: &Val, desc: bool) -> Ordering {
         return x.cmp(&y).then(Ordering::Equal);
     }
     let o = if x == 0 && y == 0 {
-        compare(a.cell(), b.cell()).unwrap_or(Ordering::Equal)
+        crate::func::compare_loose(a.cell(), b.cell()).unwrap_or(Ordering::Equal)
     } else {
         x.cmp(&y)
     };
@@ -632,7 +643,11 @@ pub(super) fn unique_key(v: &Val, out: &mut String) {
             let x = if *x == 0.0 { 0.0 } else { *x };
             out.push_str(&format!("n{:x}", x.to_bits()));
         }
-        Val::Text(t) => out.push_str(&format!("t{}:{}", t.len(), t.to_lowercase())),
+        Val::Text(t) => {
+            // 全角・半角だけの違いも同じ値
+            let t = crate::collate::fold(t).unwrap_or_else(|| t.to_lowercase());
+            out.push_str(&format!("t{}:{t}", t.len()));
+        }
         Val::Bool(b) => out.push_str(if *b { "b1" } else { "b0" }),
         Val::Err(e) => out.push_str(e.text()),
         Val::Array(_) | Val::Lambda(_) => {}
@@ -698,18 +713,9 @@ pub(super) fn sequence(args: &[Expr], cx: &Context<'_>) -> Val {
 }
 
 /// `TAKE`・`DROP` の範囲（負なら後ろから）。
-fn part(
-    args: &[Expr],
-    i: usize,
-    len: usize,
-    take: bool,
-    cx: &Context<'_>,
-) -> Result<Vec<usize>, Error> {
-    if missing(args, i) {
-        return Ok((0..len).collect());
-    }
-    let k = num(&eval(&args[i], cx), cx.sys)?.trunc();
-    let m = (k.abs().min(len as f64)) as usize;
+fn part(v: &Val, len: u64, take: bool, cx: &Context<'_>) -> Result<std::ops::Range<u64>, Error> {
+    let k = num(v, cx.sys)?.trunc();
+    let m = (k.abs().min(len as f64)) as u64;
     let r = match (take, k >= 0.0) {
         (true, true) => 0..m,
         (true, false) => len - m..len,
@@ -719,7 +725,7 @@ fn part(
     if r.is_empty() {
         return Err(Error::Calc);
     }
-    Ok(r.collect())
+    Ok(r)
 }
 
 fn sub(a: &Array, rows: &[usize], cols: &[usize]) -> Val {
@@ -730,21 +736,57 @@ fn sub(a: &Array, rows: &[usize], cols: &[usize]) -> Val {
     array(rows.len(), cols.len(), data)
 }
 
-fn take_drop(args: &[Expr], cx: &Context<'_>, take: bool) -> Val {
-    let go = || -> R {
-        let a = matrix(&args[0], cx)?;
-        let r = part(args, 1, a.rows, take, cx)?;
-        let c = part(args, 2, a.cols, take, cx)?;
-        Ok(sub(&a, &r, &c))
+/// 範囲から取り出したものは参照のまま返す（`SUMIF(TAKE(…),…)` などに渡せる）。
+fn take_drop(args: &[Expr], cx: &Context<'_>, take: bool) -> Raw {
+    // 省いた行数・列数は「すべて」
+    let all = Val::Num(if take { f64::MAX } else { 0.0 });
+    let count = |i: usize| {
+        if missing(args, i) {
+            all.clone()
+        } else {
+            eval(&args[i], cx)
+        }
     };
-    done(go())
+    let from = resolve(&args[0], cx);
+    let counts = [count(1), count(2)];
+    if let Raw::R(sheet, a) = from {
+        // 列全体・行全体の参照は、Excel の行・列の数まであるものとして後ろから数える
+        let rows = a.r1.min(a.r0.max(1_048_575)) - a.r0 + 1;
+        let cols = u64::from(a.c1.min(crate::MAX_COL.max(a.c0)) - a.c0) + 1;
+        return super::refs::each(&counts, cx, &|v| {
+            let (r, c) = (part(&v[0], rows, take, cx)?, part(&v[1], cols, take, cx)?);
+            let mut p =
+                super::refs::part(&a, (r.start, r.end - 1), (c.start as u32, c.end as u32 - 1));
+            if r.end == rows {
+                p.r1 = a.r1;
+            }
+            if c.end == cols {
+                p.c1 = a.c1;
+            }
+            Ok((sheet, p))
+        });
+    }
+    let go = || -> R {
+        let a = to_matrix(from.val(cx))?;
+        let list = |r: std::ops::Range<u64>| r.map(|i| i as usize).collect::<Vec<_>>();
+        // 行数・列数が配列なら、それぞれの始めの値
+        Ok(lift(&counts, &|v| {
+            let go = || -> R {
+                let r = part(&v[0], a.rows as u64, take, cx)?;
+                let c = part(&v[1], a.cols as u64, take, cx)?;
+                Ok(sub(&a, &list(r), &list(c)))
+            };
+            done(go())
+        }))
+    };
+    Raw::V(done(go()))
 }
 
-pub(super) fn take(args: &[Expr], cx: &Context<'_>) -> Val {
+pub(super) fn take(args: &[Expr], cx: &Context<'_>) -> Raw {
     take_drop(args, cx, true)
 }
 
-pub(super) fn drop(args: &[Expr], cx: &Context<'_>) -> Val {
+pub(super) fn drop(args: &[Expr], cx: &Context<'_>) -> Raw {
     take_drop(args, cx, false)
 }
 

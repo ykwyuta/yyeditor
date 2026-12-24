@@ -331,7 +331,10 @@ fn text_functions() {
         g.eval("=TEXTSPLIT(\"a b-c\",{\" \",\"-\"})"),
         arr(1, 3, vec![t("a"), t("b"), t("c")])
     );
-    assert_eq!(g.eval("=TEXTSPLIT(\"abc\",\",\")"), t("abc"));
+    assert_eq!(
+        g.eval("=TEXTSPLIT(\"abc\",\",\")"),
+        arr(1, 1, vec![t("abc")])
+    );
     assert_eq!(g.eval("=\"a\"&#N/A"), Val::Err(Error::NA));
 }
 

@@ -463,10 +463,16 @@ fn pivot(args: &[Expr], cx: &Context<'_>, at: &Places) -> R<Val> {
         Some(h @ 0..=3) => h,
         Some(_) => return Err(Error::Value),
         None => {
-            let auto = height > 1
-                && matches!(values.get(0, 0), Val::Text(_))
-                && matches!(values.get(1, 0), Val::Num(_));
-            i64::from(auto)
+            // 始めが文字列で、ほかに文字列がなければ見出し。文字列と混ざっていれば Excel は決められない
+            let is_text = |r: usize| matches!(values.get(r, 0), Val::Text(_));
+            let texts = (1..height).filter(|r| is_text(*r)).count();
+            if !is_text(0) || texts + 1 == height {
+                0
+            } else if texts == 0 {
+                1
+            } else {
+                return Err(Error::Value);
+            }
         }
     };
     let skip = usize::from(headers % 2 == 1);

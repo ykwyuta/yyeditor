@@ -336,7 +336,7 @@ impl LibFn {
         if matches!(self.def().kind, Kind::Ref(..)) {
             return self.resolve(args, cx).val(cx);
         }
-        // `N`・`T` は参照の配列（`OFFSET(A1,{0;1;2},0)`）も 1 つずつ読む
+        // `N`・`T` は範囲の始めのセルだけを読む（参照の配列 `OFFSET(A1,{0;1;2},0)` も 1 つずつ）
         let vals: Vec<Val> = if self.single_cells() {
             args.iter()
                 .map(|a| match resolve(a, cx) {
@@ -346,7 +346,10 @@ impl LibFn {
                 .collect()
         } else if matches!(self.name(), "N" | "T") {
             args.iter()
-                .map(|a| resolve(a, cx).firsts(cx).val(cx))
+                .map(|a| match resolve(a, cx) {
+                    RawVal::R(s, r) => cx.grid.get(s, r.r0, r.c0),
+                    r => r.firsts(cx).val(cx),
+                })
                 .collect()
         } else {
             args.iter().map(|a| eval(a, cx)).collect()
@@ -404,6 +407,18 @@ pub(crate) fn lift(vals: &[Val], f: &dyn Fn(&[Val]) -> Val) -> Val {
     Val::Array(Arc::new(Array::new(rows, cols, data)))
 }
 
+/// 引数のエラーをそのまま返す。2 セル以上の範囲を渡した印（[`FuncId::single_cells`]）の `#VALUE!` だけは、
+/// 先に調べるほかの引数の誤りがあれば、そちらのエラーにするので残す。
+fn own_errors(v: &[Val]) -> Result<(), Error> {
+    match v
+        .iter()
+        .find(|x| matches!(x, Val::Err(e) if *e != Error::Value))
+    {
+        Some(Val::Err(e)) => Err(*e),
+        _ => Ok(()),
+    }
+}
+
 /// `i` 番目の引数の数値。
 fn n(v: &[Val], i: usize, cx: &Context<'_>) -> Result<f64, Error> {
     num(v.get(i).unwrap_or(&Val::Empty), cx.sys)
@@ -423,12 +438,10 @@ fn s(v: &[Val], i: usize) -> Result<String, Error> {
     crate::eval::text(v.get(i).unwrap_or(&Val::Empty).cell())
 }
 
-fn array(rows: usize, cols: usize, mut data: Vec<Val>) -> Val {
+/// 配列の結果。1 行 1 列でも配列のまま返す（`TYPE` が 64 になるなど、1 つの値とは扱いが違う）。
+fn array(rows: usize, cols: usize, data: Vec<Val>) -> Val {
     if rows == 0 || cols == 0 {
         return Val::Err(Error::Calc);
-    }
-    if data.len() == 1 {
-        return data.pop().unwrap_or_default();
     }
     Val::Array(Arc::new(Array::new(rows, cols, data)))
 }

@@ -3,7 +3,7 @@
 use super::text::{bytes, checked, count, lower, position, width};
 use super::{done, n, n_or, s};
 use crate::eval::{Context, eval, number_text};
-use crate::func::{opt_num, round_to};
+use crate::func::round_to;
 use crate::parse::{Expr, Rounding};
 use crate::{Error, Val};
 
@@ -284,44 +284,46 @@ pub(super) fn arabic(v: &[Val], _: &Context<'_>) -> R {
 
 /// `ARRAYTOTEXT(配列, [形式])`: 0 は `, ` で並べ、1 は配列の書き方にする。
 pub(super) fn arraytotext(args: &[Expr], cx: &Context<'_>) -> Val {
-    let go = || -> R {
-        let v = eval(&args[0], cx);
-        if let Val::Err(e) = v {
-            return Err(e);
-        }
-        let strict = match opt_num(args, 1, 0.0, cx)?.trunc() {
-            0.0 => false,
-            1.0 => true,
-            _ => return Err(Error::Value),
-        };
-        let m = super::to_matrix(v)?;
-        let mut out = String::from(if strict { "{" } else { "" });
-        for (i, v) in m.data.iter().enumerate() {
-            if i > 0 {
-                out.push_str(match (strict, i % m.cols) {
-                    (false, _) => ", ",
-                    (true, 0) => ";",
-                    (true, _) => ",",
-                });
-            }
-            match v {
-                Val::Err(e) => out.push_str(e.text()),
-                Val::Num(x) => out.push_str(&number_text(*x, 20)),
-                Val::Text(t) if strict => {
-                    out.push('"');
-                    out.push_str(&t.replace('"', "\"\""));
-                    out.push('"');
-                }
-                v => out.push_str(&crate::eval::text(v.cell())?),
-            }
-            if out.len() > 4 * crate::func::MAX_TEXT {
-                return Err(Error::Value);
-            }
-        }
-        if strict {
-            out.push('}');
-        }
-        checked(out)
+    let v = eval(&args[0], cx);
+    if let Val::Err(e) = v {
+        return Val::Err(e);
+    }
+    let m = match super::to_matrix(v) {
+        Ok(m) => m,
+        Err(e) => return Val::Err(e),
     };
-    done(go())
+    let format = args.get(1).map_or(Val::Empty, |e| eval(e, cx));
+    super::lift(&[format], &|f| {
+        done(super::text::strict(&f[0], cx).and_then(|s| array_text(&m, s)))
+    })
+}
+
+fn array_text(m: &crate::Array, strict: bool) -> R {
+    let mut out = String::from(if strict { "{" } else { "" });
+    for (i, v) in m.data.iter().enumerate() {
+        if i > 0 {
+            out.push_str(match (strict, i % m.cols) {
+                (false, _) => ", ",
+                (true, 0) => ";",
+                (true, _) => ",",
+            });
+        }
+        match v {
+            Val::Err(e) => out.push_str(e.text()),
+            Val::Num(x) => out.push_str(&number_text(*x, 20)),
+            Val::Text(t) if strict => {
+                out.push('"');
+                out.push_str(&t.replace('"', "\"\""));
+                out.push('"');
+            }
+            v => out.push_str(&crate::eval::text(v.cell())?),
+        }
+        if out.len() > 4 * crate::func::MAX_TEXT {
+            return Err(Error::Value);
+        }
+    }
+    if strict {
+        out.push('}');
+    }
+    checked(out)
 }

@@ -3134,6 +3134,8 @@ fn recalc_in_background() {
     let secs = started.elapsed().as_secs_f64();
     if secs >= 0.5 {
         set_status(&format!("再計算しました（{secs:.1} 秒）"));
+    } else {
+        set_status("");
     }
 }
 

@@ -923,27 +923,36 @@ pub(super) fn t_test(args: &[Expr], cx: &Context<'_>) -> Val {
 }
 
 pub(super) fn z_test(args: &[Expr], cx: &Context<'_>) -> Val {
-    let go = || {
-        let v = numbers(&args[..1], cx)?;
-        let x = num(&eval(&args[1], cx), cx.sys)?;
-        if v.is_empty() {
-            return Err(Error::NA);
-        }
-        let k = v.len() as f64;
-        let m = v.iter().sum::<f64>() / k;
-        let s = if args.len() > 2 {
-            let s = opt_num(args, 2, 0.0, cx)?;
-            need(s > 0.0)?;
-            s
-        } else {
-            mean_var(&v)?.1.sqrt()
-        };
-        if s == 0.0 {
-            return Err(Error::Div0);
-        }
-        out(normal(-(m - x) / (s / k.sqrt())))
+    let v = match numbers(&args[..1], cx) {
+        Ok(v) => v,
+        Err(e) => return Val::Err(e),
     };
-    done(go())
+    let rest: Vec<Val> = args[1..].iter().map(|e| eval(e, cx)).collect();
+    let given = args.len() > 2;
+    super::lift(&rest, &|p| {
+        let go = || {
+            let x = num(&p[0], cx.sys)?;
+            if v.is_empty() {
+                return Err(Error::NA);
+            }
+            let k = v.len() as f64;
+            let sigma = if given { num(&p[1], cx.sys)? } else { 0.0 };
+            // 標準偏差を渡しても、値が 1 つなら #DIV/0!
+            let own = mean_var(&v)?.1.sqrt();
+            let m = v.iter().sum::<f64>() / k;
+            let s = if given {
+                need(sigma > 0.0)?;
+                sigma
+            } else {
+                own
+            };
+            if s == 0.0 {
+                return Err(Error::Div0);
+            }
+            out(normal(-(m - x) / (s / k.sqrt())))
+        };
+        done(go())
+    })
 }
 
 pub(super) fn prob(args: &[Expr], cx: &Context<'_>) -> Val {

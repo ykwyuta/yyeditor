@@ -111,6 +111,8 @@ pub struct Sheet {
     /// 行の高さ（既定の行の高さの何倍か。キーは絞り込み・並べ替えをしないときの格子の行。書いていない
     /// 行は 1）
     pub row_heights: Arc<BTreeMap<u64, f32>>,
+    /// ふりがな
+    pub rubies: Arc<crate::ruby::Rubies>,
     /// 固定する行・列の数
     pub frozen: (u32, u32),
     /// 絞り込み・並べ替え
@@ -975,16 +977,23 @@ impl Sheet {
         map: impl Fn(u64, u32) -> (u64, u32),
         keep: impl Fn(u64, u32) -> bool,
     ) {
-        if self.cells.is_empty() {
-            return;
+        fn go<V: Clone>(
+            all: &mut Arc<BTreeMap<(u64, u32), V>>,
+            map: impl Fn(u64, u32) -> (u64, u32),
+            keep: impl Fn(u64, u32) -> bool,
+        ) {
+            if all.is_empty() {
+                return;
+            }
+            let moved = std::mem::take(Arc::make_mut(all))
+                .into_iter()
+                .filter(|((r, c), _)| keep(*r, *c))
+                .map(|((r, c), v)| (map(r, c), v))
+                .collect();
+            *all = Arc::new(moved);
         }
-        let cells = std::mem::take(Arc::make_mut(&mut self.cells));
-        let moved = cells
-            .into_iter()
-            .filter(|((r, c), _)| keep(*r, *c))
-            .map(|((r, c), v)| (map(r, c), v))
-            .collect();
-        self.cells = Arc::new(moved);
+        go(&mut self.cells, &map, &keep);
+        go(&mut self.rubies, &map, &keep);
     }
 }
 

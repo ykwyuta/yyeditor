@@ -169,6 +169,10 @@ pub(super) fn weekday_(v: &[Val], cx: &Context<'_>) -> R {
 }
 
 fn iso_week(serial: f64, sys: DateSystem) -> Result<f64, Error> {
+    // 1900 年 1 月 1 日まで（Excel では日曜）は前の年の最後の週
+    if sys == DateSystem::D1900 && serial < 2.0 {
+        return Ok(52.0);
+    }
     // その週の木曜の年の何週目か
     let w = (dow(serial, sys)? + 6) % 7;
     let thursday = serial - f64::from(w) + 3.0;
@@ -182,6 +186,7 @@ pub(super) fn isoweeknum(v: &[Val], cx: &Context<'_>) -> R {
 }
 
 pub(super) fn weeknum(v: &[Val], cx: &Context<'_>) -> R {
+    super::own_errors(v)?;
     let d = day(v, 0, cx)?;
     // 週の始まりの曜日（0 = 日曜）
     let start = match n_or(v, 1, 1.0, cx)?.trunc() as i64 {
@@ -199,12 +204,13 @@ pub(super) fn weeknum(v: &[Val], cx: &Context<'_>) -> R {
     ))
 }
 
-fn last_day(y: i32, m: u32) -> u32 {
+pub(super) fn last_day(y: i32, m: u32) -> u32 {
     (28..=31).rev().find(|d| valid_date(y, m, *d)).unwrap_or(28)
 }
 
 /// `months` か月後の年・月。
 fn add_months(v: &[Val], cx: &Context<'_>) -> Result<(i32, u32, u32), Error> {
+    super::own_errors(v)?;
     let (y, m, d) = ymd(day(v, 0, cx)?, cx.sys)?;
     let k = n(v, 1, cx)?.trunc();
     if k.abs() > 120_000.0 {
@@ -399,11 +405,12 @@ pub(super) fn year_fraction(a: f64, b: f64, basis: u8, sys: DateSystem) -> Resul
 }
 
 pub(super) fn yearfrac(v: &[Val], cx: &Context<'_>) -> R {
-    let (a, b) = (day(v, 0, cx)?, day(v, 1, cx)?);
+    super::own_errors(v)?;
     let basis = n_or(v, 2, 0.0, cx)?.trunc();
     if !(0.0..=4.0).contains(&basis) {
         return Err(Error::Num);
     }
+    let (a, b) = (day(v, 0, cx)?, day(v, 1, cx)?);
     year_fraction(a.min(b), a.max(b), basis as u8, cx.sys).map(Val::Num)
 }
 

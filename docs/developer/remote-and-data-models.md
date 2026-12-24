@@ -39,8 +39,12 @@ Excelのファイルの中だけの書き方（`_xlfn.`、配列の式、日本�
 外部への接続やほかのプログラムの実行が要る関数（`WEBSERVICE`・`CUBE…`・`RTD`など）は表の`Outside`で、接続せず計算もしません。
 `evaluable`が偽を返すので、`.xlsx`にあった値は`Kept`のまま残ります。`ISFORMULA`・`SHEET`・`CELL`などは`Grid`の
 `sheet_name`・`book_path`・`look`でブックを調べ、位置だけを見る引数（`looks_only`）は計算の依存に数えません。
-[ets](../../crates/yy-formula/src/ext/ets.rs)の始めの値・更新式・信頼区間はExcelの答えから確かめたものですが、平滑化の係数の選び方と
-季節の自動検出は近似です。文字列の順は[collate](../../crates/yy-formula/src/collate.rs)がExcelの日本語の並びに合わせます（漢字は文字コード順）。
+[ets](../../crates/yy-formula/src/ext/ets.rs)の始めの値・更新式・信頼区間はExcelの答えから確かめたものですが、平滑化の係数は
+Excelと同じく候補の中から選びます（10点を超えるデータは始めの6割で学び、残り4割の予測の誤差も加える）。季節の自動検出だけは
+周期図と自己相関による近似です。文字列の順は[collate](../../crates/yy-formula/src/collate.rs)がExcelの日本語の並びに合わせます（漢字は
+`yy-encoding`のcp932の表から求めたJISの順）。画面の並べ替えも同じ順で、等しいものは文字コードで比べます。
+名前を使う式を`.xlsx`に書くときは、Excelと同じく、名前が1つのセル・定数でなければ配列の式にします（しないとExcelが`@`を付ける）。
+[ruby](../../crates/yy-sheet/src/ruby.rs)は`.xlsx`のふりがなで、セルの文字が変わらない間だけ使い、`.xlsx`・`.yys`に保存します。
 [chart](../../crates/yy-sheet/src/chart/mod.rs)は参照だけを持つグラフのモデル、
 [chart/layout](../../crates/yy-sheet/src/chart/layout.rs)は描く図形を求める計算で、描画は`yy-ui-win`の`grid`が行います。
 読んだグラフは元のXMLも持ち、書き戻すときは参照だけを置き換えます。

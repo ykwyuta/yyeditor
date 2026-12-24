@@ -724,7 +724,7 @@ impl Grid for BookGrid<'_> {
         // 1 つの値の配列の式も `A1#` で参照できる
         self.spills[sheet].get(&(row, col)).copied().or_else(|| {
             let f = self.book.sheets[sheet].formulas.cells.get(&(row, col))?;
-            yy_formula::needs_array(&f.expr, &|_| false).then_some((1, 1))
+            yy_formula::needs_array(&f.expr, &|_| None).then_some((1, 1))
         })
     }
 
@@ -780,6 +780,11 @@ impl Grid for BookGrid<'_> {
         let ix = self.exact_index_uncached(sheet, col, rows.clone())?;
         self.memo.borrow_mut().index = Some(((sheet, col, rows), ix.clone()));
         Some(ix)
+    }
+
+    fn phonetic(&self, sheet: usize, row: u64, col: u32, text: &str) -> Option<String> {
+        let ruby = self.book.sheets.get(sheet)?.rubies.get(&(row, col))?;
+        (*ruby.text == *text).then(|| ruby.reading())
     }
 
     fn name(&self, sheet: usize, name: &str) -> Option<Arc<Expr>> {

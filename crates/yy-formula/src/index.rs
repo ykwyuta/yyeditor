@@ -129,6 +129,8 @@ pub struct ExactIndex {
     keys: FxMap<Key, u32>,
     /// 番号 → （最初, 最後）
     pos: Vec<(u32, u32)>,
+    /// 半角カナ・全角英数字などを含む文字列の、幅の違いをなくしたもの → （最初, 最後）
+    folded: FxMap<Box<str>, (u32, u32)>,
 }
 
 impl ExactIndex {
@@ -149,24 +151,51 @@ impl ExactIndex {
                 pos[code].1 = i;
             }
         });
+        let mut folded: FxMap<Box<str>, (u32, u32)> = FxMap::default();
+        for (key, &code) in &codes.keys {
+            if let Key::Text(s) = key
+                && let Some(s) = crate::collate::fold(s)
+            {
+                let at = pos[code as usize];
+                let e = folded.entry(s.into()).or_insert(at);
+                *e = (e.0.min(at.0), e.1.max(at.1));
+            }
+        }
         ExactIndex {
             keys: codes.keys,
             pos,
+            folded,
         }
     }
 
-    /// 位置（`last` なら最後の位置）。
-    pub fn find(&self, key: Cell<'_>, last: bool) -> Option<usize> {
-        self.keys.get(&Key::exact(key)).map(|&c| {
-            let (f, l) = self.pos[c as usize];
-            (if last { l } else { f }) as usize
-        })
+    /// 位置（`last` なら最後の位置。`loose` なら文字列の全角・半角を区別しない）。
+    pub fn find(&self, key: Cell<'_>, last: bool, loose: bool) -> Option<usize> {
+        let key = match key {
+            Cell::Text(s) if loose => match crate::collate::fold(s) {
+                Some(s) => Key::Text(s.into()),
+                None => Key::exact(key),
+            },
+            key => Key::exact(key),
+        };
+        let hit = self.keys.get(&key).map(|&c| self.pos[c as usize]);
+        let other = match &key {
+            Key::Text(s) if loose => self.folded.get(&**s).copied(),
+            _ => None,
+        };
+        let pick = |(f, l): (u32, u32)| if last { l } else { f };
+        match (hit.map(pick), other.map(pick)) {
+            (Some(a), Some(b)) => Some(if last { a.max(b) } else { a.min(b) }),
+            (a, b) => a.or(b),
+        }
+        .map(|i| i as usize)
     }
 
     /// おおよそのメモリの大きさ（バイト）。
     pub fn heap_bytes(&self) -> usize {
         self.keys.capacity() * 40
             + self.pos.capacity() * 8
+            + self.folded.capacity() * 32
+            + self.folded.keys().map(|k| k.len()).sum::<usize>()
             + self
                 .keys
                 .keys()

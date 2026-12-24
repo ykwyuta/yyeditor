@@ -112,7 +112,7 @@ pub(super) static TABLE: &[Def] = &[
     f(
         "AMORDEGRC",
         Old,
-        Each(bond::amordegrc),
+        EachErr(bond::amordegrc),
         &[
             "取得価額",
             "購入日",
@@ -128,7 +128,7 @@ pub(super) static TABLE: &[Def] = &[
     f(
         "AMORLINC",
         Old,
-        Each(bond::amorlinc),
+        EachErr(bond::amorlinc),
         &[
             "取得価額",
             "購入日",
@@ -736,7 +736,7 @@ pub(super) static TABLE: &[Def] = &[
     f(
         "COUPDAYBS",
         Old,
-        Each(bond::coupdaybs),
+        EachErr(bond::coupdaybs),
         &["受渡日", "満期日", "頻度", "[基準]"],
         None,
         "前の利払日から受渡日までの日数を返します。",
@@ -744,7 +744,7 @@ pub(super) static TABLE: &[Def] = &[
     f(
         "COUPDAYS",
         Old,
-        Each(bond::coupdays),
+        EachErr(bond::coupdays),
         &["受渡日", "満期日", "頻度", "[基準]"],
         None,
         "受渡日を含む利払期間の日数を返します。",
@@ -752,7 +752,7 @@ pub(super) static TABLE: &[Def] = &[
     f(
         "COUPDAYSNC",
         Old,
-        Each(bond::coupdaysnc),
+        EachErr(bond::coupdaysnc),
         &["受渡日", "満期日", "頻度", "[基準]"],
         None,
         "受渡日から次の利払日までの日数を返します。",
@@ -760,7 +760,7 @@ pub(super) static TABLE: &[Def] = &[
     f(
         "COUPNCD",
         Old,
-        Each(bond::coupncd),
+        EachErr(bond::coupncd),
         &["受渡日", "満期日", "頻度", "[基準]"],
         None,
         "受渡日の次の利払日を返します。",
@@ -768,7 +768,7 @@ pub(super) static TABLE: &[Def] = &[
     f(
         "COUPNUM",
         Old,
-        Each(bond::coupnum),
+        EachErr(bond::coupnum),
         &["受渡日", "満期日", "頻度", "[基準]"],
         None,
         "受渡日から満期までの利払いの回数を返します。",
@@ -776,7 +776,7 @@ pub(super) static TABLE: &[Def] = &[
     f(
         "COUPPCD",
         Old,
-        Each(bond::couppcd),
+        EachErr(bond::couppcd),
         &["受渡日", "満期日", "頻度", "[基準]"],
         None,
         "受渡日の前の利払日を返します。",
@@ -1134,7 +1134,7 @@ pub(super) static TABLE: &[Def] = &[
     f(
         "DROP",
         Xlfn,
-        Raw(lookup::drop, &[R, S]),
+        Ref(lookup::drop, &[A, S]),
         &["配列", "行数", "[列数]"],
         None,
         "配列の先頭（負なら末尾）から行・列を除きます。",
@@ -1198,7 +1198,7 @@ pub(super) static TABLE: &[Def] = &[
     f(
         "EDATE",
         Old,
-        Each(date::edate),
+        EachErr(date::edate),
         &["開始日", "月"],
         None,
         "指定した月数だけ前後の日付を返します。",
@@ -1222,7 +1222,7 @@ pub(super) static TABLE: &[Def] = &[
     f(
         "EOMONTH",
         Old,
-        Each(date::eomonth),
+        EachErr(date::eomonth),
         &["開始日", "月"],
         None,
         "指定した月数だけ前後の月の末日を返します。",
@@ -2933,7 +2933,7 @@ pub(super) static TABLE: &[Def] = &[
         Raw(probe::phonetic, &[R]),
         &["参照"],
         None,
-        "ふりがなを返します（ふりがなは保存しないので、ひらがなはカタカナに、ほかの字はそのまま）。",
+        "ふりがなを返します（`.xlsx` から読んだふりがな。なければ、ひらがなはカタカナに、ほかの字はそのまま）。",
     ),
     f(
         "PIVOTBY",
@@ -3379,7 +3379,7 @@ pub(super) static TABLE: &[Def] = &[
     f(
         "SINGLE",
         Xlfn,
-        Raw(lambda::single_value, &[R]),
+        Ref(lambda::single_value, &[A]),
         &["値"],
         None,
         "式のあるセルと同じ行・列の 1 つの値（配列なら始めの値）を返します（@ と同じです）。",
@@ -3624,7 +3624,7 @@ pub(super) static TABLE: &[Def] = &[
     f(
         "SWITCH",
         Xlfn,
-        Raw(info::switch, &[S, O]),
+        Ref(info::switch, &[S, O]),
         &["式", "値1", "結果1", "[値2か既定]", "[結果2]"],
         Some((3, 2)),
         "式と同じ値の結果を返します（どれとも違えば既定。既定がなければ #N/A）。",
@@ -3696,7 +3696,7 @@ pub(super) static TABLE: &[Def] = &[
     f(
         "TAKE",
         Xlfn,
-        Raw(lookup::take, &[R, S]),
+        Ref(lookup::take, &[A, S]),
         &["配列", "行数", "[列数]"],
         None,
         "配列の先頭（負なら末尾）から行・列を取り出します。",
@@ -4062,7 +4062,7 @@ pub(super) static TABLE: &[Def] = &[
     f(
         "WEEKNUM",
         Old,
-        Each(date::weeknum),
+        EachErr(date::weeknum),
         &["日付", "[週の基準]"],
         None,
         "その年の何週目かを返します（週の基準 1 = 日曜から、2 = 月曜から、21 = ISO 8601）。",
@@ -4158,7 +4158,7 @@ pub(super) static TABLE: &[Def] = &[
     f(
         "YEARFRAC",
         Old,
-        Each(date::yearfrac),
+        EachErr(date::yearfrac),
         &["開始日", "終了日", "[基準]"],
         None,
         "2 つの日付の間が 1 年の何倍かを返します。",

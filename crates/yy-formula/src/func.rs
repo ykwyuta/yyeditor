@@ -8,7 +8,7 @@ use crate::eval::{
     Arg, Context, MAX_ARRAY, Raw, arg, compare, eval, map, num, num_cmp, resolve, text, zip,
 };
 use crate::parse::{Area, Expr, Func, Rounding};
-use crate::{Array, Cell, Error, Val, eq_text, wildcard_match};
+use crate::{Array, Cell, Error, Val, collate::same_text, eq_text, wildcard_match};
 
 pub(crate) fn call(f: &Func, args: &[Expr], cx: &Context<'_>) -> Val {
     match f {
@@ -18,7 +18,7 @@ pub(crate) fn call(f: &Func, args: &[Expr], cx: &Context<'_>) -> Val {
         Func::Count => count(args, cx),
         Func::Sumifs => ifs(args, cx, Agg::Sum),
         Func::Countifs => ifs(args, cx, Agg::Count),
-        Func::Xlookup => xlookup(args, cx),
+        Func::Xlookup => xlookup(args, cx).val(cx),
         Func::Concat => concat(args, cx),
         Func::Textjoin => textjoin(args, cx),
         Func::Textsplit => textsplit(args, cx),
@@ -29,7 +29,7 @@ pub(crate) fn call(f: &Func, args: &[Expr], cx: &Context<'_>) -> Val {
         Func::Percentile { inc, .. } => percentile(args, cx, *inc),
         Func::Round(mode) => round(args, cx, *mode),
         Func::If => if_(args, cx).val(cx),
-        Func::Ifs => ifs_(args, cx),
+        Func::Ifs => ifs_(args, cx).val(cx),
         Func::AndOr(all) => and_or(args, cx, *all),
         Func::Row => row(args, cx),
         Func::Iferror => iferror(args, cx),
@@ -52,6 +52,186 @@ pub(crate) fn call(f: &Func, args: &[Expr], cx: &Context<'_>) -> Val {
         | Func::Invoke
         | Func::Unknown(_) => Val::Err(Error::Name),
     }
+}
+
+/// 引数の受け取り方。
+#[derive(Clone, Copy, PartialEq)]
+enum Take {
+    /// 値でも範囲でもよい
+    Any,
+    /// 範囲だけ（`COUNTIF` の範囲など）
+    Area,
+    /// 参照の配列（`OFFSET(A1,{0;1;2},0)`）なら、それぞれの左上のセル（`MAX` など）
+    Firsts,
+}
+
+fn take(name: &str, i: usize) -> Take {
+    let area = match name {
+        "COUNTIF" | "COUNTBLANK" | "ROW" | "COLUMN" | "AREAS" | "FORMULATEXT" | "ISFORMULA"
+        | "OFFSET" | "PHONETIC" => i == 0,
+        "RANK" | "RANK.EQ" | "RANK.AVG" | "CELL" => i == 1,
+        "SUBTOTAL" => i > 0,
+        "COUNTIFS" => i % 2 == 0,
+        "SUMIFS" | "AVERAGEIFS" | "MAXIFS" | "MINIFS" => i == 0 || i % 2 == 1,
+        "SUMIF" | "AVERAGEIF" | "DAVERAGE" | "DCOUNT" | "DCOUNTA" | "DGET" | "DMAX" | "DMIN"
+        | "DPRODUCT" | "DSTDEV" | "DSTDEVP" | "DSUM" | "DVAR" | "DVARP" => i == 0 || i == 2,
+        "MAX" | "MIN" | "AVERAGE" | "PRODUCT" | "STDEV" | "STDEV.S" | "STDEV.P" | "STDEVP"
+        | "VAR" | "VAR.S" | "VAR.P" | "VARP" | "SUMSQ" | "GEOMEAN" | "HARMEAN" | "DEVSQ"
+        | "AVEDEV" | "MAXA" | "MINA" | "AVERAGEA" | "STDEVA" | "STDEVPA" | "VARA" | "VARPA"
+        | "NPV" | "FREQUENCY" => return Take::Firsts,
+        _ => false,
+    };
+    if area { Take::Area } else { Take::Any }
+}
+
+/// 引数を計算してみないと受け取れるか分からない呼び出しを計算する（ほかの呼び出しは `None`）。
+///
+/// 範囲だけを受け取る引数が、計算した配列・値なら `#VALUE!`（配列なら同じ形の）、参照の配列なら 1 つずつ計算する。
+/// 計算した引数は名前に付けて渡すので、2 度は計算しない。
+pub(crate) fn with_references(f: &Func, args: &[Expr], cx: &Context<'_>) -> Option<Raw> {
+    use crate::eval::{Bound, Scope};
+    let plain = |e: &Expr| match e {
+        Expr::Ref(_) | Expr::Table(_) | Expr::Missing | Expr::Num(_) | Expr::Text(_) => true,
+        // すでに計算したもの
+        Expr::Name(n) => n.starts_with('\u{2}'),
+        _ => false,
+    };
+    // ほとんどの呼び出しは、引数の形だけで分かる
+    if args.iter().all(plain) {
+        return None;
+    }
+    let name = f.name();
+    let mut scope = cx.scope.cloned();
+    let mut out: Vec<Expr> = Vec::new();
+    let mut many: Vec<(usize, Block)> = Vec::new();
+    for (i, e) in args.iter().enumerate() {
+        let how = take(name, i);
+        // 参照の配列は、参照を作る関数か名前からだけできる
+        let maker = match e {
+            Expr::Name(_) => true,
+            Expr::Call(f, _) => matches!(f.name(), "OFFSET" | "INDIRECT" | "TAKE" | "DROP"),
+            _ => false,
+        };
+        if plain(e) || how == Take::Any || how == Take::Firsts && !maker {
+            continue;
+        }
+        let v = match resolve(e, cx) {
+            Raw::V(Val::Array(a)) if how == Take::Area => {
+                let data = vec![Val::Err(Error::Value); a.data.len()];
+                return Some(Raw::V(Val::Array(Arc::new(Array::new(
+                    a.rows, a.cols, data,
+                )))));
+            }
+            Raw::V(v) if how == Take::Area && !matches!(v, Val::Err(_)) => {
+                return Some(Raw::err(Error::Value));
+            }
+            // 3 次元の参照・参照の和は `over_sheets` が扱う
+            Raw::Span(..) | Raw::Areas(_) => continue,
+            v if how == Take::Firsts => v.firsts(cx),
+            Raw::Many(rows, cols, list) if !matches!(name, "SUBTOTAL" | "OFFSET" | "CELL") => {
+                many.push((i, (rows, cols, list)));
+                continue;
+            }
+            v => v,
+        };
+        if out.is_empty() {
+            out = args.to_vec();
+        }
+        let n: Arc<str> = Arc::from(format!("\u{2}{i}"));
+        scope = Scope::push(scope.as_ref(), n.clone(), Bound::Raw(v));
+        if scope.is_none() {
+            return Some(Raw::err(Error::Num));
+        }
+        out[i] = Expr::Name(n);
+    }
+    if out.is_empty() && many.is_empty() {
+        return None;
+    }
+    let cx = Context {
+        scope: scope.as_ref(),
+        ..*cx
+    };
+    let args = if out.is_empty() { args } else { &out };
+    Some(if many.is_empty() {
+        resolve(&Expr::Call(f.clone(), args.to_vec()), &cx)
+    } else {
+        Raw::V(each_area(f, args, many, &cx))
+    })
+}
+
+/// 参照の配列（行・列の数と、それぞれの範囲）。
+type Block = (usize, usize, crate::eval::Areas);
+
+/// 参照の配列 `many`（引数の位置と中身）の範囲を 1 つずつ渡して計算する。
+fn each_area(f: &Func, args: &[Expr], many: Vec<(usize, Block)>, cx: &Context<'_>) -> Val {
+    use crate::eval::{Bound, Scope};
+    let mut args = args.to_vec();
+    let mut names: Vec<Arc<str>> = Vec::new();
+    for (i, _) in &many {
+        let name: Arc<str> = Arc::from(format!("\u{2}m{i}"));
+        args[*i] = Expr::Name(name.clone());
+        names.push(name);
+    }
+    let call = Expr::Call(f.clone(), args);
+    let pick = |r: usize, c: usize, rows: usize, cols: usize| {
+        let (r, c) = (if rows == 1 { 0 } else { r }, if cols == 1 { 0 } else { c });
+        (r < rows && c < cols).then_some(r * cols + c)
+    };
+    // `ROW` などは範囲の始めのセルだけ
+    let first = matches!(f.name(), "ROW" | "COLUMN" | "FORMULATEXT" | "ISFORMULA");
+    let one = |r: usize, c: usize| {
+        let mut scope = cx.scope.cloned();
+        for ((_, (rows, cols, list)), name) in many.iter().zip(&names) {
+            let v = match pick(r, c, *rows, *cols).map(|i| list[i]) {
+                Some(Ok((s, a))) => Raw::R(s, a),
+                Some(Err(e)) => return Val::Err(e),
+                None => return Val::Err(Error::NA),
+            };
+            scope = Scope::push(scope.as_ref(), name.clone(), Bound::Raw(v));
+        }
+        let v = eval(
+            &call,
+            &Context {
+                scope: scope.as_ref(),
+                ..*cx
+            },
+        );
+        match v {
+            Val::Array(a) if first => a.data.first().cloned().unwrap_or_default(),
+            v => v,
+        }
+    };
+    let rows = many.iter().map(|m| m.1.0).max().unwrap_or(1);
+    let cols = many.iter().map(|m| m.1.1).max().unwrap_or(1);
+    if rows as u64 * cols as u64 > MAX_ARRAY {
+        return Val::Err(Error::Num);
+    }
+    let list: Vec<Val> = (0..rows * cols).map(|i| one(i / cols, i % cols)).collect();
+    // ほかの引数も配列なら、合わせた大きさの、同じ位置の値
+    let arrays = || {
+        list.iter().filter_map(|v| match v {
+            Val::Array(a) => Some(a),
+            _ => None,
+        })
+    };
+    let height = arrays().map(|a| a.rows).max().unwrap_or(1).max(rows);
+    let width = arrays().map(|a| a.cols).max().unwrap_or(1).max(cols);
+    if height as u64 * width as u64 > MAX_ARRAY {
+        return Val::Err(Error::Num);
+    }
+    let mut data = Vec::with_capacity(height * width);
+    for r in 0..height {
+        for c in 0..width {
+            data.push(match pick(r, c, rows, cols).map(|i| &list[i]) {
+                Some(Val::Array(a)) => {
+                    pick(r, c, a.rows, a.cols).map_or(Val::Err(Error::NA), |i| a.data[i].clone())
+                }
+                Some(v) => v.clone(),
+                None => Val::Err(Error::NA),
+            });
+        }
+    }
+    Val::Array(Arc::new(Array::new(height, width, data)))
 }
 
 /// 3 次元の参照（`Sheet1:Sheet3!A1`）・参照の和（`(A1,B2)`）を含む呼び出し。集計の関数では範囲ごとに分けて
@@ -679,9 +859,10 @@ pub(crate) fn and_or_values(
 /// `IFS(条件1, 値1, [条件2, 値2], …)`: 最初に真になった条件の値を返す（後ろの条件・値は計算しない）。
 /// どれも真でなければ `#N/A`、引数が組になっていなければ `#VALUE!`。条件が配列なら要素ごとに選ぶ
 /// （1 行・1 列は広げる）。
-fn ifs_(args: &[Expr], cx: &Context<'_>) -> Val {
+/// `IFS`: 条件が 1 つずつの値なら、選んだものを参照のまま返す。
+pub(crate) fn ifs_(args: &[Expr], cx: &Context<'_>) -> Raw {
     if args.is_empty() || args.len() % 2 != 0 {
-        return Val::Err(Error::Value);
+        return Raw::err(Error::Value);
     }
     let value = |e: &Expr| match e {
         Expr::Missing => Val::Num(0.0),
@@ -693,8 +874,13 @@ fn ifs_(args: &[Expr], cx: &Context<'_>) -> Val {
         let c = value(&args[2 * k]);
         if !matches!(c, Val::Array(_)) {
             match truth(&c) {
-                Err(e) if conds.is_empty() => return Val::Err(e),
-                Ok(true) if conds.is_empty() => return value(&args[2 * k + 1]),
+                Err(e) if conds.is_empty() => return Raw::err(e),
+                Ok(true) if conds.is_empty() => {
+                    return match &args[2 * k + 1] {
+                        Expr::Missing => Raw::V(Val::Num(0.0)),
+                        e => resolve(e, cx),
+                    };
+                }
                 Ok(false) if conds.is_empty() => continue,
                 _ => {}
             }
@@ -716,7 +902,7 @@ fn ifs_(args: &[Expr], cx: &Context<'_>) -> Val {
             .map(dims)
             .fold((1, 1), |(r, c), (vr, vc)| (r.max(vr), c.max(vc)));
         if (rows * cols) as u64 > MAX_ARRAY {
-            return Val::Err(Error::Num);
+            return Raw::err(Error::Num);
         }
         let at = |v: &Val, r: usize, col: usize| -> Val {
             match v {
@@ -752,9 +938,9 @@ fn ifs_(args: &[Expr], cx: &Context<'_>) -> Val {
                 data.push(out);
             }
         }
-        return Val::Array(Arc::new(Array::new(rows, cols, data)));
+        return Raw::V(Val::Array(Arc::new(Array::new(rows, cols, data))));
     }
-    Val::Err(Error::NA)
+    Raw::err(Error::NA)
 }
 
 /// `ROW([参照])`: 参照の行番号（1 始まり）。省略すれば式のあるセルの行。複数の行の範囲なら行番号の
@@ -1181,37 +1367,57 @@ fn batched(
 
 // ---- XLOOKUP ----------------------------------------------------------------------
 
-fn xlookup(args: &[Expr], cx: &Context<'_>) -> Val {
+/// `XLOOKUP`・`XMATCH` の一致モード。Excel と同じく、2 より大きい値は完全一致とみなす。
+pub(crate) fn match_mode(mode: f64) -> Result<i32, Error> {
+    match mode.trunc() {
+        m if m < -1.0 => Err(Error::Value),
+        m if m > 2.0 => Ok(0),
+        m => Ok(m as i32),
+    }
+}
+
+/// `XLOOKUP`: 範囲から見つけたものは参照のまま返す（`XLOOKUP(…):XLOOKUP(…)` の範囲にできる）。
+pub(crate) fn xlookup(args: &[Expr], cx: &Context<'_>) -> Raw {
     if args.len() < 3 || args.len() > 6 {
-        return Val::Err(Error::Value);
+        return Raw::err(Error::Value);
     }
     let rs = match ranges(&[&args[1], &args[2]], cx) {
         Ok(r) => r,
-        Err(e) => return Val::Err(e),
+        Err(e) => return Raw::err(e),
     };
     let (look, ret) = (&rs[0], &rs[1]);
     let (lr, lc) = look.shape();
     let vertical = lc == 1;
     if !vertical && lr != 1 {
-        return Val::Err(Error::Value);
+        return Raw::err(Error::Value);
     }
     let n = if vertical { lr } else { lc } as usize;
     let (rr, rc) = ret.shape();
     if (vertical && rr as usize != n) || (!vertical && rc as usize != n) {
-        return Val::Err(Error::Value);
+        return Raw::err(Error::Value);
     }
-    let match_mode = match opt_num(args, 4, 0.0, cx) {
-        Ok(m) if [0.0, -1.0, 1.0, 2.0].contains(&m) => m as i32,
-        Ok(_) => return Val::Err(Error::Value),
-        Err(e) => return Val::Err(e),
+    let match_mode = match opt_num(args, 4, 0.0, cx).and_then(match_mode) {
+        Ok(m) => m,
+        Err(e) => return Raw::err(e),
     };
     let search_mode = match opt_num(args, 5, 1.0, cx) {
         Ok(m) if [1.0, -1.0, 2.0, -2.0].contains(&m) => m as i32,
-        Ok(_) => return Val::Err(Error::Value),
-        Err(e) => return Val::Err(e),
+        Ok(_) => return Raw::err(Error::Value),
+        Err(e) => return Raw::err(e),
     };
-    let result = |i: usize| -> Val {
+    let result = |i: usize| -> Raw {
         // 見つけた位置の、戻り範囲の行（縦）・列（横）
+        if let Range::Area(sheet, a) = ret {
+            let mut a = *a;
+            if vertical {
+                a.r0 += i as u64;
+                a.r1 = a.r0;
+            } else {
+                a.c0 += i as u32;
+                a.c1 = a.c0;
+            }
+            return Raw::R(*sheet, a);
+        }
         let count = if vertical { rc } else { rr } as usize;
         let cells: Vec<Val> = (0..count)
             .map(|k| {
@@ -1223,24 +1429,24 @@ fn xlookup(args: &[Expr], cx: &Context<'_>) -> Val {
                 ret.at(cx, idx)
             })
             .collect();
-        if cells.len() == 1 {
+        Raw::V(if cells.len() == 1 {
             cells.into_iter().next().unwrap_or_default()
         } else if vertical {
             Val::Array(Arc::new(Array::new(1, count, cells)))
         } else {
             Val::Array(Arc::new(Array::new(count, 1, cells)))
-        }
+        })
     };
     let not_found = || {
         if missing(args, 3) {
-            Val::Err(Error::NA)
+            Raw::err(Error::NA)
         } else {
-            eval(&args[3], cx)
+            resolve(&args[3], cx)
         }
     };
-    let find = |key: &Val| -> Val {
+    let find = |key: &Val| -> Raw {
         if let Val::Err(e) = key {
-            return Val::Err(*e);
+            return Raw::err(*e);
         }
         let key = key.cell();
         let found = if search_mode.abs() == 2 {
@@ -1259,21 +1465,23 @@ fn xlookup(args: &[Expr], cx: &Context<'_>) -> Val {
             let data = keys
                 .data
                 .iter()
-                .map(|k| match find(k) {
+                .map(|k| match find(k).val(cx) {
                     Val::Array(a) => a.data.first().cloned().unwrap_or_default(),
                     v => v,
                 })
                 .collect();
-            Val::Array(Arc::new(Array::new(keys.rows, keys.cols, data)))
+            Raw::V(Val::Array(Arc::new(Array::new(keys.rows, keys.cols, data))))
         }
         k => find(&k),
     }
 }
 
 /// 完全一致か（ワイルドカードのときは文字列をパターンで比べる）。
-pub(crate) fn exact(key: Cell<'_>, v: Cell<'_>, wildcard: bool) -> bool {
+/// `loose` なら全角・半角も区別しない。
+pub(crate) fn exact(key: Cell<'_>, v: Cell<'_>, wildcard: bool, loose: bool) -> bool {
     match (key, v) {
         (Cell::Text(k), Cell::Text(s)) if wildcard => wildcard_match(k, s),
+        (Cell::Text(k), Cell::Text(s)) if loose => same_text(k, s),
         (Cell::Text(k), Cell::Text(s)) => eq_text(k, s),
         (Cell::Num(k), Cell::Num(x)) => num_cmp(k, x) == Ordering::Equal,
         (Cell::Bool(k), Cell::Bool(x)) => k == x,
@@ -1282,12 +1490,20 @@ pub(crate) fn exact(key: Cell<'_>, v: Cell<'_>, wildcard: bool) -> bool {
     }
 }
 
+/// 全角・半角を区別しない [`compare`]（並べ替えの順）。
+pub(crate) fn compare_loose(a: Cell<'_>, b: Cell<'_>) -> Result<Ordering, Error> {
+    match (a, b) {
+        (Cell::Text(x), Cell::Text(y)) => Ok(crate::sort_text(x, y)),
+        _ => compare(a, b),
+    }
+}
+
 /// 同じ種類の値どうしで比べる（種類が違えば `None`）。
 fn same_kind_cmp(v: Cell<'_>, key: Cell<'_>) -> Option<Ordering> {
     match (v, key) {
         (Cell::Num(_), Cell::Num(_))
         | (Cell::Text(_), Cell::Text(_))
-        | (Cell::Bool(_), Cell::Bool(_)) => compare(v, key).ok(),
+        | (Cell::Bool(_), Cell::Bool(_)) => compare_loose(v, key).ok(),
         _ => None,
     }
 }
@@ -1307,7 +1523,7 @@ pub(crate) fn linear_search(
         && a.cols() == 1
         && let Some(ix) = cx.grid.exact_index(*sheet, a.c0, a.r0..a.r1 + 1)
     {
-        return ix.find(key, last);
+        return ix.find(key, last, mode == 0);
     }
     let mut hit: Option<usize> = None;
     // 近似一致の候補（位置・値）
@@ -1316,7 +1532,7 @@ pub(crate) fn linear_search(
         if hit.is_some() && !last {
             return;
         }
-        if exact(key, v, wildcard) {
+        if exact(key, v, wildcard, mode != 2) {
             hit = Some(i);
             return;
         }
@@ -1334,7 +1550,7 @@ pub(crate) fn linear_search(
             }
             let better = match &best {
                 None => true,
-                Some((_, b)) => match compare(v, b.cell()) {
+                Some((_, b)) => match compare_loose(v, b.cell()) {
                     Ok(Ordering::Equal) => last,
                     Ok(x) => (x == Ordering::Greater) == (mode == -1),
                     Err(_) => false,
@@ -1361,7 +1577,7 @@ pub(crate) fn binary_search(
     while lo < hi {
         let mid = (lo + hi) / 2;
         let v = look.at(cx, mid);
-        let o = compare(v.cell(), key).unwrap_or(Ordering::Greater);
+        let o = compare_loose(v.cell(), key).unwrap_or(Ordering::Greater);
         let before = if descending {
             o != Ordering::Less
         } else {
@@ -1375,7 +1591,7 @@ pub(crate) fn binary_search(
     }
     // lo は key を超える最初の位置。lo - 1 が key 以下の最後
     let at = |i: usize| look.at(cx, i);
-    if lo > 0 && exact(key, at(lo - 1).cell(), false) {
+    if lo > 0 && exact(key, at(lo - 1).cell(), false, mode != 2) {
         return Some(lo - 1);
     }
     match (mode, descending) {
@@ -1585,9 +1801,6 @@ fn textsplit(args: &[Expr], cx: &Context<'_>) -> Val {
                 None => pad.clone(),
             });
         }
-    }
-    if data.len() == 1 {
-        return data.pop().unwrap_or_default();
     }
     Val::Array(Arc::new(Array::new(rows.len(), cols, data)))
 }

@@ -267,6 +267,36 @@ struct Ext10 {
     links: Vec<LinkDir>,
 }
 
+/// セルの行・列・ふりがなの番号。
+type RubyCell = (u64, u32, u32);
+
+/// 11 個目の追加の記録: ふりがな。
+#[derive(Serialize, Deserialize, Default)]
+struct Ext11 {
+    rubies: Vec<crate::ruby::Ruby>,
+    /// シートの番号と、セル
+    cells: Vec<(u32, Vec<RubyCell>)>,
+}
+
+fn ext11(book: &Workbook) -> Ext11 {
+    let mut out = Ext11::default();
+    let mut index: HashMap<&crate::ruby::Ruby, u32> = HashMap::new();
+    for (i, s) in book.sheets.iter().enumerate() {
+        if s.rubies.is_empty() {
+            continue;
+        }
+        let cells = s.rubies.iter().map(|(&(r, c), ruby)| {
+            let n = *index.entry(ruby).or_insert_with(|| {
+                out.rubies.push((**ruby).clone());
+                out.rubies.len() as u32 - 1
+            });
+            (r, c, n)
+        });
+        out.cells.push((i as u32, cells.collect()));
+    }
+    out
+}
+
 #[derive(Serialize, Deserialize)]
 struct TableDir {
     name: String,
@@ -845,6 +875,7 @@ fn write_into(
     bytes.extend(postcard::to_allocvec(&ext8).map_err(|e| invalid(&e.to_string()))?);
     bytes.extend(postcard::to_allocvec(&ext9(book)).map_err(|e| invalid(&e.to_string()))?);
     bytes.extend(postcard::to_allocvec(&ext10(book)).map_err(|e| invalid(&e.to_string()))?);
+    bytes.extend(postcard::to_allocvec(&ext11(book)).map_err(|e| invalid(&e.to_string()))?);
     let dir_off = store.append(&bytes)?;
     let mut trailer = Vec::with_capacity(TRAILER as usize);
     trailer.extend_from_slice(&dir_off.to_le_bytes());
@@ -862,7 +893,19 @@ fn write_into(
 }
 
 /// 末尾を探して目次を読む（末尾が壊れていれば、前の末尾を後ろから探す）。
-type Exts = (Ext, Ext2, Ext3, Ext4, Ext5, Ext6, Ext7, Ext8, Ext9, Ext10);
+type Exts = (
+    Ext,
+    Ext2,
+    Ext3,
+    Ext4,
+    Ext5,
+    Ext6,
+    Ext7,
+    Ext8,
+    Ext9,
+    Ext10,
+    Ext11,
+);
 
 fn read_dir(store: &Store) -> io::Result<(Dir, Exts, u64)> {
     let len = store.len();
@@ -904,10 +947,13 @@ fn read_dir(store: &Store) -> io::Result<(Dir, Exts, u64)> {
         let (ext7, rest): (Ext7, &[u8]) = postcard::take_from_bytes(rest).unwrap_or_default();
         let (ext8, rest): (Ext8, &[u8]) = postcard::take_from_bytes(rest).unwrap_or_default();
         let (ext9, rest): (Ext9, &[u8]) = postcard::take_from_bytes(rest).unwrap_or_default();
-        let (ext10, _): (Ext10, &[u8]) = postcard::take_from_bytes(rest).unwrap_or_default();
+        let (ext10, rest): (Ext10, &[u8]) = postcard::take_from_bytes(rest).unwrap_or_default();
+        let (ext11, _): (Ext11, &[u8]) = postcard::take_from_bytes(rest).unwrap_or_default();
         Some((
             d,
-            (ext, ext2, ext3, ext4, ext5, ext6, ext7, ext8, ext9, ext10),
+            (
+                ext, ext2, ext3, ext4, ext5, ext6, ext7, ext8, ext9, ext10, ext11,
+            ),
             off,
         ))
     };
@@ -947,7 +993,7 @@ fn read_dir(store: &Store) -> io::Result<(Dir, Exts, u64)> {
 /// 開く。
 pub fn open(ctx: Arc<Context>, path: &Path) -> io::Result<Document> {
     let store = Store::open(path)?;
-    let (dir, (ext, ext2, ext3, ext4, ext5, ext6, ext7, ext8, ext9, ext10), dir_off) =
+    let (dir, (ext, ext2, ext3, ext4, ext5, ext6, ext7, ext8, ext9, ext10, ext11), dir_off) =
         read_dir(&store)?;
     let chunks: Vec<Arc<Chunk>> = dir
         .chunks
@@ -1108,6 +1154,16 @@ pub fn open(ctx: Arc<Context>, path: &Path) -> io::Result<Document> {
             Some(None) => {}
         }
     }
+    let rubies: Vec<Arc<crate::ruby::Ruby>> = ext11.rubies.into_iter().map(Arc::new).collect();
+    for (i, cells) in ext11.cells {
+        if let Some(s) = sheets.get_mut(i as usize) {
+            let cells = cells.into_iter().filter_map(|(r, c, n)| {
+                let ruby = rubies.get(n as usize)?;
+                Some(((r, c), ruby.clone()))
+            });
+            s.rubies = Arc::new(cells.collect());
+        }
+    }
     for (i, t) in ext10.tables {
         if let Some(s) = sheets.get_mut(i as usize)
             && let Some(t) = t.def()
@@ -1222,6 +1278,44 @@ mod tests {
         assert_eq!(s.row_lines(2), 1.0);
         assert_eq!(s.row_lines(9), 4.0);
         assert_eq!(s.row_heights.len(), 2);
+    }
+
+    #[test]
+    fn keeps_furigana_and_moves_it_with_cells() {
+        use crate::ruby::{Kind, Ruby};
+        let ctx = Context::for_tests();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("r.yys");
+        let mut b = Workbook::default();
+        let ruby = |t: &str, read: &str| {
+            Arc::new(Ruby::new(t, vec![(0, 1, read.into())], Kind::Katakana).unwrap())
+        };
+        let s = &mut b.sheets[0];
+        for (r, read) in [(1, "ひがし"), (3, "アズマ")] {
+            Arc::make_mut(&mut s.cells).insert((r, 0), Value::text("東"));
+            Arc::make_mut(&mut s.rubies).insert((r, 0), ruby("東", read));
+        }
+        for (r, at) in [(1, 1), (3, 3)] {
+            let f = crate::formula::Formula::parse(&format!("=PHONETIC(A{})", at + 1)).unwrap();
+            Arc::make_mut(&mut s.formulas.cells).insert((r, 1), f);
+        }
+        let mut doc = Document::with_book(ctx.clone(), b);
+        save(&mut doc, &path, &mut |_, _| true).unwrap();
+        let mut d = open(ctx.clone(), &path).unwrap();
+        d.edit(|b, ctx| b.edit_rows_cols(ctx, 0, yy_formula::Edit::InsertRows(2, 5)))
+            .unwrap();
+        d.edit(|b, ctx| b.edit_rows_cols(ctx, 0, yy_formula::Edit::InsertCols(0, 1)))
+            .unwrap();
+        let read = |d: &mut Document, r: u64| {
+            d.book.sheets[0].formulas.touch_all();
+            crate::formula::recalc(&mut d.book, &ctx);
+            d.book.sheets[0].get(&ctx, r, 2).unwrap()
+        };
+        assert_eq!(read(&mut d, 1), Value::text("ヒガシ"));
+        assert_eq!(read(&mut d, 8), Value::text("アズマ"));
+        // 文字列が変われば使わない
+        Arc::make_mut(&mut d.book.sheets[0].cells).insert((8, 1), Value::text("西"));
+        assert_eq!(read(&mut d, 8), Value::text("西"));
     }
 
     #[test]
