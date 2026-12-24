@@ -142,4 +142,6 @@ glibcの版が合わないことはログで確認済み。`ubuntu-latest`がgli
 - Linuxでは `label_of_a_straight_line_is_centered` が、ラベルの有無で変わった画素を一つも見つけられず `Option::unwrap` で失敗した。試験コードは日本語を描画する際にランナーのフォントに依存していた。同梱UDEV Gothicを明示して実行し、ラベルが描画されなかった場合の診断を加えた。[Linuxジョブ](https://github.com/ykwyuta/yyeditor/actions/runs/51359173613/job/158674597947)
 - Windowsでは `every_shape_and_flip_survives_a_round_trip` が `parsed fragment` でパニックになり、同じレンダラーを使う4試験が続いて `PoisonError` で失敗した。キャッシュの確認と利用の間はロックを外しており、その間に別の描画が確認済みの断片を追い出せる。既存の解析済みツリーを使い終えるまで保持し、キャッシュから消えた場合はそのツリーを再挿入する。コード上の競合は確認済み。失敗時のスレッド順序はログに記録されていない。[Windowsジョブ](https://github.com/ykwyuta/yyeditor/actions/runs/51359173613/job/158680167002)
 
-文字位置とdraw.io読み込みの回帰試験はそのまま実行する。修正後のLinux・Windowsの結果はPRのCIで確認する。
+PRの最初のLinux実行では直線ラベル位置の試験を通過し、その後に `every_style_changes_the_picture` の下線の比較で失敗した。この試験も日本語の描画をランナーのフォントに頼っていた。差分描画と全描画の双方で、同じ同梱フォントを使うようにした。[PRのLinuxジョブ](https://github.com/ykwyuta/yyeditor/actions/runs/51481324706/job/159094351632)
+
+文字位置、書式、draw.io読み込みの回帰試験を実行する。修正後のLinux・Windowsの結果はPRのCIで確認する。
