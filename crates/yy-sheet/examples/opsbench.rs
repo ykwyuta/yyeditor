@@ -27,6 +27,8 @@ fn main() {
     let dir = PathBuf::from(args.get(2).map_or("bench-out", String::as_str));
     std::fs::create_dir_all(&dir).unwrap();
     let ctx = Context::new(yy_sheet::budget::DEFAULT_LIMIT, dir.clone());
+    crowded(&ctx);
+    println!("--- 値 8 列・式 2 列 × {rows} 行");
     let mut doc = Document::new(ctx.clone());
     let bold = Style {
         bold: Some(true),
@@ -203,6 +205,92 @@ fn main() {
     );
     time(".xlsx を開く", 1, |_| {
         std::hint::black_box(xlsx::open(&ctx, &path, &mut |_, _| true).unwrap());
+    });
+}
+
+/// 共有式・スピル・結合・書式の層が、とても多いブック。
+fn crowded(ctx: &std::sync::Arc<Context>) {
+    println!("--- 共有式 3,000・スピル 3,000・結合 2 万・書式の層 5 万");
+    let mut doc = Document::new(ctx.clone());
+    let color = |i: u64| Style {
+        color: Some(i as u32 & 0xff_ffff),
+        ..Style::default()
+    };
+    doc.defer_recalc = true;
+    time("作る", 1, |_| {
+        doc.edit(|b, ctx| {
+            let s = &mut b.sheets[0];
+            for r in 0..2000 {
+                s.set(ctx, r, 0, Value::Number(r as f64))?;
+            }
+            for c in 1..101 {
+                for k in 0..30 {
+                    let r = k * 60;
+                    s.set_formula(ctx, r, c, &format!("$A{}+{c}", r + 1))
+                        .unwrap();
+                    s.fill_down(ctx, r, r + 40, c, c).unwrap();
+                }
+            }
+            for r in 0..3000 {
+                s.set_formula(ctx, r * 3, 110, "SEQUENCE(2,2)").unwrap();
+                s.set_formula(
+                    ctx,
+                    r * 3,
+                    113,
+                    &format!("SUM(DG{}:DH{})", r * 3 + 1, r * 3 + 2),
+                )
+                .unwrap();
+            }
+            let m = std::sync::Arc::make_mut(&mut s.merges);
+            m.extend((0..20_000).map(|r| Rect::new(r, 120, r, 122)));
+            for i in 0..50_000 {
+                let (r, c) = (i / 10, (i % 10) as u32 * 10);
+                s.styles.set(Rect::new(r, c, r, c), color(i));
+            }
+            Ok(())
+        })
+        .unwrap();
+    });
+    time("計算する", 1, |_| {
+        let mut b = doc.take_recalc().unwrap();
+        yy_sheet::formula::recalc(&mut b, ctx);
+        doc.put_recalc(b);
+    });
+    time("1 セル変えて計算し直す", 3, |i| {
+        doc.edit(|b, ctx| b.sheets[0].set(ctx, u64::from(i), 0, Value::Number(5.0)))
+            .unwrap();
+        let mut b = doc.take_recalc().unwrap();
+        yy_sheet::formula::recalc(&mut b, ctx);
+        doc.put_recalc(b);
+    });
+    time("画面 1 枚分（60×40）", 20, |i| {
+        let s = &doc.book.sheets[0];
+        for r in u64::from(i)..u64::from(i) + 60 {
+            for c in 90..130 {
+                std::hint::black_box((
+                    s.get(ctx, r, c).unwrap(),
+                    s.style_at(r, c),
+                    s.merge_at(r, c),
+                ));
+            }
+        }
+    });
+    time("1 セルに書式を付けて引く", 20, |i| {
+        doc.edit(|b, _| {
+            let r = u64::from(i);
+            b.sheets[0].styles.set(Rect::new(r, 3, r, 3), color(7));
+            Ok(())
+        })
+        .unwrap();
+        std::hint::black_box(doc.book.sheets[0].style_at(1, 1));
+    });
+    time("行を挿入する", 3, |_| {
+        doc.edit(|b, ctx| b.edit_rows_cols(ctx, 0, yy_formula_edit(30)))
+            .unwrap();
+    });
+    time("2,000 行 × 20 列を切り取って貼る", 1, |_| {
+        doc.edit(|b, ctx| b.move_cells(ctx, 0, (0, 0, 1999, 19), (false, false), 0, (0, 200)))
+            .unwrap();
     });
 }
 

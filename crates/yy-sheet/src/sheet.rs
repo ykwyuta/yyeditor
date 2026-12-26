@@ -13,6 +13,7 @@ use std::sync::Arc;
 use yy_numfmt::DateSystem;
 
 use crate::Context;
+use crate::arealist::AreaList;
 use crate::column::Column;
 use crate::formula::{Formula, Formulas};
 use crate::gridmap::GridMap;
@@ -118,7 +119,7 @@ pub struct Sheet {
     /// 文字ごとの書式
     pub rich: Arc<crate::rich::Riches>,
     /// 結合したセルの範囲（左上のセルに値を持つ。重ならない）
-    pub merges: Arc<Vec<Rect>>,
+    pub merges: Arc<AreaList<Rect>>,
     /// 条件付き書式（優先順）
     pub conds: Arc<Vec<crate::cond::Rule>>,
     /// 利用者が非表示にした行・列（行は絞り込み・並べ替えをしないときの格子の行）
@@ -202,6 +203,22 @@ impl Sheet {
         } else {
             Some(row - self.left_out())
         }
+    }
+
+    /// 格子の `top..=bottom` 行に当たる、絞り込み・並べ替えをしないときの行（続く行をまとめて）。
+    pub(crate) fn source_runs(&self, top: u64, bottom: u64) -> Vec<(u64, u64)> {
+        if self.view.rows.is_none() {
+            return vec![(top, bottom)];
+        }
+        let mut runs: Vec<(u64, u64)> = Vec::new();
+        for r in top..=bottom {
+            let r = self.source_row(r);
+            match runs.last_mut() {
+                Some(l) if l.1 + 1 == r => l.1 = r,
+                _ => runs.push((r, r)),
+            }
+        }
+        runs
     }
 
     /// 格子のセルの書式。
@@ -706,6 +723,29 @@ impl Sheet {
         Ok(())
     }
 
+    /// 範囲（格子の上・左・下・右）を、共有式から抜く。続けて範囲のセルをすべて書き換えるときに、
+    /// 1 セルずつ共有式を分けないようにする。
+    pub(crate) fn cut_shared(&mut self, r: (u64, u32, u64, u32)) {
+        if self.view.rows.is_none() {
+            self.formulas.cut_shared(&yy_formula::Area {
+                r1: r.2,
+                c1: r.3,
+                ..yy_formula::Area::cell(r.0, r.1)
+            });
+        }
+    }
+
+    /// 範囲（格子の上・左・下・右）の値と式を消す。
+    pub fn clear_cells(&mut self, ctx: &Context, r: (u64, u32, u64, u32)) -> io::Result<()> {
+        self.cut_shared(r);
+        for row in r.0..=r.2 {
+            for col in r.1..=r.3 {
+                self.set(ctx, row, col, Value::Empty)?;
+            }
+        }
+        Ok(())
+    }
+
     /// 使っている範囲（格子の行数・列数。絞り込み中なら見えている範囲）。
     pub fn extent(&self) -> (u64, u32) {
         if self.view.rows.is_none() {
@@ -759,7 +799,7 @@ impl Sheet {
 
     /// セルを含む結合の範囲（絞り込み・並べ替えをしないときの格子の行）。
     pub fn merge_at(&self, row: u64, col: u32) -> Option<Rect> {
-        self.merges.iter().find(|r| r.contains(row, col)).copied()
+        self.merges.at(row, col)
     }
 
     /// 範囲を結合する。左上（空なら、行の順に最初の値のあるセル）の値だけを残す。

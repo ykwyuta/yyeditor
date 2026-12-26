@@ -2323,12 +2323,10 @@ impl App {
         let res = self.doc.edit(|bk, ctx| {
             let s = &mut bk.sheets[sheet];
             let (rows, cols) = s.extent();
-            for row in t..=b.min(rows.saturating_sub(1)) {
-                for col in l..=r.min(cols.saturating_sub(1)) {
-                    s.set(ctx, row, col, Value::Empty)?;
-                }
+            if t >= rows || l >= cols {
+                return Ok(());
             }
-            Ok(())
+            s.clear_cells(ctx, (t, l, b.min(rows - 1), r.min(cols - 1)))
         });
         if let Err(e) = res {
             error_box(self.frame, &format!("消せませんでした: {e}"));

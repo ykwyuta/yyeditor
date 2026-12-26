@@ -554,7 +554,7 @@ fn last_row(s: &Sheet) -> u64 {
         // 下の端まで続く非表示は、行の既定として書く
         n = n.max(if b < MAX_ROWS - 1 { b + 1 } else { a });
     }
-    for l in s.styles.layers() {
+    for l in s.styles.layers().iter() {
         // 下の端まで続く層は列の既定になるので、その上の行だけを書く
         n = n.max(if l.rect.bottom < MAX_ROWS - 1 {
             l.rect.bottom + 1
@@ -610,7 +610,7 @@ struct Band {
 
 /// シートの書式を、行の帯ごとに求める。
 struct Bands<'a> {
-    layers: &'a [Layer],
+    layers: crate::style::Layers<'a>,
     /// 層の始まる行の順の番号
     order: Vec<usize>,
     next: usize,

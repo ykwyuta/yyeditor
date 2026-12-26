@@ -139,7 +139,7 @@ impl Workbook {
         self.renumber(&|t| Some(t + usize::from(t > i)));
         self.sheets.insert(i + 1, s);
         // 写しの中の、自分のシート・テーブルへの参照は写しを指す
-        each_formula(self, &mut |at, _, f| {
+        each_formula(self, &|at, _, f| {
             if at != Some(i + 1) {
                 return;
             }
@@ -168,8 +168,8 @@ impl Workbook {
         self.touch_all();
     }
 
-    fn map_sheets(&mut self, map: &dyn Fn(&str) -> Option<Arc<str>>) {
-        each_formula(self, &mut |_, _, f| {
+    fn map_sheets(&mut self, map: &(dyn Fn(&str) -> Option<Arc<str>> + Sync)) {
+        each_formula(self, &|_, _, f| {
             f.map(|e| {
                 yy_formula::rename_sheets(e, &|s| {
                     // ほかのブックのシート

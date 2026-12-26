@@ -7,7 +7,7 @@
 //! 評価は `yy-formula` に、ブックの読み方（[`yy_formula::Grid`]）を渡して行う。表の列は列ごとに
 //! まとめて読む。
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -16,6 +16,7 @@ use yy_formula::{Cell, Edit, Expr, Grid, Val};
 use rayon::prelude::*;
 
 use crate::Context;
+use crate::arealist::AreaList;
 use crate::chunk::CellRef;
 use crate::gridmap::GridMap;
 use crate::shared::{Shared, results_column};
@@ -186,7 +187,7 @@ pub struct Formulas {
     /// `CBL.MOVE` の式のセル → 値を置いた受け取り範囲（シートの番号・範囲。ほかのシートのこともある）
     pub moves: Arc<BTreeMap<(u64, u32), (usize, yy_formula::Area)>>,
     /// 共有式（列の多数の行に入れた、行ごとに相対的に同じ式）
-    pub shared: Arc<Vec<Shared>>,
+    pub shared: Arc<AreaList<Shared>>,
     /// 前回の計算から変わったセル（計算し直す式を決める。保存しない）
     pub(crate) touched: Touched,
 }
@@ -210,7 +211,7 @@ impl Formulas {
 
     /// セルを含む共有式の番号。
     pub fn shared_at(&self, row: u64, col: u32) -> Option<usize> {
-        self.shared.iter().position(|s| s.contains(row, col))
+        self.shared.at(row, col)
     }
 
     /// 共有式から 1 行を抜く（そのセルに値や別の式を入れるとき）。
@@ -222,6 +223,33 @@ impl Formulas {
         let old = shared.remove(i);
         shared.extend(old.without(row));
         self.touch(old.r0, old.col, old.r1, old.col);
+    }
+
+    /// 範囲を共有式から抜く（範囲のセルをまとめて書き換える前に）。
+    pub(crate) fn cut_shared(&mut self, a: &yy_formula::Area) {
+        let hit: Vec<usize> = self.shared.touching(a).collect();
+        if hit.is_empty() {
+            return;
+        }
+        let shared = Arc::make_mut(&mut self.shared);
+        let mut areas = Vec::new();
+        let mut gone = vec![false; shared.len()];
+        for &i in &hit {
+            let s = shared[i].clone();
+            gone[i] = true;
+            if s.r0 < a.r0 {
+                shared.push(s.part(s.r0, a.r0 - 1));
+            }
+            if s.r1 > a.r1 {
+                shared.push(s.part(a.r1 + 1, s.r1));
+            }
+            areas.push(s.area());
+        }
+        let mut gone = gone.into_iter();
+        shared.retain(|_| !gone.next().unwrap_or(false));
+        for a in areas {
+            self.touch(a.r0, a.c0, a.r1, a.c1);
+        }
     }
 
     /// 共有式を足す（範囲の個別の式は消す）。
@@ -256,7 +284,7 @@ impl Formulas {
             }
         }
         kept.push(s.clone());
-        *shared = kept;
+        **shared = kept;
         self.touch(s.r0, s.col, s.r1, s.col);
     }
 
@@ -388,7 +416,7 @@ pub(crate) enum Spot {
 /// ブックのすべての式を、式のあるシート（ブックの名前は `None`）と置き場所を付けて渡す。
 pub(crate) fn each_formula(
     book: &mut Workbook,
-    f: &mut dyn FnMut(Option<usize>, Spot, &mut Formula),
+    f: &(dyn Fn(Option<usize>, Spot, &mut Formula) + Sync),
 ) {
     for (i, s) in book.sheets.iter_mut().enumerate() {
         let i = Some(i);
@@ -410,8 +438,7 @@ pub(crate) fn each_formula(
         }
         if !s.formulas.cells.is_empty() {
             Arc::make_mut(&mut s.formulas.cells)
-                .values_mut()
-                .for_each(|x| f(i, Spot::One, x));
+                .update(|x| f(i, Spot::One, x), |a, b| Arc::ptr_eq(&a.expr, &b.expr));
         }
         if !s.formulas.shared.is_empty() {
             Arc::make_mut(&mut s.formulas.shared)
@@ -442,7 +469,7 @@ pub(crate) fn each_formula(
 /// シート `sheet` の行・列の編集に合わせて、ブックのすべての式の参照を付け替える。
 pub fn adjust_refs(book: &mut Workbook, sheet: usize, edit: Edit) {
     let name = book.sheets[sheet].name.clone();
-    each_formula(book, &mut |i, _, f| {
+    each_formula(book, &|i, _, f| {
         f.adjust(edit, &|r| match r {
             None => i == Some(sheet),
             Some(n) => yy_formula::eq_text(n, &name),
@@ -549,8 +576,8 @@ struct SheetMemo {
     used: std::cell::OnceCell<(u64, u32)>,
     /// 計算の途中で値を置いた範囲（スピル・`CBL.MOVE`）
     grown: std::cell::Cell<(u64, u32)>,
-    /// 計算が済んでいて、この回の間は変わらないと確かめた範囲
-    settled: std::cell::RefCell<HashSet<Area4>>,
+    /// 計算が済んでいて、この回の間は変わらないと確かめた範囲（上の行・左右の列 → 下の行）
+    settled: std::cell::RefCell<HashMap<(u64, u32, u32), u64>>,
     /// 計算の済んだ範囲（1 列）の完全一致の索引。初めて引かれたときは作らず、引かれたことだけを覚える
     index: std::cell::RefCell<HashMap<Area4, Option<Arc<yy_formula::ExactIndex>>>>,
 }
@@ -654,7 +681,7 @@ impl<'a> BookGrid<'a> {
     /// 共有式の結果（範囲に入っていれば。計算前なら空）。
     fn shared_value(&self, sheet: usize, row: u64, col: u32) -> Option<Value> {
         let list = &self.book.sheets[sheet].formulas.shared;
-        let i = list.iter().position(|s| s.contains(row, col))?;
+        let i = list.at(row, col)?;
         Some(match self.shared(sheet, i) {
             Some(c) => c
                 .get(self.ctx, row - list[i].r0)
@@ -793,7 +820,7 @@ impl<'a> BookGrid<'a> {
     /// 範囲に式・式の結果がないか。
     fn plain(&self, sheet: usize, a: &yy_formula::Area) -> bool {
         let shared = &self.book.sheets[sheet].formulas.shared;
-        if shared.iter().any(|s| s.area().intersects(a)) {
+        if shared.touching(a).next().is_some() {
             return false;
         }
         (a.c0..=a.c1).all(|c| {
@@ -810,22 +837,25 @@ impl<'a> BookGrid<'a> {
             return true;
         };
         let memo = &self.hidden[sheet].settled;
-        let key = (a.r0, a.c0, a.r1, a.c1);
-        if memo.borrow().contains(&key) {
+        // 下へ伸びていく範囲（累計）は、伸びた所だけを調べる
+        let key = (a.r0, a.c0, a.c1);
+        let known = memo.borrow().get(&key).copied();
+        if known.is_some_and(|r| r >= a.r1) {
             return true;
         }
+        let a = &yy_formula::Area {
+            r0: known.map_or(a.r0, |r| r + 1),
+            ..*a
+        };
         let shared = &self.book.sheets[sheet].formulas.shared;
-        let ok = shared
-            .iter()
-            .zip(&w.shared[sheet])
-            .all(|(s, r)| r.is_some() || !s.area().intersects(a))
+        let ok = shared.touching(a).all(|i| w.shared[sheet][i].is_some())
             && (a.c0..=a.c1).all(|c| {
                 w.formulas[sheet]
                     .range((c, a.r0)..=(c, a.r1))
                     .all(|(_, &j)| w.done[j])
             });
         if ok {
-            memo.borrow_mut().insert(key);
+            memo.borrow_mut().insert(key, a.r1);
         }
         ok
     }
@@ -1078,16 +1108,14 @@ impl Grid for BookGrid<'_> {
         }
         // 共有式の範囲は結果の列から、それ以外はふつうに読む
         let list = &self.book.sheets[sheet].formulas.shared;
-        let mut parts: Vec<usize> = (0..list.len())
-            .filter(|&i| {
-                let s = &list[i];
-                s.col == col && s.r1 >= rows.start && s.r0 < rows.end
-            })
-            .collect();
+        let parts: Vec<usize> = if list.is_empty() || rows.is_empty() {
+            Vec::new()
+        } else {
+            list.in_col(col, rows.start, rows.end - 1).collect()
+        };
         if parts.is_empty() {
             return self.scan_plain(sheet, col, rows, f);
         }
-        parts.sort_by_key(|&i| list[i].r0);
         let mut row = rows.start;
         for i in parts {
             let s = &list[i];
@@ -1394,7 +1422,7 @@ const FAN: usize = 16;
 /// 式の番号の後ろに続く。
 struct Ranges {
     /// シートごと: 列 → （行, 式の番号）
-    cols: Vec<HashMap<u32, Vec<(u64, usize)>>>,
+    cols: Vec<BTreeMap<u32, Vec<(u64, usize)>>>,
     /// （シート, 列, 段, 何番目か）→ 節の番号
     nodes: HashMap<(usize, u32, u32, usize), usize>,
 }
@@ -1404,7 +1432,7 @@ impl Ranges {
         let cols = index
             .iter()
             .map(|ix| {
-                let mut cols: HashMap<u32, Vec<(u64, usize)>> = HashMap::new();
+                let mut cols: BTreeMap<u32, Vec<(u64, usize)>> = BTreeMap::new();
                 for (&(c, r), &i) in ix {
                     cols.entry(c).or_default().push((r, i));
                 }
@@ -1453,8 +1481,8 @@ impl Ranges {
         let cols: Vec<u32> = if ((a.c1 - a.c0) as usize) < self.cols[s].len() {
             (a.c0..=a.c1).collect()
         } else {
-            let all = self.cols[s].keys().copied();
-            all.filter(|c| (a.c0..=a.c1).contains(c)).collect()
+            let all = self.cols[s].range(a.c0..=a.c1);
+            all.map(|x| *x.0).collect()
         };
         for c in cols {
             let Some(list) = self.cols[s].get(&c) else {
@@ -1490,6 +1518,34 @@ impl Ranges {
                 }
             }
         }
+    }
+}
+
+/// 前回スピルした範囲（行の順）と、その式の番号。
+struct Spilled {
+    list: Vec<(yy_formula::Area, usize)>,
+    /// 最も高い範囲の行数
+    height: u64,
+}
+
+impl Spilled {
+    fn new(spills: &Spills, index: &BTreeMap<(u32, u64), usize>) -> Spilled {
+        let list: Vec<_> = spills
+            .iter()
+            .filter_map(|(&(r, c), &size)| Some((rect(r, c, size), *index.get(&(c, r))?)))
+            .collect();
+        let height = list.iter().map(|x| x.0.rows()).max().unwrap_or(0);
+        Spilled { list, height }
+    }
+
+    /// 範囲 `a` に重なるものの、式の番号を渡す。
+    fn each(&self, a: &yy_formula::Area, mut f: impl FnMut(usize)) {
+        let from = self.list.partition_point(|x| x.0.r0 + self.height <= a.r0);
+        self.list[from..]
+            .iter()
+            .take_while(|x| x.0.r0 <= a.r1)
+            .filter(|x| x.0.intersects(a))
+            .for_each(|x| f(x.1));
     }
 }
 
@@ -1582,7 +1638,7 @@ fn expand(book: &mut Workbook, picks: &[(usize, usize, u64)]) -> bool {
                 kept.push(sh.clone());
             }
         }
-        f.shared = Arc::new(kept);
+        f.shared = Arc::new(kept.into());
     }
     // 変わったセルの記録は使い終わっているので、すべて計算し直す
     book.sheets.iter_mut().for_each(|s| s.formulas.touch_all());
@@ -1711,23 +1767,17 @@ fn recalc_once(book: &mut Workbook, ctx: &Context) -> bool {
     let movers: Vec<usize> = (0..n).filter(|&i| list[i].target.is_some()).collect();
     let mut deps: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut ranges = Ranges::new(&index);
+    let spilled: Vec<Spilled> = (book.sheets.iter().zip(&index))
+        .map(|(s, ix)| Spilled::new(&s.formulas.spills, ix))
+        .collect();
     for (i, node) in list.iter().enumerate() {
         let mut own = Vec::new();
         let at = (node.shared.is_none()).then_some((node.sheet, node.col, node.row));
         for &(s, a) in &ref_lists[i] {
             ranges.add(s, &a, at, &mut deps, &mut own);
-            for &j in &shared_nodes[s] {
-                if list[j].own().intersects(&a) {
-                    own.push(j);
-                }
-            }
-            for (&(r, c), &size) in book.sheets[s].formulas.spills.iter() {
-                if a.intersects(&rect(r, c, size))
-                    && let Some(&j) = index[s].get(&(c, r))
-                {
-                    own.push(j);
-                }
-            }
+            let f = &book.sheets[s].formulas;
+            own.extend(f.shared.touching(&a).map(|k| shared_nodes[s][k]));
+            spilled[s].each(&a, |j| own.push(j));
             for &j in &movers {
                 if list[j]
                     .target
@@ -1898,7 +1948,7 @@ fn recalc_once(book: &mut Workbook, ctx: &Context) -> bool {
     }
     let sys = book.date_system;
     let now = ctx.now();
-    let mut cache = yy_formula::Cache::default();
+    let cache = yy_formula::Cache::default();
     let hidden: Vec<SheetMemo> = book.sheets.iter().map(|_| Default::default()).collect();
     // 結果をセルの項目の型に合わせる（固定長。15 章 6.5）
     // 空のセルを参照した結果は、Excel と同じく 0（ファイルから読んだ値のままの式は、空のまま）
@@ -1931,18 +1981,9 @@ fn recalc_once(book: &mut Workbook, ctx: &Context) -> bool {
                 .range((c, a.r0)..=(c, a.r1))
                 .for_each(|(_, &j)| add(j));
         }
-        for &j in &shared_nodes[*s] {
-            if list[j].own().intersects(a) {
-                add(j);
-            }
-        }
-        for (&(r, c), &size) in book.sheets[*s].formulas.spills.iter() {
-            if a.intersects(&rect(r, c, size))
-                && let Some(&j) = index[*s].get(&(c, r))
-            {
-                add(j);
-            }
-        }
+        let f = &book.sheets[*s].formulas;
+        (f.shared.touching(a)).for_each(|k| add(shared_nodes[*s][k]));
+        spilled[*s].each(a, &mut add);
         for &j in &movers {
             if list[j]
                 .target
@@ -2198,7 +2239,7 @@ fn recalc_once(book: &mut Workbook, ctx: &Context) -> bool {
                 }
             }
             hidden[ts].grow(&t);
-            cache = Default::default();
+            cache.forget();
             hidden[ts].forget();
             moves[si].insert((r, c), (ts, t));
             // 式のセル: 送れなかった値があれば（最初の）エラー、なければ置いた先
@@ -2272,7 +2313,7 @@ fn recalc_once(book: &mut Workbook, ctx: &Context) -> bool {
                         }
                     }
                     hidden[si].grow(&rect(r, c, size));
-                    cache = Default::default();
+                    cache.forget();
                     hidden[si].forget();
                     spills[si].insert((r, c), size);
                 }

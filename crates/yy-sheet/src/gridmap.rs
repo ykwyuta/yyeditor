@@ -7,6 +7,8 @@ use std::collections::BTreeMap;
 use std::ops::{Bound, Index, RangeBounds};
 use std::sync::{Arc, OnceLock};
 
+use rayon::prelude::*;
+
 /// 位置（並びの順は型ごと。区画の順は位置の順と同じ）。
 pub trait Pos: Ord + Copy {
     /// 入っている区画。
@@ -179,6 +181,28 @@ impl<K: Pos, V: Clone> GridMap<K, V> {
         }
     }
 
+    /// すべての値を `f` で変える（並列に）。`same` でない値になった区画だけを写す。
+    pub fn update(&mut self, f: impl Fn(&mut V) + Sync, same: impl Fn(&V, &V) -> bool + Sync)
+    where
+        K: Send + Sync,
+        V: Send + Sync,
+    {
+        let blocks: Vec<_> = self.blocks.values_mut().collect();
+        blocks.into_par_iter().with_min_len(4).for_each(|b| {
+            let mut changed = Vec::new();
+            for (k, v) in &b.map {
+                let mut new = v.clone();
+                f(&mut new);
+                if !same(v, &new) {
+                    changed.push((*k, new));
+                }
+            }
+            if !changed.is_empty() {
+                Arc::make_mut(b).map.extend(changed);
+            }
+        });
+    }
+
     pub fn values_mut(&mut self) -> impl Iterator<Item = &mut V> {
         self.blocks
             .values_mut()
@@ -273,6 +297,14 @@ mod tests {
             .filter(|(k, b)| Arc::ptr_eq(b, &old.blocks[*k]))
             .count();
         assert_eq!(same, m.blocks.len() - 2);
+        // 変わらない区画は写さない
+        let at = m.clone();
+        m.update(|v| *v += u64::from(*v == 3), |a, b| a == b);
+        assert_eq!((at.get(&(3, 0)), m.get(&(3, 0))), (Some(&3), Some(&4)));
+        let same = (m.blocks.iter())
+            .filter(|(k, b)| Arc::ptr_eq(b, &at.blocks[*k]))
+            .count();
+        assert_eq!(same, m.blocks.len() - 1);
         // 何もない所の削除では写さない
         let at = m.clone();
         m.remove(&(3, 3));

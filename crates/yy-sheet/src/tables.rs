@@ -311,7 +311,7 @@ fn each_formula(book: &mut Workbook, f: &mut dyn FnMut(&mut Formula)) {
         for x in Arc::make_mut(&mut s.formulas.cells).values_mut() {
             f(x);
         }
-        for x in Arc::make_mut(&mut s.formulas.shared) {
+        for x in Arc::make_mut(&mut s.formulas.shared).iter_mut() {
             f(&mut x.formula);
         }
         for t in Arc::make_mut(&mut s.tables) {

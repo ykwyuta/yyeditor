@@ -6,6 +6,7 @@ use crate::formula::{Spot, each_formula};
 use crate::sheet::{Sheet, Workbook};
 use crate::style::{Rect, Style};
 use crate::value::Value;
+use std::collections::HashSet;
 use std::io;
 use std::sync::Arc;
 use yy_formula::{Area, AreaKind, Expr, Ref, eq_text};
@@ -36,16 +37,18 @@ struct Job<'a> {
 const DOWN_MIN: u64 = 16;
 
 impl Sheet {
-    /// 式からあふれた値のセルで、その式のセルも `src` の中にあるか。
-    fn spilled_in(&self, src: &Range4, row: u64, col: u32) -> bool {
-        let row = self.source_row(row);
-        self.formulas.spills.iter().any(|(&(r, c), &(h, w))| {
-            (r, c) != (row, col)
-                && (r..r + h).contains(&row)
-                && (c..c.saturating_add(w)).contains(&col)
-                && (src.0..=src.2).contains(&r)
-                && (src.1..=src.3).contains(&c)
-        })
+    /// `src` の中の、式からあふれた値のセル（その式のセルも `src` の中にあるもの）。
+    fn spilled_in(&self, src: &Range4) -> HashSet<(u64, u32)> {
+        let mut out = HashSet::new();
+        for (&(r, c), &(h, w)) in self.formulas.spills.range((src.0, 0)..=(src.2, u32::MAX)) {
+            if (src.1..=src.3).contains(&c) {
+                for row in r..=(r + h - 1).min(src.2) {
+                    out.extend((c..=(c + w - 1).min(src.3)).map(|c| (row, c)));
+                }
+                out.remove(&(r, c));
+            }
+        }
+        out
     }
 }
 
@@ -98,6 +101,8 @@ impl Workbook {
             }
         }
         if what != What::Formats {
+            s.cut_shared(dst);
+            let spilled = from.spilled_in(&src);
             let down = h == 1 && dst.2 - dst.0 >= DOWN_MIN && s.view.rows.is_none();
             let bottom = if down { dst.0 } else { dst.2 };
             for r in dst.0..=bottom {
@@ -111,7 +116,7 @@ impl Workbook {
                             if s.set_formula(ctx, r, c, &text).is_ok() {
                                 continue;
                             }
-                        } else if from.spilled_in(&src, sr, sc) {
+                        } else if spilled.contains(&(from.source_row(sr), sc)) {
                             s.set(ctx, r, c, Value::Empty)?;
                             continue;
                         }
@@ -155,15 +160,7 @@ impl Workbook {
                 _ => cols.push((c, c, runs)),
             }
         }
-        let mut rows: Vec<(u64, u64)> = Vec::new();
-        for r in dst.0..=dst.2 {
-            let r = s.source_row(r);
-            match rows.last_mut() {
-                Some(l) if l.1 + 1 == r => l.1 = r,
-                _ => rows.push((r, r)),
-            }
-        }
-        for (a, b) in rows {
+        for (a, b) in s.source_runs(dst.0, dst.2) {
             s.styles.clear(Rect::new(a, dst.1, b, dst.3));
         }
         for (l, r, runs) in cols {
@@ -209,14 +206,9 @@ impl Workbook {
     ) -> io::Result<()> {
         let old = self.sheets[from].clone();
         let s = &mut self.sheets[from];
-        for r in src.0..=src.2 {
-            for c in src.1..=src.3 {
-                s.set(ctx, r, c, Value::Empty)?;
-            }
-        }
-        for r in src.0..=src.2 {
-            let r = s.source_row(r);
-            s.styles.clear(Rect::new(r, src.1, r, src.3));
+        s.clear_cells(ctx, src)?;
+        for (a, b) in s.source_runs(src.0, src.2) {
+            s.styles.clear(Rect::new(a, src.1, b, src.3));
         }
         s.unmerge(&Rect::new(src.0, src.1, src.2, src.3));
         let (dr, dc) = (
@@ -275,7 +267,7 @@ impl Workbook {
                 },
             })
         };
-        each_formula(self, &mut |home, spot, f| {
+        each_formula(self, &|home, spot, f| {
             f.map(|e| {
                 yy_formula::map_refs(e, &|r| {
                     let a = &r.area;

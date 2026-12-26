@@ -1334,7 +1334,7 @@ pub(super) fn read(input: Input<'_>, r: EntryReader, meter: &mut Meter<'_>) -> i
         sheet.hidden_rows.add(from, u64::MAX - 1);
     }
     let whole = merges.len();
-    sheet.merges = Arc::new(apart(merges));
+    sheet.merges = Arc::new(apart(merges).into());
     if sheet.merges.len() < whole {
         lost.add("結合セルの一部");
     }
@@ -1347,7 +1347,7 @@ pub(super) fn read(input: Input<'_>, r: EntryReader, meter: &mut Meter<'_>) -> i
     sheet.formulas.cells = Arc::new(runs.cells);
     sheet.formulas.results = Arc::new(runs.results);
     sheet.formulas.spills = Arc::new(runs.spills);
-    sheet.formulas.shared = Arc::new(runs.shared);
+    sheet.formulas.shared = Arc::new(runs.shared.into());
     // 行の高さ: 既定の高さの何倍か
     let base = if default_pt.is_finite() && default_pt > 1.0 {
         default_pt

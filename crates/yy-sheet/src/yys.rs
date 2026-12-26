@@ -497,7 +497,7 @@ fn put13(book: &mut Workbook, ext: Ext13) {
         let Some(s) = book.sheets.get_mut(i as usize) else {
             continue;
         };
-        if let Some(l) = s.styles.layers_mut().get_mut(k as usize) {
+        if let Some(l) = s.styles.layer_mut(k as usize) {
             l.style.more = m.more;
             if m.align.is_some() {
                 l.style.align = m.align;

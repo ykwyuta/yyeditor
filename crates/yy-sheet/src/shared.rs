@@ -58,7 +58,7 @@ impl Shared {
     }
 
     /// `r0..=r1` の部分（1 行目の式をずらす。結果は計算し直す）。
-    fn part(&self, r0: u64, r1: u64) -> Shared {
+    pub(crate) fn part(&self, r0: u64, r1: u64) -> Shared {
         Shared {
             col: self.col,
             r0,
