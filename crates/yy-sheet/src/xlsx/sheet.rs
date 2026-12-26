@@ -10,9 +10,10 @@ use std::sync::Arc;
 
 use yy_formula::{Area, Expr};
 
+use super::extra;
 use super::read::{Meter, Strings, rich_text};
 use super::styles::Xfs;
-use super::xml::{Event, Xml, decode_x};
+use super::xml::{Elem, Event, Xml, decode_x};
 use super::zip::{EntryReader, invalid};
 use super::{Lost, MAX_COLS, MAX_ROWS};
 use crate::chunk::{self, Builder, CellRef, Chunk, Data};
@@ -63,10 +64,26 @@ pub(super) struct Input<'a> {
     pub filtered: Vec<(u64, u64)>,
 }
 
+/// ほかの部品を使う設定（番号は、関連を読んでから解く）。
+#[derive(Default)]
+pub(super) struct Linked {
+    /// 囲む要素の名前空間の宣言
+    pub ns: Vec<(String, String)>,
+    /// 外のリンク（リンクの番号・関連の番号）
+    pub links: Vec<(usize, String)>,
+    pub controls: Vec<(bool, Elem)>,
+    pub exts: Vec<Elem>,
+    /// メモなどの枠・ヘッダーの画像・背景の画像
+    pub legacy: Option<String>,
+    pub legacy_head: Option<String>,
+    pub picture: Option<String>,
+}
+
 pub(super) struct Output {
     pub sheet: Sheet,
     /// 図の関連の番号
     pub drawing: Option<String>,
+    pub linked: Linked,
     /// 計算できず、保存されていた値のままの式の数
     pub kept: u64,
     /// 値が保存されていない式がある
@@ -964,6 +981,17 @@ fn fit_runs(r: Arc<Rich>, cell: Option<&Style>, base: &BaseFont) -> Arc<Rich> {
     }
 }
 
+/// スライサー・タイムラインの一覧の拡張か。
+fn slicer_ext(uri: &str) -> bool {
+    [
+        "{A8765BA9-456A-4dab-B4F3-ACF838C121DE}",
+        "{3A4CF648-6AED-40f4-86FF-DC5316D8AED3}",
+        "{7E03D99C-DC04-49d9-9315-930204A7B6E9}",
+    ]
+    .iter()
+    .any(|u| u.eq_ignore_ascii_case(uri))
+}
+
 pub(super) fn read(input: Input<'_>, r: EntryReader, meter: &mut Meter<'_>) -> io::Result<Output> {
     let Input {
         ctx,
@@ -1054,6 +1082,14 @@ pub(super) fn read(input: Input<'_>, r: EntryReader, meter: &mut Meter<'_>) -> i
     let mut hidden: Vec<u64> = Vec::new();
     let mut merges: Vec<Rect> = Vec::new();
     let mut conds = super::cond::Reader::default();
+    let mut extra = extra::Reader::default();
+    let mut linked = Linked::default();
+    let parse = |t: &str| {
+        Formula::from_expr(super::read::localize(
+            yy_formula::parse_file(t),
+            &book.links,
+        ))
+    };
     loop {
         if inline {
             // `<is>` の中身
@@ -1190,8 +1226,8 @@ pub(super) fn read(input: Input<'_>, r: EntryReader, meter: &mut Meter<'_>) -> i
                     if t.flag("hidden") == Some(true) {
                         hidden.push(row);
                     }
-                    if t.num::<u32>("outlineLevel").is_some_and(|l| l > 0) {
-                        lost.add("行・列のグループ化");
+                    if let Some(l) = t.num::<u8>("outlineLevel") {
+                        extra.extra.row_levels.push(row, row, l);
                     }
                     count += 1;
                     if count % 1024 == 0 {
@@ -1222,8 +1258,8 @@ pub(super) fn read(input: Input<'_>, r: EntryReader, meter: &mut Meter<'_>) -> i
                             map.insert(c, (w - pad).clamp(0.1, 255.0));
                         }
                     }
-                    if t.num::<u32>("outlineLevel").is_some_and(|l| l > 0) {
-                        lost.add("行・列のグループ化");
+                    if let Some(l) = t.num::<u8>("outlineLevel") {
+                        extra.extra.col_levels.push(u64::from(a), u64::from(b), l);
                     }
                     if b - a >= 1000
                         && !away
@@ -1259,7 +1295,17 @@ pub(super) fn read(input: Input<'_>, r: EntryReader, meter: &mut Meter<'_>) -> i
                     };
                     sheet.frozen = (n("ySplit"), n("xSplit"));
                 }
-                "worksheet" => root = true,
+                "worksheet" | "chartsheet" => {
+                    root = true;
+                    let ns = t.attrs().filter_map(|(n, v)| {
+                        let p = match n {
+                            "xmlns" => "",
+                            n => n.strip_prefix("xmlns:")?,
+                        };
+                        Some((p.to_owned(), super::xml::unescape(v).into_owned()))
+                    });
+                    linked.ns = ns.take(100).collect();
+                }
                 "mergeCell" => {
                     let r = t.raw("ref").and_then(super::cond::range);
                     match r.filter(|_| merges.len() < MERGES_MAX) {
@@ -1269,36 +1315,40 @@ pub(super) fn read(input: Input<'_>, r: EntryReader, meter: &mut Meter<'_>) -> i
                 }
                 "conditionalFormatting" => {
                     let sqref = t.attr("sqref").map(|s| s.into_owned());
-                    let links = &book.links;
-                    conds.read(&mut x, sqref, &xfs.colors, &xfs.dxfs, &|t| {
-                        Formula::from_expr(super::read::localize(yy_formula::parse_file(t), links))
-                    })?;
+                    conds.read(&mut x, sqref, &xfs.colors, &xfs.dxfs, &parse)?;
                 }
                 "sheetView" => sheet.no_grid = t.flag("showGridLines") == Some(false),
                 "tabColor" => sheet.tab = xfs.colors.get(&t).filter(|c| *c != NO_COLOR),
-                "dataValidation" => lost.add("入力規則"),
-                "hyperlink" => lost.add("ハイパーリンク（文字は残ります）"),
-                "autoFilter" => {
-                    lost.add("オートフィルター（隠れた行は隠れたままです）");
-                    let area = t.raw("ref").and_then(area_ref);
-                    if let Some(a) = area {
+                n if extra::handles(n) => {
+                    if n == "autoFilter"
+                        && let Some(a) = t.raw("ref").and_then(area_ref)
+                    {
                         filtered.push((a.r0, a.r1));
                     }
-                    x.skip()?;
+                    let head = Elem::of(&t);
+                    let e = x.tree(head)?;
+                    extra.add(&e, &xfs.colors, &xfs.dxfs, &parse);
                 }
-                "sheetProtection" => lost.add("シートの保護"),
                 "drawing" => drawing = t.rel("id").map(|s| s.into_owned()),
-                "picture" => lost.add("シートの背景の画像"),
-                "oleObject" | "control" => lost.add("埋め込みのオブジェクト・コントロール"),
-                "pageSetup" | "headerFooter" | "rowBreaks" | "colBreaks" => {
-                    lost.add("印刷の設定");
-                    x.skip()?;
+                "legacyDrawing" => linked.legacy = t.rel("id").map(|s| s.into_owned()),
+                "legacyDrawingHF" => linked.legacy_head = t.rel("id").map(|s| s.into_owned()),
+                "picture" => linked.picture = t.rel("id").map(|s| s.into_owned()),
+                "oleObject" | "control" => {
+                    let head = Elem::of(&t);
+                    let e = x.tree(head)?;
+                    let ole = e.name == "oleObject";
+                    // 前の版向けの同じもの（`Fallback`）は読まない
+                    let id = e.str("shapeId");
+                    let same = |c: &(bool, Elem)| c.0 == ole && c.1.str("shapeId") == id;
+                    if !linked.controls.iter().any(same) && linked.controls.len() < 65_536 {
+                        linked.controls.push((ole, e));
+                    }
+                }
+                "ext" if t.raw("uri").is_some_and(slicer_ext) => {
+                    let head = Elem::of(&t);
+                    linked.exts.push(x.tree(head)?);
                 }
                 "scenarios" => lost.add("シナリオ"),
-                "sparklineGroup" => {
-                    lost.add("スパークライン");
-                    x.skip()?;
-                }
                 _ => {}
             },
         }
@@ -1342,6 +1392,11 @@ pub(super) fn read(input: Input<'_>, r: EntryReader, meter: &mut Meter<'_>) -> i
         lost.add("条件付き書式の一部");
     }
     sheet.conds = Arc::new(conds.finish());
+    for l in std::mem::take(&mut extra.lost) {
+        lost.add(l);
+    }
+    linked.links = extra.link_rels;
+    sheet.extra = Arc::new(extra.extra);
     let runs = rd.runs;
     // 見出しの行にかかる共有式はない（1 行目に式があれば見出しにしない）
     sheet.formulas.cells = Arc::new(runs.cells);
@@ -1366,6 +1421,7 @@ pub(super) fn read(input: Input<'_>, r: EntryReader, meter: &mut Meter<'_>) -> i
     Ok(Output {
         sheet,
         drawing,
+        linked,
         kept: runs.kept,
         stale: runs.stale,
     })

@@ -4,13 +4,16 @@
 
 use yy_numfmt::DateSystem;
 
-use super::{AxisRange, Bars, Chart, ChartKind, Legend, Points, Stacking, nice_scale};
+use super::{
+    AxisRange, Bars, Chart, ChartKind, LabelPos, Labels, Legend, Looks, Points, Stacking, TextLook,
+    ex, nice_scale, trend,
+};
 
 /// 系列の色（Office の既定のテーマ）。
 pub const COLORS: [u32; 6] = [0x4472C4, 0xED7D31, 0xA5A5A5, 0xFFC000, 0x5B9BD5, 0x70AD47];
-const TEXT: u32 = 0x404040;
-const AXIS: u32 = 0xBFBFBF;
-const TICK: u32 = 0xE3E3E3;
+pub(super) const TEXT: u32 = 0x404040;
+pub(super) const AXIS: u32 = 0xBFBFBF;
+pub(super) const TICK: u32 = 0xE3E3E3;
 
 /// 題名の文字の大きさ（目盛りの文字に対する。14 ポイントと 9 ポイント）。
 const TITLE: f32 = 14.0 / 9.0;
@@ -32,6 +35,8 @@ pub enum Shape {
     Rect(Box4, u32),
     /// 折れ線（点・太さ・色）
     Line(Vec<(f32, f32)>, f32, u32),
+    /// 点線（点・太さ・色）
+    Dotted(Vec<(f32, f32)>, f32, u32),
     /// 塗った多角形
     Polygon(Vec<(f32, f32)>, u32),
     /// 点（中心・半径・色）
@@ -44,6 +49,7 @@ pub enum Shape {
         /// 目盛りなどの文字に対する大きさ
         size: f32,
         color: u32,
+        bold: bool,
     },
 }
 
@@ -58,7 +64,7 @@ pub struct Metrics<'a> {
 }
 
 /// `i` 番目の色。一巡したら濃さを変えて、隣と見分けられるようにする。
-fn color(i: usize) -> u32 {
+pub(super) fn color(i: usize) -> u32 {
     let c = COLORS[i % COLORS.len()];
     let shade = [1.0, 0.6, 0.8, 0.45][i / COLORS.len() % 4];
     [16, 8, 0].into_iter().fold(0, |out, s| {
@@ -67,22 +73,27 @@ fn color(i: usize) -> u32 {
 }
 
 /// 系列の色（指定がなければ順に）。
-fn series_color(c: &Chart, i: usize) -> u32 {
+pub(super) fn series_color(c: &Chart, i: usize) -> u32 {
     c.series[i].color.unwrap_or_else(|| color(i))
 }
 
 /// 1 本の軸の目盛り。
 #[derive(Clone, Copy)]
-struct Scale {
-    lo: f64,
-    hi: f64,
-    step: f64,
+pub(super) struct Scale {
+    pub(super) lo: f64,
+    pub(super) hi: f64,
+    pub(super) step: f64,
 }
 
 impl Scale {
     /// 目盛りを決める（Excel と同じ決め方）。値の幅が狭くなければ 0 から始め、端に 5% の余裕を取り、
     /// `n` 個以下になる一番細かい間隔にする。`zero` ならいつも 0 を含める。
-    fn new(values: impl Iterator<Item = f64>, zero: bool, n: usize, fixed: AxisRange) -> Scale {
+    pub(super) fn new(
+        values: impl Iterator<Item = f64>,
+        zero: bool,
+        n: usize,
+        fixed: AxisRange,
+    ) -> Scale {
         let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
         for v in values.filter(|v| v.is_finite()) {
             lo = lo.min(v);
@@ -132,7 +143,7 @@ impl Scale {
     }
 
     /// 0〜1 の位置（範囲の外は端）。
-    fn at(self, v: f64) -> f32 {
+    pub(super) fn at(self, v: f64) -> f32 {
         // 大きな値でもあふれないよう、半分にしてから引く
         let span = self.hi / 2.0 - self.lo / 2.0;
         if span <= 0.0 || !span.is_finite() {
@@ -155,45 +166,71 @@ impl Scale {
     }
 }
 
-fn number(v: f64, format: Option<&str>, m: &Metrics<'_>) -> String {
+pub(super) fn number(v: f64, format: Option<&str>, m: &Metrics<'_>) -> String {
     match format {
         Some(f) => yy_numfmt::format_number(f, v, m.dates),
         None => yy_numfmt::general_fit(v, 10).unwrap_or_else(|| yy_numfmt::general(v)),
     }
 }
 
-struct Out<'a> {
-    shapes: Vec<Shape>,
-    m: &'a Metrics<'a>,
+/// 目盛りなどの文字に対する大きさ（既定は 9 ポイント）。
+pub(super) fn scale_of(look: TextLook) -> f32 {
+    look.size.map_or(1.0, |s| (s / 9.0).clamp(0.1, 40.0))
+}
+
+pub(super) struct Out<'a> {
+    pub(super) shapes: Vec<Shape>,
+    pub(super) m: &'a Metrics<'a>,
+    /// 文字の書式（全体の書式で補ったもの）
+    pub(super) looks: Looks,
 }
 
 impl Out<'_> {
-    fn text(&mut self, at: Box4, text: &str, anchor: Anchor) {
-        self.styled(at, text, anchor, 1.0);
-    }
-
-    fn styled(&mut self, at: Box4, text: &str, anchor: Anchor, size: f32) {
+    pub(super) fn text(&mut self, at: Box4, text: &str, anchor: Anchor, look: TextLook) {
         if !text.is_empty() && at.2 > at.0 && at.3 > at.1 {
             self.shapes.push(Shape::Text {
                 at,
                 text: text.chars().take(200).collect(),
                 anchor,
-                size,
-                color: TEXT,
+                size: scale_of(look),
+                color: look.color.unwrap_or(TEXT),
+                bold: look.bold.unwrap_or(false),
             });
         }
     }
 
-    fn line(&mut self, a: (f32, f32), b: (f32, f32), color: u32) {
+    /// 1 行の高さ。
+    pub(super) fn height(&self, look: TextLook) -> f32 {
+        self.m.line * scale_of(look)
+    }
+
+    pub(super) fn width(&self, text: &str, look: TextLook) -> f32 {
+        (self.m.width)(text) * scale_of(look)
+    }
+
+    pub(super) fn line(&mut self, a: (f32, f32), b: (f32, f32), color: u32) {
         self.shapes.push(Shape::Line(vec![a, b], 1.0, color));
     }
 }
 
 /// グラフを `w` × `h` の大きさに配置する（`data` は系列ごとの値）。
 pub fn layout(c: &Chart, data: &[Points], (w, h): (f32, f32), m: &Metrics<'_>) -> Vec<Shape> {
+    let base = c.looks.all;
+    let l = &c.looks;
     let mut o = Out {
         shapes: Vec::new(),
         m,
+        looks: Looks {
+            all: base,
+            title: l.title.or(TextLook {
+                // 題名は、全体の大きさの 1.2 倍（全体の指定がなければ 14 ポイント）
+                size: Some(base.size.map_or(9.0 * TITLE, |s| s * 1.2)),
+                ..base
+            }),
+            legend: l.legend.or(base),
+            ticks: l.ticks.map(|t| t.or(base)),
+            axis_titles: l.axis_titles.map(|t| t.or(base)),
+        },
     };
     if !(w > 20.0 && h > 20.0) {
         return o.shapes;
@@ -216,25 +253,35 @@ pub fn layout(c: &Chart, data: &[Points], (w, h): (f32, f32), m: &Metrics<'_>) -
         String::new()
     };
     if !title.is_empty() && h > line * 4.0 {
-        let bottom = (28.0 * py).max(line * TITLE);
-        o.styled(
+        let look = o.looks.title;
+        let bottom = (28.0 * py).max(o.height(look));
+        o.text(
             (pad, 2.0 * py, w - pad, bottom),
             &title,
             Anchor::Middle,
-            TITLE,
+            look,
         );
         area.1 = (33.0 * py - line / 2.0).max(bottom);
     }
     if c.kind == ChartKind::Other {
-        o.text(area, "この種類のグラフは表示できません", Anchor::Middle);
+        o.text(
+            area,
+            "この種類のグラフは表示できません",
+            Anchor::Middle,
+            base,
+        );
         return o.shapes;
     }
     if data.iter().all(|d| d.vals.iter().all(Option::is_none)) || data.len() != c.series.len() {
-        o.text(area, "値がありません", Anchor::Middle);
+        o.text(area, "値がありません", Anchor::Middle, base);
+        return o.shapes;
+    }
+    if c.kind.is_ex() {
+        ex::draw(c, data, area, &mut o);
         return o.shapes;
     }
     // 凡例（円は項目ごと、ほかは系列ごと）
-    let entries: Vec<(String, u32)> = if c.kind.is_round() {
+    let mut entries: Vec<Entry> = if c.kind.is_round() {
         let d = &data[0];
         (0..d.vals.len())
             .take(200)
@@ -244,7 +291,7 @@ pub fn layout(c: &Chart, data: &[Points], (w, h): (f32, f32), m: &Metrics<'_>) -
                     .get(i)
                     .cloned()
                     .unwrap_or_else(|| (i + 1).to_string());
-                (name, color(i))
+                (name, color(i), Key::Box)
             })
             .collect()
     } else {
@@ -256,40 +303,88 @@ pub fn layout(c: &Chart, data: &[Points], (w, h): (f32, f32), m: &Metrics<'_>) -
                 } else {
                     d.name.clone()
                 };
-                (name, series_color(c, i))
+                let key = match c.series[i].kind.unwrap_or(c.kind) {
+                    ChartKind::Line | ChartKind::Radar => Key::Line,
+                    ChartKind::Scatter | ChartKind::Bubble => Key::Dot,
+                    _ => Key::Box,
+                };
+                (name, series_color(c, i), key)
             })
             .collect()
     };
+    if !c.kind.is_round() {
+        for i in 0..data.len() {
+            for t in &c.series[i].trends {
+                let name = if t.name.is_empty() {
+                    format!("{} ({})", t.kind.label(), entries[i].0)
+                } else {
+                    t.name.clone()
+                };
+                let color = t.color.unwrap_or_else(|| series_color(c, i));
+                entries.push((name, color, Key::Dots));
+            }
+        }
+    }
     legend(c.legend, &entries, &mut area, &mut o);
     if area.2 - area.0 < 20.0 || area.3 - area.1 < 20.0 {
         return o.shapes;
     }
     match c.kind {
         ChartKind::Pie | ChartKind::Doughnut => round(c, data, area, &mut o),
-        ChartKind::Scatter => scatter(c, data, area, &mut o),
+        ChartKind::Scatter | ChartKind::Bubble => scatter(c, data, area, &mut o),
+        ChartKind::Radar => ex::radar(c, data, area, &mut o),
         _ => bars_and_lines(c, data, area, &mut o),
     }
     o.shapes
 }
 
+/// 凡例の見本の形。
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Key {
+    Box,
+    Line,
+    Dot,
+    Dots,
+}
+
+/// 凡例の 1 つ（名前・色・見本）。
+pub(super) type Entry = (String, u32, Key);
+
 /// 凡例を置き、その分だけ `area` を狭める。
-fn legend(at: Legend, entries: &[(String, u32)], area: &mut Box4, o: &mut Out<'_>) {
-    let line = o.m.line;
-    let swatch = line * 0.5;
+pub(super) fn legend(at: Legend, entries: &[Entry], area: &mut Box4, o: &mut Out<'_>) {
+    let look = o.looks.legend;
+    let line = o.height(look);
+    let long = entries.iter().any(|e| matches!(e.2, Key::Line | Key::Dots));
+    let box_side = line * 0.5;
+    let swatch = if long { line * 1.5 } else { box_side };
     let (aw, ah) = (area.2 - area.0, area.3 - area.1);
-    let item = |o: &mut Out<'_>, x: f32, y: f32, right: f32, (name, color): &(String, u32)| {
+    let item = |o: &mut Out<'_>, x: f32, y: f32, right: f32, (name, color, key): &Entry| {
         let mid = y + line / 2.0;
-        o.shapes.push(Shape::Rect(
-            (x, mid - swatch / 2.0, x + swatch, mid + swatch / 2.0),
-            *color,
-        ));
-        o.text((x + swatch + 4.0, y, right, y + line), name, Anchor::Start);
+        let c = x + swatch / 2.0;
+        o.shapes.push(match key {
+            Key::Box => {
+                let r = box_side / 2.0;
+                Shape::Rect((c - r, mid - r, c + r, mid + r), *color)
+            }
+            Key::Line => Shape::Line(vec![(x, mid), (x + swatch, mid)], 2.25, *color),
+            Key::Dots => Shape::Dotted(vec![(x, mid), (x + swatch, mid)], 1.5, *color),
+            Key::Dot => Shape::Dot(c, mid, box_side / 2.0, *color),
+        });
+        o.text(
+            (x + swatch + 4.0, y, right, y + line),
+            name,
+            Anchor::Start,
+            look,
+        );
     };
-    let width = |e: &(String, u32)| (o.m.width)(&e.0) + swatch + 10.0;
+    let widths: Vec<f32> = entries
+        .iter()
+        .map(|e| o.width(&e.0, look) + swatch + 10.0)
+        .collect();
     match at {
         Legend::None => {}
         Legend::Right | Legend::Left => {
-            let lw = entries.iter().map(width).fold(0.0, f32::max).min(aw * 0.4);
+            let lw = widths.iter().copied().fold(0.0, f32::max).min(aw * 0.4);
             let fit = ((ah / line) as usize).max(1);
             let n = entries.len().min(fit);
             let x = if at == Legend::Right {
@@ -307,10 +402,10 @@ fn legend(at: Legend, entries: &[(String, u32)], area: &mut Box4, o: &mut Out<'_
         }
         Legend::Top | Legend::Bottom => {
             // 入るだけ並べて折り返す（3 行まで）
-            let mut rows: Vec<Vec<(f32, &(String, u32))>> = vec![Vec::new()];
+            let mut rows: Vec<Vec<(f32, &Entry)>> = vec![Vec::new()];
             let mut used = vec![0.0f32];
-            for e in entries {
-                let ew = width(e).min(aw);
+            for (e, w) in entries.iter().zip(&widths) {
+                let ew = w.min(aw);
                 if used[rows.len() - 1] + ew > aw && !rows[rows.len() - 1].is_empty() {
                     if rows.len() == 3 {
                         break;
@@ -358,6 +453,7 @@ fn round(c: &Chart, data: &[Points], area: Box4, o: &mut Out<'_>) {
         radius * 0.5
     };
     let thick = (radius - hole) / rings as f32;
+    let mut labels = Vec::new();
     for (k, d) in data.iter().take(rings).enumerate() {
         let (r0, r1) = (hole + thick * k as f32, hole + thick * (k + 1) as f32);
         let vals = || d.vals.iter().map(|v| v.unwrap_or(0.0).abs());
@@ -398,30 +494,194 @@ fn round(c: &Chart, data: &[Points], area: Box4, o: &mut Out<'_>) {
             if part < 1.0 {
                 o.shapes.push(Shape::Line(edge, 1.0, 0xFFFFFF));
             }
+            if let Some(l) = &c.series[k].labels {
+                let a = ((from + part / 2.0) * std::f64::consts::TAU - std::f64::consts::FRAC_PI_2)
+                    as f32;
+                let text = label_text(l, d, i, Some(part), o);
+                let (tw, th) = label_size(&text, l, o);
+                let out = c.kind == ChartKind::Pie
+                    && match l.pos {
+                        LabelPos::OutsideEnd => true,
+                        LabelPos::Auto => (part as f32) * std::f32::consts::TAU * r1 * 0.7 < th,
+                        _ => false,
+                    };
+                let r = match l.pos {
+                    _ if out => r1 + th.max(tw * a.cos().abs()) / 2.0 + 2.0,
+                    LabelPos::InsideEnd | LabelPos::Auto if c.kind == ChartKind::Pie => {
+                        r1 - th.max(tw * a.cos().abs()) / 2.0 - 4.0
+                    }
+                    _ => (r0 + r1) / 2.0,
+                };
+                labels.push((text, (cx + r * a.cos(), cy + r * a.sin()), *l));
+            }
             from = to;
+        }
+    }
+    for (text, at, l) in labels {
+        label_at(&text, at, &l, o);
+    }
+}
+
+/// データ ラベルの文字。
+fn label_text(l: &Labels, d: &Points, j: usize, part: Option<f64>, o: &Out<'_>) -> String {
+    let mut t: Vec<String> = Vec::new();
+    if l.series {
+        t.push(d.name.clone());
+    }
+    if l.category {
+        let name = d.cats.get(j).cloned();
+        t.push(name.unwrap_or_else(|| (j + 1).to_string()));
+    }
+    if l.value
+        && let Some(v) = d.vals.get(j).copied().flatten()
+    {
+        t.push(number(v, d.format.as_deref(), o.m));
+    }
+    if l.percent
+        && let Some(p) = part
+    {
+        t.push(format!("{:.0}%", p * 100.0));
+    }
+    t.retain(|t| !t.is_empty());
+    t.join("; ")
+}
+
+pub(super) fn label_look(l: &Labels, o: &Out<'_>) -> TextLook {
+    l.look.or(o.looks.all)
+}
+
+fn label_size(text: &str, l: &Labels, o: &Out<'_>) -> (f32, f32) {
+    let look = label_look(l, o);
+    (o.width(text, look) + 4.0, o.height(look))
+}
+
+/// 中央の位置に、データ ラベルを置く。
+pub(super) fn label_at(text: &str, (x, y): (f32, f32), l: &Labels, o: &mut Out<'_>) {
+    let (w, h) = label_size(text, l, o);
+    let look = label_look(l, o);
+    let at = (x - w / 2.0, y - h / 2.0, x + w / 2.0, y + h / 2.0);
+    o.text(at, text, Anchor::Middle, look);
+}
+
+/// 棒のデータ ラベル（`flip` は値が負、`across` は横棒）。
+pub(super) fn bar_label(
+    text: &str,
+    b: Box4,
+    (flip, across, inside): (bool, bool, bool),
+    l: &Labels,
+    o: &mut Out<'_>,
+) {
+    let (w, h) = label_size(text, l, o);
+    let pos = match l.pos {
+        LabelPos::Auto if inside => LabelPos::Center,
+        LabelPos::Auto => LabelPos::OutsideEnd,
+        p => p,
+    };
+    let (cx, cy) = ((b.0 + b.2) / 2.0, (b.1 + b.3) / 2.0);
+    // 値の伸びる向きの、端と根元
+    let (end, root, half, dir) = if across {
+        let (e, r) = if flip { (b.0, b.2) } else { (b.2, b.0) };
+        (e, r, w / 2.0, if flip { -1.0 } else { 1.0 })
+    } else {
+        let (e, r) = if flip { (b.3, b.1) } else { (b.1, b.3) };
+        (e, r, h / 2.0, if flip { 1.0 } else { -1.0 })
+    };
+    let v = match pos {
+        LabelPos::InsideEnd => end - dir * half,
+        LabelPos::InsideBase => root + dir * half,
+        LabelPos::OutsideEnd => end + dir * (half + 1.0),
+        _ => (end + root) / 2.0,
+    };
+    let at = if across { (v, cy) } else { (cx, v) };
+    label_at(text, at, l, o);
+}
+
+/// 点のデータ ラベル。
+fn dot_label(text: &str, (x, y): (f32, f32), l: &Labels, o: &mut Out<'_>) {
+    let (w, h) = label_size(text, l, o);
+    let at = match l.pos {
+        LabelPos::Above => (x, y - h / 2.0 - 4.0),
+        LabelPos::Below => (x, y + h / 2.0 + 4.0),
+        LabelPos::Left => (x - w / 2.0 - 4.0, y),
+        LabelPos::Center => (x, y),
+        _ => (x + w / 2.0 + 4.0, y),
+    };
+    label_at(text, at, l, o);
+}
+
+/// 近似曲線。`points` は値の x・y、`at` は画面の位置。
+fn trends(
+    c: &Chart,
+    i: usize,
+    points: &[(f64, f64)],
+    plot: Box4,
+    at: &dyn Fn(f64, f64) -> (f32, f32),
+    o: &mut Out<'_>,
+) {
+    let mut sorted = points.to_vec();
+    sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for t in &c.series[i].trends {
+        let (list, fit) = trend::curve(t, &sorted);
+        let line: Vec<(f32, f32)> = list
+            .iter()
+            .map(|p| at(p.0, p.1))
+            .map(|p| (p.0, p.1.clamp(plot.1, plot.3)))
+            .collect();
+        let color = t.color.unwrap_or_else(|| series_color(c, i));
+        if line.len() > 1 {
+            o.shapes.push(Shape::Dotted(line.clone(), 1.5, color));
+        }
+        if let (Some(f), Some(end)) = (fit, line.last()) {
+            let mut text = Vec::new();
+            if t.equation {
+                text.push(f.equation());
+            }
+            if t.r2 {
+                text.push(format!("R² = {}", trend::short(f.r2)));
+            }
+            let look = o.looks.all;
+            let h = o.height(look);
+            for (k, t) in text.iter().enumerate() {
+                let w = o.width(t, look) + 4.0;
+                let y = (end.1 - h * (text.len() - k) as f32).max(plot.1 + h * k as f32);
+                let right = end.0.min(plot.2);
+                o.text((right - w, y, right, y + h), t, Anchor::End, look);
+            }
         }
     }
 }
 
 /// 軸の題名を置き、その分だけ `area` を狭める（横の軸・縦の軸。縦の軸の題名は軸の上に横書き）。
-fn axis_titles(bottom: &str, left: &str, area: &mut Box4, o: &mut Out<'_>) {
-    let line = o.m.line;
+pub(super) fn axis_titles(
+    (bottom, bottom_look): (&str, TextLook),
+    (left, left_look): (&str, TextLook),
+    area: &mut Box4,
+    o: &mut Out<'_>,
+) {
+    let line = o.height(left_look);
     if !left.is_empty() {
-        o.text((area.0, area.1, area.2, area.1 + line), left, Anchor::Start);
+        o.text(
+            (area.0, area.1, area.2, area.1 + line),
+            left,
+            Anchor::Start,
+            left_look,
+        );
         area.1 += line;
     }
+    let line = o.height(bottom_look);
     if !bottom.is_empty() {
         o.text(
             (area.0, area.3 - line, area.2, area.3),
             bottom,
             Anchor::Middle,
+            bottom_look,
         );
         area.3 -= line;
     }
 }
 
 /// 縦の値の軸（目盛りの線と数字）。数字は `x` の左（`right` なら右）に置く。
-fn value_axis(
+pub(super) fn value_axis(
     s: Scale,
     labels: &[(f64, String)],
     plot: Box4,
@@ -429,7 +689,8 @@ fn value_axis(
     right: bool,
     o: &mut Out<'_>,
 ) {
-    let line = o.m.line;
+    let look = o.looks.ticks[1];
+    let line = o.height(look);
     for (v, text) in labels {
         let y = plot.3 - s.at(*v) * (plot.3 - plot.1);
         if !right {
@@ -447,38 +708,44 @@ fn value_axis(
                     Anchor::End,
                 )
             };
-            o.text(at, text, anchor);
+            o.text(at, text, anchor, look);
         }
     }
 }
 
-fn axis_labels(s: Scale, format: Option<&str>, m: &Metrics<'_>) -> (Vec<(f64, String)>, f32) {
+pub(super) fn axis_labels(
+    s: Scale,
+    format: Option<&str>,
+    look: TextLook,
+    o: &Out<'_>,
+) -> (Vec<(f64, String)>, f32) {
+    let m = o.m;
     let v: Vec<(f64, String)> = s
         .ticks()
         .into_iter()
         .map(|t| (t, number(t, format, m)))
         .collect();
-    let w = v.iter().map(|l| (m.width)(&l.1)).fold(0.0, f32::max) + 4.0;
+    let w = v.iter().map(|l| o.width(&l.1, look)).fold(0.0, f32::max) + 4.0;
     (v, w)
 }
 
 /// 縦の軸の高さ（ポイント）に合う目盛りの数（Excel で測った値）。
-fn ticks_up(len: f32) -> usize {
+pub(super) fn ticks_up(len: f32) -> usize {
     ((len + 0.3) / 12.0).clamp(1.0, 10.0) as usize
 }
 
 /// 横の軸の幅（ポイント）に合う目盛りの数。数字の幅 `each`（ポイント）が広ければ減らす。
-fn ticks_across(len: f32, each: f32) -> usize {
+pub(super) fn ticks_across(len: f32, each: f32) -> usize {
     (len / each.max(33.0) + 0.3).clamp(1.0, 10.0) as usize
 }
 
 /// 項目名を置く帯の高さ。
-fn strip(m: &Metrics<'_>) -> f32 {
-    m.line.max(21.0 * m.point.1)
+pub(super) fn strip(o: &Out<'_>) -> f32 {
+    o.height(o.looks.ticks[0]).max(21.0 * o.m.point.1)
 }
 
 /// 1 つの項目の幅 `slot` に `n` 本の棒を並べる（棒の幅・最初の棒の位置・次の棒までの間隔）。
-fn bar_places(slot: f32, n: usize, b: Bars) -> (f32, f32, f32) {
+pub(super) fn bar_places(slot: f32, n: usize, b: Bars) -> (f32, f32, f32) {
     let n = n.max(1) as f32;
     let step = 1.0 - f32::from(b.overlap.clamp(-100, 100)) / 100.0;
     let gap = f32::from(b.gap.min(500)) / 100.0;
@@ -492,7 +759,8 @@ type Totals = ((bool, ChartKind), Vec<f64>, Vec<f64>, Vec<f64>);
 /// 縦棒・横棒・折れ線・面（組み合わせも）。
 fn bars_and_lines(c: &Chart, data: &[Points], mut area: Box4, o: &mut Out<'_>) {
     let m = o.m;
-    let line = m.line;
+    let [x_look, y_look] = o.looks.ticks;
+    let line = o.height(x_look);
     let horizontal = c.kind == ChartKind::Bar;
     let kind = |i: usize| {
         let k = c.series[i].kind.unwrap_or(c.kind);
@@ -559,12 +827,19 @@ fn bars_and_lines(c: &Chart, data: &[Points], mut area: Box4, o: &mut Out<'_>) {
         );
     }
     let has2 = (0..data.len()).any(secondary) && !(0..data.len()).all(secondary);
+    let axis_look = o.looks.axis_titles;
     let (bottom_title, left_title) = if horizontal {
-        (&c.y_title, &c.x_title)
+        ((&*c.y_title, axis_look[1]), (&*c.x_title, axis_look[0]))
     } else {
-        (&c.x_title, &c.y_title)
+        ((&*c.x_title, axis_look[0]), (&*c.y_title, axis_look[1]))
     };
     axis_titles(bottom_title, left_title, &mut area, o);
+    // 図形を足しながらでも測れるよう、測るだけの側を分ける
+    let gauge = Out {
+        shapes: Vec::new(),
+        m,
+        looks: o.looks,
+    };
     let axis = |second: bool, ticks: usize| {
         let on = |i: &usize| !has2 || secondary(*i) == second;
         let zero = c.stacking == Stacking::Percent
@@ -587,7 +862,7 @@ fn bars_and_lines(c: &Chart, data: &[Points], mut area: Box4, o: &mut Out<'_>) {
                 .find(on)
                 .and_then(|i| data[i].format.as_deref())
         };
-        let (labels, w) = axis_labels(s, format, m);
+        let (labels, w) = axis_labels(s, format, y_look, &gauge);
         (s, labels, w)
     };
     let cat = |j: usize| -> String {
@@ -605,12 +880,12 @@ fn bars_and_lines(c: &Chart, data: &[Points], mut area: Box4, o: &mut Out<'_>) {
     // 項目名の幅（多ければ間を空けて調べる）
     let cat_w = (0..n)
         .step_by(n.div_ceil(200))
-        .map(|j| (m.width)(&cat(j)))
+        .map(|j| o.width(&cat(j), x_look))
         .fold(0.0, f32::max);
     if horizontal {
         let lw = cat_w.min((area.2 - area.0) * 0.4) + 6.0;
         let (_, _, tick_w) = axis(false, 10);
-        let under = strip(m);
+        let under = strip(o).max(o.height(y_look));
         let plot = (area.0 + lw, area.1, area.2, area.3 - under);
         if plot.2 - plot.0 < 5.0 || plot.3 - plot.1 < 5.0 {
             return;
@@ -627,6 +902,7 @@ fn bars_and_lines(c: &Chart, data: &[Points], mut area: Box4, o: &mut Out<'_>) {
                 (x - tick_w, plot.3 + 1.0, x + tick_w, plot.3 + under),
                 text,
                 Anchor::Middle,
+                y_look,
             );
         }
         let slot = (plot.3 - plot.1) / n as f32;
@@ -636,6 +912,7 @@ fn bars_and_lines(c: &Chart, data: &[Points], mut area: Box4, o: &mut Out<'_>) {
             1
         };
         let (bw, first, next) = bar_places(slot, bars, c.bars);
+        let mut labels = Vec::new();
         let zero = x_at(0.0);
         for (i, sp) in spans.iter().enumerate() {
             let k = if c.stacking == Stacking::None { i } else { 0 };
@@ -644,11 +921,17 @@ fn bars_and_lines(c: &Chart, data: &[Points], mut area: Box4, o: &mut Out<'_>) {
                 // 最初の項目・系列が下（Excel と同じ）
                 let y = plot.3 - slot * j as f32 - first - next * k as f32;
                 let (xa, xb) = (x_at(a), x_at(b));
-                o.shapes.push(Shape::Rect(
-                    (xa.min(xb), y - bw.max(1.0), xa.max(xb), y),
-                    series_color(c, i),
-                ));
+                let r = (xa.min(xb), y - bw.max(1.0), xa.max(xb), y);
+                o.shapes.push(Shape::Rect(r, series_color(c, i)));
+                if let Some(l) = &c.series[i].labels {
+                    let text = label_text(l, &data[i], j, None, o);
+                    labels.push((text, r, b < a, *l));
+                }
             }
+        }
+        let inside = c.stacking != Stacking::None;
+        for (text, r, flip, l) in labels {
+            bar_label(&text, r, (flip, true, inside), &l, o);
         }
         o.line((zero, plot.1), (zero, plot.3), AXIS);
         let every = (line / slot).ceil().max(1.0) as usize;
@@ -658,11 +941,13 @@ fn bars_and_lines(c: &Chart, data: &[Points], mut area: Box4, o: &mut Out<'_>) {
                 (area.0, y - line / 2.0, plot.0 - 4.0, y + line / 2.0),
                 &cat(j),
                 Anchor::End,
+                x_look,
             );
         }
         return;
     }
-    let under = strip(m);
+    let under = strip(o);
+    let line = o.height(y_look);
     let ticks = ticks_up((area.3 - area.1 - line / 2.0 - under) / m.point.1);
     let (s1, labels1, w1) = axis(false, ticks);
     let second = has2.then(|| axis(true, ticks));
@@ -709,6 +994,7 @@ fn bars_and_lines(c: &Chart, data: &[Points], mut area: Box4, o: &mut Out<'_>) {
     let columns: Vec<usize> = (0..data.len())
         .filter(|i| kind(*i) == ChartKind::Column)
         .collect();
+    let mut labels = Vec::new();
     // 第 1 軸と第 2 軸の棒は、別に並べて重ねる
     for second in [false, true] {
         let columns: Vec<usize> = columns
@@ -729,10 +1015,12 @@ fn bars_and_lines(c: &Chart, data: &[Points], mut area: Box4, o: &mut Out<'_>) {
                 let Some((a, b)) = *v else { continue };
                 let x = plot.0 + slot * j as f32 + first + next * k as f32;
                 let (ya, yb) = (y_at(s, a), y_at(s, b));
-                o.shapes.push(Shape::Rect(
-                    (x, ya.min(yb), x + bw.max(1.0), ya.max(yb)),
-                    series_color(c, i),
-                ));
+                let r = (x, ya.min(yb), x + bw.max(1.0), ya.max(yb));
+                o.shapes.push(Shape::Rect(r, series_color(c, i)));
+                if let Some(l) = &c.series[i].labels {
+                    let text = label_text(l, &data[i], j, None, o);
+                    labels.push((text, r, b < a, *l));
+                }
             }
         }
     }
@@ -750,6 +1038,42 @@ fn bars_and_lines(c: &Chart, data: &[Points], mut area: Box4, o: &mut Out<'_>) {
             .collect();
         polyline(&points, c.series[i].markers, series_color(c, i), o);
     }
+    if c.stacking == Stacking::None {
+        for (i, d) in data.iter().enumerate() {
+            let s = scale(i);
+            let p: Vec<(f64, f64)> = (0..n)
+                .filter_map(|j| Some(((j + 1) as f64, d.vals.get(j).copied().flatten()?)))
+                .collect();
+            let at = |x: f64, y: f64| {
+                let step = if edge {
+                    (plot.2 - plot.0) / (n - 1) as f32
+                } else {
+                    slot
+                };
+                (x_at(0) + step * (x as f32 - 1.0), y_at(s, y))
+            };
+            trends(c, i, &p, plot, &at, o);
+        }
+    }
+    let inside = c.stacking != Stacking::None;
+    for (text, r, flip, l) in labels {
+        bar_label(&text, r, (flip, false, inside), &l, o);
+    }
+    for (i, sp) in spans.iter().enumerate() {
+        let (Some(l), false) = (&c.series[i].labels, kind(i) == ChartKind::Column) else {
+            continue;
+        };
+        let s = scale(i);
+        for (j, v) in sp.iter().enumerate() {
+            let Some(v) = v else { continue };
+            let text = label_text(l, &data[i], j, None, o);
+            if kind(i) == ChartKind::Area {
+                label_at(&text, (x_at(j), y_at(s, (v.0 + v.1) / 2.0)), l, o);
+            } else {
+                dot_label(&text, (x_at(j), y_at(s, v.1)), l, o);
+            }
+        }
+    }
     let every = ((cat_w.min(120.0) + 6.0) / slot).ceil().max(1.0) as usize;
     let half = (slot * every as f32 / 2.0).max(4.0);
     for j in (0..n).step_by(every) {
@@ -758,12 +1082,13 @@ fn bars_and_lines(c: &Chart, data: &[Points], mut area: Box4, o: &mut Out<'_>) {
             (x - half, plot.3 + 1.0, x + half, plot.3 + under),
             &cat(j),
             Anchor::Middle,
+            x_look,
         );
     }
 }
 
 /// 線（値のない所で切る）と点。
-fn polyline(points: &[Option<(f32, f32)>], markers: bool, color: u32, o: &mut Out<'_>) {
+pub(super) fn polyline(points: &[Option<(f32, f32)>], markers: bool, color: u32, o: &mut Out<'_>) {
     for run in points.split(Option::is_none) {
         let run: Vec<(f32, f32)> = run.iter().flatten().copied().collect();
         if run.len() > 1 {
@@ -779,7 +1104,8 @@ fn polyline(points: &[Option<(f32, f32)>], markers: bool, color: u32, o: &mut Ou
 /// 散布図。
 fn scatter(c: &Chart, data: &[Points], mut area: Box4, o: &mut Out<'_>) {
     let m = o.m;
-    let line = m.line;
+    let [x_look, y_look] = o.looks.ticks;
+    let line = o.height(y_look);
     // x に数値でないものがあれば 1, 2, 3, …（Excel と同じ）
     let xs: Vec<Vec<f64>> = data
         .iter()
@@ -793,16 +1119,17 @@ fn scatter(c: &Chart, data: &[Points], mut area: Box4, o: &mut Out<'_>) {
                 .collect()
         })
         .collect();
-    axis_titles(&c.x_title, &c.y_title, &mut area, o);
+    let [xt, yt] = o.looks.axis_titles;
+    axis_titles((&c.x_title, xt), (&c.y_title, yt), &mut area, o);
     let all_y = data.iter().flat_map(|d| d.vals.iter().flatten().copied());
-    let under = strip(m);
+    let under = strip(o);
     let ticks = ticks_up((area.3 - area.1 - line / 2.0 - under) / m.point.1);
     let sy = Scale::new(all_y, false, ticks, c.ranges[0]);
     let y_format = data.first().and_then(|d| d.format.as_deref());
-    let (y_labels, yw) = axis_labels(sy, y_format, m);
+    let (y_labels, yw) = axis_labels(sy, y_format, y_look, o);
     let x_format = data.first().and_then(|d| d.x_format.as_deref());
     let sx = |ticks| Scale::new(xs.iter().flatten().copied(), false, ticks, c.ranges[2]);
-    let xw = axis_labels(sx(5), x_format, m).1;
+    let xw = axis_labels(sx(5), x_format, x_look, o).1;
     let plot = (
         area.0 + yw + 4.0,
         area.1 + line / 2.0,
@@ -819,13 +1146,14 @@ fn scatter(c: &Chart, data: &[Points], mut area: Box4, o: &mut Out<'_>) {
     let x_at = |v: f64| plot.0 + sx.at(v) * (plot.2 - plot.0);
     let y_at = |v: f64| plot.3 - sy.at(v) * (plot.3 - plot.1);
     value_axis(sy, &y_labels, plot, Some(area.0), false, o);
-    for (v, text) in axis_labels(sx, x_format, m).0 {
+    for (v, text) in axis_labels(sx, x_format, x_look, o).0 {
         let x = x_at(v);
         o.line((x, plot.1), (x, plot.3), TICK);
         o.text(
             (x - xw, plot.3 + 1.0, x + xw, plot.3 + under),
             &text,
             Anchor::Middle,
+            x_look,
         );
     }
     o.line((plot.0, y_at(0.0)), (plot.2, y_at(0.0)), AXIS);
@@ -839,7 +1167,30 @@ fn scatter(c: &Chart, data: &[Points], mut area: Box4, o: &mut Out<'_>) {
             .collect();
         let color = series_color(c, i);
         let s = &c.series[i];
-        if s.lines {
+        if c.kind == ChartKind::Bubble {
+            // 大きさは面積。いちばん大きい泡は、短い辺の 1/4
+            let big = data
+                .iter()
+                .flat_map(|d| d.sizes.iter().flatten())
+                .fold(0.0f64, |a, b| a.max(*b));
+            let full = (plot.2 - plot.0).min(plot.3 - plot.1) / 8.0;
+            for (j, p) in points.iter().enumerate() {
+                let size = match d.sizes.get(j) {
+                    Some(s) => s.unwrap_or(0.0),
+                    None => big.max(1.0),
+                };
+                let part = if big > 0.0 { size / big } else { 1.0 };
+                if let (Some(p), true) = (p, part > 0.0) {
+                    let r = full * (part as f32).sqrt();
+                    o.shapes.push(Shape::Dot(p.0, p.1, r, color));
+                    let ring = (0..=32).map(|k| {
+                        let a = k as f32 / 32.0 * std::f32::consts::TAU;
+                        (p.0 + r * a.cos(), p.1 + r * a.sin())
+                    });
+                    o.shapes.push(Shape::Line(ring.collect(), 1.0, 0xFFFFFF));
+                }
+            }
+        } else if s.lines {
             polyline(&points, s.markers, color, o);
         } else {
             o.shapes.extend(
@@ -848,6 +1199,25 @@ fn scatter(c: &Chart, data: &[Points], mut area: Box4, o: &mut Out<'_>) {
                     .flatten()
                     .map(|p| Shape::Dot(p.0, p.1, 3.0, color)),
             );
+        }
+        let real: Vec<(f64, f64)> = d
+            .vals
+            .iter()
+            .zip(&xs[i])
+            .filter_map(|(v, x)| Some((*x, (*v)?)))
+            .collect();
+        trends(c, i, &real, plot, &|x, y| (x_at(x), y_at(y)), o);
+        if let Some(l) = &s.labels {
+            for (j, p) in points.iter().enumerate() {
+                if let Some(p) = p {
+                    let mut l = *l;
+                    if c.kind == ChartKind::Bubble && l.pos == LabelPos::Auto {
+                        l.pos = LabelPos::Center;
+                    }
+                    let text = label_text(&l, d, j, None, o);
+                    dot_label(&text, *p, &l, o);
+                }
+            }
         }
     }
 }
@@ -990,6 +1360,7 @@ mod tests {
                                     }
                                     Shape::Line(p, ..) | Shape::Polygon(p, _) => p,
                                     Shape::Dot(x, y, ..) => vec![(x, y)],
+                                    Shape::Dotted(p, ..) => p,
                                 };
                                 for (x, y) in p {
                                     assert!(

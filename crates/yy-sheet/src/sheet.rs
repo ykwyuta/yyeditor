@@ -149,6 +149,8 @@ pub struct Sheet {
     pub charts: Arc<Vec<crate::chart::Chart>>,
     /// 図形・線・画像
     pub shapes: Arc<Vec<crate::shape::Object>>,
+    /// 入力規則・メモ・リンク・印刷・保護などの設定
+    pub extra: Arc<crate::extra::Extra>,
     /// 既定の寸法（`.xlsx` から読んだもの。なければ日本語版 Excel の標準）
     pub base: Option<Arc<crate::geom::Base>>,
 }
@@ -265,6 +267,9 @@ impl Sheet {
         if !self.conds.is_empty() {
             Arc::make_mut(&mut self.conds).retain_mut(|r| r.shift(edit));
         }
+        if self.extra.has_cells() {
+            Arc::make_mut(&mut self.extra).shift(edit);
+        }
         if !self.charts.is_empty() {
             let mut kept = Vec::new();
             let mut at = pins.charts.iter();
@@ -292,6 +297,29 @@ impl Sheet {
             pins.shapes = kept;
         }
         self.repin_objects(&pins);
+    }
+
+    /// 閉じたグループの印（`+`）を付ける行・列（集計の行・列）。
+    pub fn folded(&self, rows: bool) -> std::collections::BTreeSet<u64> {
+        let x = &self.extra;
+        let (levels, before, hidden) = if rows {
+            (&x.row_levels, x.sum_above, &self.hidden_rows)
+        } else {
+            (&x.col_levels, x.sum_left, &self.hidden_cols)
+        };
+        let mut out = std::collections::BTreeSet::new();
+        for level in 1..=levels.max() {
+            for (a, b) in levels.groups(level) {
+                if hidden.find(a).is_some_and(|h| h.1 >= b) {
+                    out.extend(if before {
+                        a.checked_sub(1)
+                    } else {
+                        Some(b + 1)
+                    });
+                }
+            }
+        }
+        out
     }
 
     /// 格子の行の、絞り込み・並べ替えをしないときの行（行番号の表示・セルの名前に使う）。
@@ -1211,6 +1239,12 @@ pub struct Workbook {
     pub links: Arc<Vec<crate::links::Link>>,
     /// ブックに書かれていたテーブルの見た目
     pub table_looks: Arc<Vec<crate::table_look::TableLook>>,
+    /// ピボットテーブルのもとのデータ
+    pub caches: Arc<Vec<crate::pivot::Cache>>,
+    /// スライサーのもとなど、ブックの拡張の設定（`<ext>` の全体）
+    pub exts: Arc<Vec<crate::extra::Frag>>,
+    /// ブックの保護
+    pub protect: Option<Arc<crate::extra::BookProtect>>,
     /// ファイルの場所（保存していなければ `None`。`CELL("filename")` 用）
     pub file: Option<Arc<str>>,
 }
@@ -1300,6 +1334,9 @@ impl Default for Workbook {
             names: Arc::default(),
             links: Arc::default(),
             table_looks: Arc::default(),
+            caches: Arc::default(),
+            exts: Arc::default(),
+            protect: None,
             file: None,
         }
     }
@@ -1591,6 +1628,7 @@ mod tests {
             links: Arc::default(),
             table_looks: Arc::default(),
             file: None,
+            ..Workbook::default()
         };
         crate::formula::recalc(&mut book, &ctx);
         let s = &book.sheets[0];
@@ -1635,6 +1673,7 @@ mod tests {
                 links: Arc::default(),
                 table_looks: Arc::default(),
                 file: None,
+                ..Workbook::default()
             },
         );
         let s = &doc.book.sheets[0];

@@ -25,6 +25,51 @@ use crate::{Context, Workbook};
 /// 1 枚のシートに置ける図形の数。
 pub const MAX_OBJECTS: usize = 10_000;
 
+/// 図形の種類（できる操作が違う）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sort {
+    /// 図形・線・画像・グループ
+    Shape,
+    SmartArt,
+    Slicer,
+    Timeline,
+    Ink,
+    /// フォームのボタンなど・埋め込みオブジェクト（番号）
+    Control(u32),
+    /// そのほか（動かすことだけできる）
+    Other,
+}
+
+impl Object {
+    pub fn sort(&self) -> Sort {
+        let head = |n: &str| {
+            let i = self.xml.find(|c: char| c.is_ascii_whitespace() || c == '>');
+            self.xml[..i.unwrap_or(0)].ends_with(n)
+        };
+        let has = |n: &str| self.xml.contains(n);
+        if let Some(id) = crate::xlsx::control_id(&self.xml) {
+            return Sort::Control(id);
+        }
+        if head("graphicFrame") || head("AlternateContent") {
+            return if has("relIds ") {
+                Sort::SmartArt
+            } else if has(":timeslicer ") {
+                Sort::Timeline
+            } else if has(":slicer ") {
+                Sort::Slicer
+            } else if has("contentPart ") {
+                Sort::Ink
+            } else {
+                Sort::Other
+            };
+        }
+        if head("contentPart") {
+            return Sort::Ink;
+        }
+        Sort::Shape
+    }
+}
+
 /// 画像などのファイル。
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct Media {
@@ -36,7 +81,7 @@ pub struct Media {
 /// 図形の XML が使う、ほかの部品。
 #[derive(Clone, Debug)]
 pub struct Link {
-    /// 関連の種類（`image`・`hyperlink`・`hdphoto`）
+    /// 関連の種類（`image`・`hyperlink`・`hdphoto`。ほかの部品では URL の全体）
     pub kind: String,
     pub to: Target,
 }
@@ -49,6 +94,20 @@ pub enum Target {
         target: String,
         external: bool,
     },
+    Part(Arc<Blob>),
+}
+
+/// 中身を変えずに残す部品（SmartArt の中身・コントロールの設定など）。
+#[derive(Debug, Default)]
+pub struct Blob {
+    /// 書き戻すときの名前（番号と拡張子を除いたもの。`diagrams/data` など）
+    pub name: String,
+    pub ext: String,
+    /// 内容の種類
+    pub ctype: String,
+    pub bytes: Vec<u8>,
+    /// つながる部品（関連の番号と、先）
+    pub links: Vec<(String, Link)>,
 }
 
 /// 図形。
@@ -67,6 +126,8 @@ pub struct Object {
     pub client: String,
     /// 文字を取るセル
     pub text_links: Vec<Formula>,
+    /// 中のグラフ（XML では [`CHART`] と番号）
+    pub charts: Vec<crate::chart::Chart>,
     pub view: Arc<View>,
 }
 
@@ -74,6 +135,8 @@ pub struct Object {
 pub(crate) const REL: &str = "yy:rel:";
 /// 文字をセルから取る図形の、参照の印（続けて番号）。
 pub(crate) const TEXT_LINK: &str = "yy:text:";
+/// グループの中のグラフの印（続けて番号）。
+pub(crate) const CHART: &str = "yy:chart:";
 
 /// 画面に出すための中身（グループの中は平らに並べる）。
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -105,6 +168,8 @@ pub struct Part {
     pub line: Option<Stroke>,
     pub image: Option<Picture>,
     pub text: Option<Body>,
+    /// グラフ（[`Object::charts`] の番号）
+    pub chart: Option<usize>,
 }
 
 impl Part {
@@ -245,6 +310,28 @@ pub struct Run {
     pub color: u32,
     /// フォントの名前（空なら既定）
     pub font: String,
+}
+
+/// 1 つの書式の文字。`align` は 0: 左、1: 中央。
+pub(crate) fn plain_text(text: &str, align: u8) -> Body {
+    let runs = |t: &str| {
+        vec![Run {
+            text: t.to_owned(),
+            size: 9.0,
+            font: "Yu Gothic UI".into(),
+            ..Run::default()
+        }]
+    };
+    let paras = text.lines().map(|t| Para {
+        align,
+        runs: runs(t),
+    });
+    Body {
+        paras: paras.collect(),
+        anchor: 1,
+        inset: (3.0, 1.0, 3.0, 1.0),
+        ..Body::default()
+    }
 }
 
 /// セルの値を出す図形の、今の値にしたもの（セルを見ない図形なら `None`）。

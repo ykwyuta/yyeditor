@@ -430,6 +430,12 @@ pub(crate) fn each_formula(
                 .iter_mut()
                 .for_each(|c| c.each_ref(&mut |x| f(i, Spot::One, x)));
         }
+        if s.shapes.iter().any(|c| !c.charts.is_empty()) {
+            Arc::make_mut(&mut s.shapes)
+                .iter_mut()
+                .flat_map(|c| &mut c.charts)
+                .for_each(|c| c.each_ref(&mut |x| f(i, Spot::One, x)));
+        }
         if s.shapes.iter().any(|c| !c.text_links.is_empty()) {
             Arc::make_mut(&mut s.shapes)
                 .iter_mut()
@@ -450,6 +456,9 @@ pub(crate) fn each_formula(
                 .iter_mut()
                 .flat_map(|r| r.formulas_mut())
                 .for_each(|x| f(i, Spot::Area, x));
+        }
+        if s.extra.has_formulas() {
+            Arc::make_mut(&mut s.extra).each_formula(&mut |spot, x| f(i, spot, x));
         }
         if !s.tables.is_empty() {
             Arc::make_mut(&mut s.tables)

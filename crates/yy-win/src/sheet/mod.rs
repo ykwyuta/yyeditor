@@ -19,6 +19,7 @@ mod entry;
 mod fillhandle;
 mod filter;
 mod fixedui;
+mod form;
 mod format;
 mod frame;
 mod look;

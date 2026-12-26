@@ -8,7 +8,8 @@ use std::fmt::Write as _;
 use std::io;
 use std::sync::Arc;
 
-use super::draw::{MAX_RAW, Span, SpanKind, chart, spans};
+use super::draw::{MAX_RAW, Span, SpanKind, chart, raw, spans};
+use super::kept::PartCache;
 use super::read::{MAX_PART, Rel, rels};
 use super::xml::{Event, Xml, attrs_of, esc, unescape};
 use super::zip::Zip;
@@ -16,16 +17,11 @@ use super::{Lost, MAX_COLS, MAX_ROWS};
 use crate::chart::{Chart, ChartKind, Corner, MAX_CHARTS};
 use crate::formula::Formula;
 use crate::geom::{PX, Placement};
-use crate::shape::{Link, Look, MAX_OBJECTS, Media, Object, REL, TEXT_LINK, Target, view};
+use crate::shape::{Blob, CHART, Link, Look, MAX_OBJECTS, Object, REL, TEXT_LINK, Target, view};
 use crate::{Sheet, Workbook};
 
 /// 図の XML の大きさの上限。
 const MAX_DRAWING: usize = 32 << 20;
-/// 1 つの画像と、ブック全体の画像の大きさの上限。
-const MAX_MEDIA: u64 = 64 << 20;
-const MAX_MEDIA_TOTAL: usize = 512 << 20;
-
-const GROUPED: &str = "グループにまとめた図形";
 
 /// 画像の種類（拡張子と、内容の種類）。
 pub(super) fn media_type(ext: &str) -> Option<&'static str> {
@@ -45,39 +41,11 @@ pub(super) fn media_type(ext: &str) -> Option<&'static str> {
     })
 }
 
-/// 読んだ画像（同じものは 1 つだけ持つ）。
-#[derive(Default)]
-pub(super) struct MediaCache {
-    list: HashMap<String, Option<Arc<Media>>>,
-    total: usize,
-}
-
-impl MediaCache {
-    fn get(&mut self, zip: &Zip, part: &str) -> io::Result<Option<Arc<Media>>> {
-        if let Some(m) = self.list.get(part) {
-            return Ok(m.clone());
-        }
-        let ext = part.rsplit_once('.').map_or("", |x| x.1).to_lowercase();
-        let m = if media_type(&ext).is_none() || self.total >= MAX_MEDIA_TOTAL {
-            None
-        } else {
-            match zip.read(part, MAX_MEDIA) {
-                Ok(b) => b.map(|bytes| Arc::new(Media { ext, bytes })),
-                Err(e) if e.kind() == io::ErrorKind::InvalidData => None,
-                Err(e) => return Err(e),
-            }
-        };
-        self.total += m.as_ref().map_or(0, |m| m.bytes.len());
-        self.list.insert(part.to_owned(), m.clone());
-        Ok(m)
-    }
-}
-
 pub(super) struct Input<'a> {
     pub(super) zip: &'a Zip,
     pub(super) book: &'a Workbook,
     pub(super) look: &'a Look,
-    pub(super) media: &'a mut MediaCache,
+    pub(super) media: &'a mut PartCache,
     pub(super) lost: &'a mut Lost,
 }
 
@@ -224,7 +192,7 @@ pub(super) fn read(
         }
     }
     for (z, (a, around)) in anchors.into_iter().enumerate() {
-        let Some(found) = content(&doc, a, input.lost) else {
+        let Some(found) = content(&doc, a) else {
             continue;
         };
         // 置き場所
@@ -256,11 +224,7 @@ pub(super) fn read(
             .map(|n| unescape(n).into_owned())
             .unwrap_or_default();
         let z = z as u32;
-        if let Some(k) = doc.inside(found, "chart") {
-            // グループの中のグラフは、最初の 1 つだけを読む
-            if doc.name(found) == "grpSp" {
-                input.lost.add(GROUPED);
-            }
+        if let Some(k) = sole_chart(&doc, found) {
             let Some(mut c) = chart_of(input, &doc, k, &links)? else {
                 continue;
             };
@@ -277,10 +241,19 @@ pub(super) fn read(
             input.lost.add("多すぎる図形");
             continue;
         }
-        let Some((xml, used, text_links)) = cut(input, &doc, found, &around, &links)? else {
+        let Some(cut) = cut(input, &doc, found, &around, &links)? else {
             input.lost.add("ほかの部品を使う図形");
             continue;
         };
+        let (mut xml, mut used) = (cut.xml, cut.links);
+        // 図の部品の番号は、データの部品の中にも書かれている
+        smart_art(
+            &mut xml,
+            &mut used,
+            &links,
+            input,
+            sheet.object_box(&from, &to),
+        )?;
         let client = doc.kid(a, "clientData").map_or(String::new(), |k| {
             let mut o = String::new();
             for (n, v) in doc.attrs(k) {
@@ -301,70 +274,17 @@ pub(super) fn read(
             xml: xml.into(),
             links: used,
             client,
-            text_links,
+            text_links: cut.texts,
+            charts: cut.charts,
         });
     }
     Ok((charts, shapes))
 }
 
-/// 置き場所の中身（読まないものは `lost` に足して `None`）。
-fn content(doc: &Doc<'_>, anchor: usize, lost: &mut Lost) -> Option<usize> {
-    let is_object = |n: &str| matches!(n, "sp" | "cxnSp" | "pic" | "grpSp");
-    for k in doc.kids(anchor) {
-        match doc.name(k) {
-            n if is_object(n) => return Some(k),
-            "graphicFrame" => {
-                if doc.inside(k, "chart").is_some() {
-                    return Some(k);
-                }
-                lost.add(frame(doc, k));
-                return None;
-            }
-            "contentPart" => {
-                lost.add("手書きの線");
-                return None;
-            }
-            "AlternateContent" => {
-                let of = |name: &str| {
-                    let side = doc.kid(k, name)?;
-                    doc.kids(side)
-                        .find(|c| is_object(doc.name(*c)) || doc.name(*c) != "extLst")
-                };
-                let (new, old) = (of("Choice"), of("Fallback"));
-                if let Some(n) = new {
-                    match doc.name(n) {
-                        "graphicFrame" if doc.inside(n, "chart").is_some() => return Some(n),
-                        "graphicFrame" => {
-                            lost.add(frame(doc, n));
-                            return None;
-                        }
-                        "contentPart" => {
-                            lost.add("手書きの線（画像として残ります）");
-                        }
-                        _ => {}
-                    }
-                }
-                // 前の版向けの書き方のほうが、どの版でも読める
-                return old
-                    .filter(|o| is_object(doc.name(*o)))
-                    .or_else(|| new.filter(|n| is_object(doc.name(*n))));
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-/// 読まない枠の種類。
-fn frame(doc: &Doc<'_>, i: usize) -> &'static str {
-    let has = |n: &str| doc.inside(i, n).is_some();
-    if has("relIds") {
-        "SmartArt"
-    } else if has("slicer") || has("timeslicer") {
-        "スライサー"
-    } else {
-        "表示できない種類の図"
-    }
+/// 置き場所の中身。知らないものも、そのまま残す。
+fn content(doc: &Doc<'_>, anchor: usize) -> Option<usize> {
+    let skip = ["from", "to", "pos", "ext", "clientData"];
+    doc.kids(anchor).find(|k| !skip.contains(&doc.name(*k)))
 }
 
 /// グラフの部品を読む。
@@ -380,17 +300,46 @@ fn chart_of(
     let Some(link) = id.and_then(|(_, v)| links.iter().find(|r| *r.id == *unescape(v))) else {
         return Ok(None);
     };
-    if link.kind != "chart" || link.external {
-        input
-            .lost
-            .add("新しい種類のグラフ（ウォーターフォール・ツリーマップなど）");
+    let ex = link.kind == "chartEx";
+    if !(ex || link.kind == "chart") || link.external {
+        input.lost.add("読めないグラフ");
         return Ok(None);
     }
     let Some(xml) = input.zip.read(&link.target, MAX_PART)? else {
         return Ok(None);
     };
-    let c = match chart(&xml, input.book, &input.look.theme) {
-        Ok(c) => c,
+    // 使う部品（書式の一覧・画像など。埋め込まれた元のデータは持たない）
+    let mut parts = Vec::new();
+    let mut ids = HashMap::new();
+    for r in rels(input.zip, &link.target)? {
+        if matches!(
+            r.kind.as_str(),
+            "package" | "oleObject" | "externalLinkPath"
+        ) {
+            continue;
+        }
+        if let Some(to) = input.media.target(input.zip, &r, 0)? {
+            ids.insert(r.id, parts.len());
+            parts.push(Link { kind: r.full, to });
+        }
+    }
+    let rel = |id: &str| ids.get(id).copied();
+    let text = std::str::from_utf8(&xml).ok();
+    let read = if ex {
+        super::chartex::chart(&xml, input.book, &input.look.theme)
+            .map(|mut c| {
+                c.raw = text.and_then(|s| super::chartex::keep(s, input.book, &rel));
+                c
+            })
+            .ok_or_else(|| super::zip::invalid("グラフの形が違います"))
+    } else {
+        chart(&xml, input.book, &input.look.theme).map(|mut c| {
+            c.raw = text.and_then(|s| raw(s, input.book, &rel));
+            c
+        })
+    };
+    let c = match read {
+        Ok(c) => Chart { links: parts, ..c },
         Err(e) if e.kind() == io::ErrorKind::InvalidData => {
             input.lost.add("読めないグラフ");
             return Ok(None);
@@ -404,7 +353,88 @@ fn chart_of(
     Ok(Some(c))
 }
 
-type Cut = (String, Vec<Link>, Vec<Formula>);
+/// 置き場所の中身が 1 つのグラフなら、その参照の要素。
+fn sole_chart(doc: &Doc<'_>, at: usize) -> Option<usize> {
+    let frame = match doc.name(at) {
+        "graphicFrame" => at,
+        "AlternateContent" => {
+            let side = doc.kid(at, "Choice")?;
+            doc.kids(side).find(|k| doc.name(*k) == "graphicFrame")?
+        }
+        _ => return None,
+    };
+    doc.inside(frame, "chart")
+}
+
+/// SmartArt の、描いた形の部品をつなぐ。
+fn smart_art(
+    xml: &mut String,
+    used: &mut Vec<Link>,
+    rels: &[Rel],
+    input: &mut Input<'_>,
+    size: crate::geom::EmuBox,
+) -> io::Result<()> {
+    let Some(k) = used.iter().position(|l| l.kind.ends_with("/diagramData")) else {
+        return Ok(());
+    };
+    let Target::Part(data) = &used[k].to else {
+        return Ok(());
+    };
+    let text = String::from_utf8_lossy(&data.bytes).into_owned();
+    let Some((a, b)) = drawing_id(&text) else {
+        return Ok(());
+    };
+    let Some(r) = rels.iter().find(|r| *r.id == *unescape(&text[a..b])) else {
+        return Ok(());
+    };
+    let Some(Target::Part(shown)) = input.media.target(input.zip, r, 0)? else {
+        return Ok(());
+    };
+    // ほかの図と一緒にしても重ならない番号にする
+    let id = part_id(&shown);
+    let new = format!("{}{id}{}", &text[..a], &text[b..]);
+    used[k].to = Target::Part(Arc::new(Blob {
+        name: data.name.clone(),
+        ext: data.ext.clone(),
+        ctype: data.ctype.clone(),
+        bytes: new.into_bytes(),
+        links: data.links.clone(),
+    }));
+    used.push(Link {
+        kind: r.full.clone(),
+        to: Target::Part(shown),
+    });
+    // 形の位置のもとになる、枠の大きさを残す
+    let zero = "<a:ext cx=\"0\" cy=\"0\"/>";
+    if let Some(i) = xml.find(zero) {
+        let ext = format!("<a:ext cx=\"{:.0}\" cy=\"{:.0}\"/>", size.2, size.3);
+        xml.replace_range(i..i + zero.len(), &ext);
+    }
+    Ok(())
+}
+
+/// データの部品の中の、描いた形の部品の番号の位置。
+fn drawing_id(data: &str) -> Option<(usize, usize)> {
+    let i = data.find("dataModelExt")?;
+    let a = i + data[i..].find("relId=\"")? + 7;
+    Some((a, a + data[a..].find('"')?))
+}
+
+/// 中身から決まる、部品の番号。
+fn part_id(b: &Blob) -> String {
+    let hash = b.bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, c| {
+        (h ^ u64::from(*c)).wrapping_mul(0x0100_0000_01b3)
+    });
+    format!("rIdD{hash:016x}")
+}
+
+#[derive(Default)]
+struct Cut {
+    xml: String,
+    links: Vec<Link>,
+    texts: Vec<Formula>,
+    charts: Vec<Chart>,
+}
 
 /// 図形の XML を切り出す。残せない部品を使っていれば `None`。
 fn cut(
@@ -445,6 +475,7 @@ fn cut(
     let mut links = Vec::new();
     let mut ids: HashMap<&str, usize> = HashMap::new();
     let mut texts = Vec::new();
+    let mut charts = Vec::new();
     for k in at..=doc.ends[at] {
         let t = &doc.tags[k];
         if t.kind == SpanKind::Close {
@@ -478,6 +509,16 @@ fn cut(
                 texts.push(Formula::parse_kept(&format!("={}", unescape(v).trim())));
                 format!("{TEXT_LINK}{}", texts.len() - 1)
             } else if n.split_once(':').is_some_and(|x| rel.contains(x.0)) && !v.is_empty() {
+                if t.name == "chart" {
+                    let Some(c) = chart_of(input, doc, k, rels)? else {
+                        return Ok(None);
+                    };
+                    charts.push(c);
+                    out.push_str(&doc.s[from..p]);
+                    let _ = write!(out, "{CHART}{}", charts.len() - 1);
+                    from = p + v.len();
+                    continue;
+                }
                 let i = match ids.get(v) {
                     Some(i) => *i,
                     None => {
@@ -485,11 +526,12 @@ fn cut(
                         let Some(r) = rels.iter().find(|r| *r.id == *id) else {
                             return Ok(None);
                         };
-                        let Some(to) = target(input, r)? else {
+                        let Some(to) = input.media.target(input.zip, r, 0)? else {
                             return Ok(None);
                         };
+                        let short = matches!(r.kind.as_str(), "image" | "hdphoto" | "hyperlink");
                         links.push(Link {
-                            kind: r.kind.clone(),
+                            kind: if short { &r.kind } else { &r.full }.clone(),
                             to,
                         });
                         ids.insert(v, links.len() - 1);
@@ -506,32 +548,60 @@ fn cut(
         }
     }
     out.push_str(&doc.s[from..end]);
-    Ok(Some((out, links, texts)))
-}
-
-fn target(input: &mut Input<'_>, r: &Rel) -> io::Result<Option<Target>> {
-    Ok(match (r.kind.as_str(), r.external) {
-        ("image" | "hdphoto", false) => input.media.get(input.zip, &r.target)?.map(Target::Media),
-        // 外の画像は読みに行かず、場所だけを残す
-        ("image" | "hyperlink", true) => Some(Target::Url {
-            target: r.target.clone(),
-            external: true,
-        }),
-        ("hyperlink", false) => r.target.find('#').map(|i| Target::Url {
-            target: r.target[i..].to_owned(),
-            external: false,
-        }),
-        _ => None,
-    })
+    Ok(Some(Cut {
+        xml: out,
+        links,
+        texts,
+        charts,
+    }))
 }
 
 // ---- 書く ------------------------------------------------------------------------------
 
-/// 図の部品（XML と、使う部品）。グラフの関連は `rId1` から順。
-pub(super) struct Drawing {
+/// 図の部品（XML と、使う部品）。
+pub(super) struct Drawing<'a> {
     pub(super) xml: String,
-    /// グラフの後に続く関連
-    pub(super) links: Vec<Link>,
+    /// グラフ（関連は `rId1` から順）
+    pub(super) charts: Vec<&'a Chart>,
+    /// グラフの後に続く関連（番号・部品）
+    pub(super) links: Vec<(String, &'a Link)>,
+}
+
+/// グラフの枠。
+fn chart_frame(c: &Chart, id: u64, name: &str, rel: usize) -> String {
+    let ex = c.kind.is_ex() || c.ex_other;
+    let (uri, p) = if ex {
+        (super::chartex::CX, "cx")
+    } else {
+        (super::draw::C, "c")
+    };
+    let frame = format!(
+        "<xdr:graphicFrame macro=\"\"><xdr:nvGraphicFramePr><xdr:cNvPr id=\"{id}\" name=\"{}\"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/></xdr:xfrm><a:graphic><a:graphicData uri=\"{uri}\"><{p}:chart xmlns:{p}=\"{uri}\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" r:id=\"rId{rel}\"/></a:graphicData></a:graphic></xdr:graphicFrame>",
+        esc(name)
+    );
+    if !ex {
+        return frame;
+    }
+    let (q, ns) = match c.kind {
+        ChartKind::Funnel => ("cx2", "2015/10/21"),
+        ChartKind::Other => ("cx4", "2016/5/10"),
+        _ => ("cx1", "2015/9/8"),
+    };
+    format!(
+        "<mc:AlternateContent xmlns:mc=\"{}\"><mc:Choice xmlns:{q}=\"http://schemas.microsoft.com/office/drawing/{ns}/chartex\" Requires=\"{q}\">{frame}</mc:Choice><mc:Fallback><xdr:sp macro=\"\" textlink=\"\"><xdr:nvSpPr><xdr:cNvPr id=\"0\" name=\"\"/><xdr:cNvSpPr><a:spLocks noTextEdit=\"1\"/></xdr:cNvSpPr></xdr:nvSpPr><xdr:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom><a:solidFill><a:prstClr val=\"white\"/></a:solidFill></xdr:spPr><xdr:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang=\"ja-JP\" sz=\"1100\"/><a:t>この版の Excel では表示できないグラフです。</a:t></a:r></a:p></xdr:txBody></xdr:sp></mc:Fallback></mc:AlternateContent>",
+        super::write::MC
+    )
+}
+
+/// 角の位置（列・ずれ・行・ずれ）。
+pub(super) fn corner_xml(s: &Sheet, p: &Corner) -> String {
+    let (row, col) = (p.row.min(MAX_ROWS - 1), p.col.min(MAX_COLS - 1));
+    let off = |part: f32, all: f64| (f64::from(part.max(0.0)) * all).round() as i64;
+    format!(
+        "<xdr:col>{col}</xdr:col><xdr:colOff>{}</xdr:colOff><xdr:row>{row}</xdr:row><xdr:rowOff>{}</xdr:rowOff>",
+        off(p.x, s.col_emu(col)),
+        off(p.y, s.row_emu(row)),
+    )
 }
 
 fn anchor(s: &Sheet, from: &Corner, to: &Corner, place: Placement, o: &mut String) {
@@ -541,19 +611,12 @@ fn anchor(s: &Sheet, from: &Corner, to: &Corner, place: Placement, o: &mut Strin
         Placement::Absolute => "<xdr:twoCellAnchor editAs=\"absolute\">",
     });
     for (n, p) in [("from", from), ("to", to)] {
-        let (row, col) = (p.row.min(MAX_ROWS - 1), p.col.min(MAX_COLS - 1));
-        let off = |part: f32, all: f64| (f64::from(part.max(0.0)) * all).round() as i64;
-        let _ = write!(
-            o,
-            "<xdr:{n}><xdr:col>{col}</xdr:col><xdr:colOff>{}</xdr:colOff><xdr:row>{row}</xdr:row><xdr:rowOff>{}</xdr:rowOff></xdr:{n}>",
-            off(p.x, s.col_emu(col)),
-            off(p.y, s.row_emu(row)),
-        );
+        let _ = write!(o, "<xdr:{n}>{}</xdr:{n}>", corner_xml(s, p));
     }
 }
 
 /// 印（続けて番号）を置き換える。
-fn fill(s: &str, mark: &str, get: &dyn Fn(usize) -> String) -> String {
+pub(super) fn fill(s: &str, mark: &str, get: &dyn Fn(usize) -> String) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
     let mark = format!("\"{mark}");
@@ -573,7 +636,7 @@ fn fill(s: &str, mark: &str, get: &dyn Fn(usize) -> String) -> String {
 }
 
 /// 図の XML。`text` は式をファイルの書き方にする。
-pub(super) fn drawing(s: &Sheet, text: &dyn Fn(&Formula) -> String) -> Drawing {
+pub(super) fn drawing<'a>(s: &'a Sheet, text: &dyn Fn(&Formula) -> String) -> Drawing<'a> {
     let mut o = String::from(super::write::HEAD);
     o.push_str("<xdr:wsDr xmlns:xdr=\"http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\">");
     // コネクタは図形を番号で指すので、図形の番号は変えない
@@ -599,8 +662,19 @@ pub(super) fn drawing(s: &Sheet, text: &dyn Fn(&Formula) -> String) -> Drawing {
         .chain(s.shapes.iter().enumerate().map(|(i, c)| (c.z, false, i)))
         .collect();
     order.sort_by_key(|x| x.0);
-    let mut links: Vec<Link> = Vec::new();
+    let mut links: Vec<(String, &Link)> = Vec::new();
+    let mut charts: Vec<&Chart> = s.charts.iter().collect();
+    let all = charts.len() + s.shapes.iter().map(|o| o.charts.len()).sum::<usize>();
     for (_, is_chart, i) in order {
+        if s.extra.is_chart_sheet(s) {
+            if is_chart && i == 0 {
+                let c = &s.charts[0];
+                o.push_str("<xdr:absoluteAnchor><xdr:pos x=\"0\" y=\"0\"/><xdr:ext cx=\"9302750\" cy=\"6073775\"/>");
+                o.push_str(&chart_frame(c, 2, &c.name, 1));
+                o.push_str("<xdr:clientData/></xdr:absoluteAnchor>");
+            }
+            continue;
+        }
         if is_chart {
             let c = &s.charts[i];
             anchor(s, &c.from, &c.to, c.place, &mut o);
@@ -612,30 +686,49 @@ pub(super) fn drawing(s: &Sheet, text: &dyn Fn(&Formula) -> String) -> Drawing {
             } else {
                 c.name.to_string()
             };
-            let _ = write!(
-                o,
-                "<xdr:graphicFrame macro=\"\"><xdr:nvGraphicFramePr><xdr:cNvPr id=\"{next}\" name=\"{}\"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/></xdr:xfrm><a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/chart\"><c:chart xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" r:id=\"rId{}\"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:twoCellAnchor>",
-                esc(&name),
-                i + 1
-            );
+            o.push_str(&chart_frame(c, next, &name, i + 1));
+            o.push_str("<xdr:clientData/></xdr:twoCellAnchor>");
             continue;
         }
         let c = &s.shapes[i];
+        // コントロールの枠は、新しい版だけに見せる
+        let control = super::write::control_id(&c.xml).is_some();
+        if control {
+            let _ = write!(
+                o,
+                "<mc:AlternateContent xmlns:mc=\"{}\"><mc:Choice xmlns:a14=\"http://schemas.microsoft.com/office/drawing/2010/main\" Requires=\"a14\">",
+                super::write::MC
+            );
+        }
         anchor(s, &c.from, &c.to, c.place, &mut o);
-        let base = s.charts.len() + links.len();
-        let xml = fill(&c.xml, REL, &|k| {
-            if k < c.links.len() {
-                format!("rId{}", base + k + 1)
-            } else {
-                String::new()
+        let mut own = Vec::new();
+        for l in &c.links {
+            let id = match &l.to {
+                Target::Part(b) if l.kind.ends_with("/diagramDrawing") => part_id(b),
+                _ => format!("rId{}", all + links.len() + 1),
+            };
+            own.push(id.clone());
+            // 図を複製すると、同じ部品を 2 つの図が使う
+            if links.iter().all(|x| x.0 != id) {
+                links.push((id, l));
             }
-        });
+        }
+        let xml = fill(&c.xml, REL, &|k| own.get(k).cloned().unwrap_or_default());
+        let first = charts.len();
+        charts.extend(&c.charts);
+        let xml = fill(&xml, CHART, &|k| format!("rId{}", first + k + 1));
         o.push_str(&fill(&xml, TEXT_LINK, &|k| {
             c.text_links.get(k).map_or(String::new(), text)
         }));
-        links.extend(c.links.iter().cloned());
         let _ = write!(o, "<xdr:clientData{}/></xdr:twoCellAnchor>", c.client);
+        if control {
+            o.push_str("</mc:Choice><mc:Fallback/></mc:AlternateContent>");
+        }
     }
     o.push_str("</xdr:wsDr>");
-    Drawing { xml: o, links }
+    Drawing {
+        xml: o,
+        charts,
+        links,
+    }
 }

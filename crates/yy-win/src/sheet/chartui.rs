@@ -9,18 +9,27 @@ use std::sync::Arc;
 
 use yy_formula::Area;
 use yy_sheet::chart::layout::{Metrics, Shape, layout};
-use yy_sheet::chart::{self, Bars, Chart, ChartKind, Corner, Legend, MAX_CHARTS, Points, Stacking};
+use yy_sheet::chart::{
+    self, Bars, Chart, ChartKind, Corner, LabelPos, Labels, Legend, MAX_CHARTS, Points, Stacking,
+    TextLook, Trend, TrendKind,
+};
 use yy_sheet::geom::Pins;
 use yy_sheet::shape::layout::Item;
 use yy_sheet::shape::{self, Object};
+use yy_sheet::xlsx::{change_chart, takes_trend};
 
+use super::form::Form;
 use super::frame::{Frame, GRIPS, Grip, near, snapped};
 use super::paint::{ChartBox, Marks, Picture};
 use super::shapeui::{Clip, TextEdit};
 use super::*;
 
-const ID_INSERT: u16 = 300;
-pub(super) const ID_KIND: u16 = 310;
+const ID_INSERT: u16 = 1000;
+pub(super) const ID_KIND: u16 = 1020;
+const ID_LABELS: u16 = 1040;
+const ID_TREND: u16 = 1050;
+const ID_SERIES: u16 = 345;
+const ID_LOOKS: u16 = 346;
 const ID_STACKING: u16 = 320;
 pub(super) const ID_LEGEND: u16 = 330;
 pub(super) const ID_TITLE: u16 = 340;
@@ -794,9 +803,12 @@ impl App {
     /// グラフを変える（1 回の操作として元に戻せる）。
     fn chart_edit(&mut self, i: usize, f: impl FnOnce(&mut Chart)) {
         let sheet = self.sheet;
-        let r = self.doc.edit(|b, _| {
-            if let Some(c) = Arc::make_mut(&mut b.sheets[sheet].charts).get_mut(i) {
-                f(c);
+        let r = self.doc.edit(|b, ctx| {
+            if let Some(old) = b.sheets[sheet].charts.get(i).cloned() {
+                let mut c = old.clone();
+                f(&mut c);
+                let c = change_chart(&old, c, b, ctx, sheet);
+                Arc::make_mut(&mut b.sheets[sheet].charts)[i] = c;
             }
             Ok(())
         });
@@ -1105,7 +1117,7 @@ pub(super) fn context_menu(hwnd: HWND, x: i32, y: i32) -> bool {
             if let Some(c) = c.as_ref().filter(|c| c.kind != ChartKind::Other) {
                 let kinds = ChartKind::ALL.map(|k| (k.label(), k == c.kind));
                 sub("グラフの種類(&K)", ID_KIND, &kinds)?;
-                if !c.kind.is_round() && c.kind != ChartKind::Scatter {
+                if stacks(c.kind) {
                     let s = [
                         ("重ねない", Stacking::None),
                         ("積み上げ", Stacking::Stacked),
@@ -1117,10 +1129,20 @@ pub(super) fn context_menu(hwnd: HWND, x: i32, y: i32) -> bool {
                 let l = LEGENDS.map(|(t, l)| (t, l == c.legend));
                 sub("凡例(&L)", ID_LEGEND, &l)?;
                 item(ID_TITLE, "題名(&T)...")?;
-                if !c.kind.is_round() {
+                if has_axes(c.kind) {
                     item(ID_X_TITLE, "項目の軸の題名(&X)...")?;
                     item(ID_Y_TITLE, "値の軸の題名(&Y)...")?;
                 }
+                let now = c.series.first().and_then(|s| s.labels);
+                let l = LABELS.map(|(t, l)| (t, same_labels(l, now)));
+                sub("データ ラベル(&B)", ID_LABELS, &l)?;
+                if takes_trend(c.kind) {
+                    let now = c.series.first().and_then(|s| s.trends.first());
+                    let l = TRENDS.map(|(t, k)| (t, now.map(|t| t.kind) == k));
+                    sub("近似曲線(&N)", ID_TREND, &l)?;
+                }
+                item(ID_SERIES, "系列の設定(&I)...")?;
+                item(ID_LOOKS, "グラフの設定(&F)...")?;
                 item(ID_RANGE, "選んでいるセルをデータにする(&D)")?;
                 AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
             }
@@ -1176,35 +1198,340 @@ pub(super) const LEGENDS: [(&str, Legend); 5] = [
     ("左", Legend::Left),
 ];
 
-/// 選んでいるグラフの中身を変える。Excel で作ったグラフなら、失われる書式があることを確かめる。
+/// 積み上げられる種類か。
+fn stacks(k: ChartKind) -> bool {
+    matches!(
+        k,
+        ChartKind::Column | ChartKind::Bar | ChartKind::Line | ChartKind::Area
+    )
+}
+
+/// 横と縦の軸のある種類か。
+fn has_axes(k: ChartKind) -> bool {
+    !k.is_round()
+        && !matches!(
+            k,
+            ChartKind::Radar | ChartKind::Treemap | ChartKind::Sunburst
+        )
+}
+
+const fn shows(value: bool, category: bool, series: bool, percent: bool) -> Option<Labels> {
+    Some(Labels {
+        value,
+        category,
+        series,
+        percent,
+        pos: LabelPos::Auto,
+        look: TextLook {
+            size: None,
+            color: None,
+            bold: None,
+        },
+    })
+}
+
+/// データ ラベルに出すもの。
+const LABELS: [(&str, Option<Labels>); 7] = [
+    ("なし", None),
+    ("値", shows(true, false, false, false)),
+    ("項目名", shows(false, true, false, false)),
+    ("系列名", shows(false, false, true, false)),
+    ("割合（円・ドーナツ）", shows(false, false, false, true)),
+    ("項目名と値", shows(true, true, false, false)),
+    (
+        "項目名と割合（円・ドーナツ）",
+        shows(false, true, false, true),
+    ),
+];
+
+fn same_labels(a: Option<Labels>, b: Option<Labels>) -> bool {
+    let key = |l: Option<Labels>| l.map(|l| (l.value, l.category, l.series, l.percent));
+    key(a) == key(b)
+}
+
+/// 近似曲線の種類。
+const TRENDS: [(&str, Option<TrendKind>); 7] = [
+    ("なし", None),
+    ("線形近似", Some(TrendKind::Linear)),
+    ("指数近似", Some(TrendKind::Exponential)),
+    ("対数近似", Some(TrendKind::Logarithmic)),
+    ("累乗近似", Some(TrendKind::Power)),
+    ("多項式近似（2 次）", Some(TrendKind::Polynomial(2))),
+    ("移動平均（2 区間）", Some(TrendKind::Average(2))),
+];
+
+/// 選んでいるグラフの中身を変える。Excel で作ったグラフの、変えない書式は残る。
 fn change(f: impl FnOnce(&mut Chart)) {
-    let Some(Some((frame, i, raw))) = with(|a| {
+    with(|a| {
+        if let Some(i) = a.chart_selected() {
+            a.chart_edit(i, f);
+        }
+    });
+}
+
+/// ラベルを変える（置き場所と文字の書式は残す）。
+fn set_labels(s: &mut chart::Series, l: Option<Labels>) {
+    let old = s.labels.unwrap_or_default();
+    s.labels = l.map(|l| Labels {
+        pos: old.pos,
+        look: old.look,
+        ..l
+    });
+}
+
+/// 系列の設定（ラベル・近似曲線・色）。
+fn series_dialog() {
+    let Some((frame, c, names)) = with(|a| {
         let i = a.chart_selected()?;
-        Some((a.frame, i, a.sheet().charts[i].raw.is_some()))
-    }) else {
+        let c = a.sheet().charts[i].clone();
+        let names: Vec<String> = c
+            .series
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let n = chart::points(&a.doc.book, &a.ctx, a.sheet, s).name;
+                if n.is_empty() {
+                    format!("系列{}", i + 1)
+                } else {
+                    n
+                }
+            })
+            .collect();
+        Some((a.frame, c, names))
+    })
+    .flatten() else {
         return;
     };
-    if raw {
-        let r = unsafe {
-            MessageBoxW(
-                Some(frame),
-                w!(
-                    "Excel のファイルから読んだグラフです。変更すると、文字の大きさ・目盛りの範囲・データ ラベルなど、yysheet で扱わない書式は失われます。\n\n変更しますか？"
-                ),
-                w!("yysheet"),
-                MB_OKCANCEL | MB_ICONWARNING,
-            )
-        };
-        if r != IDOK {
+    let mut k = 0;
+    if names.len() > 1 {
+        let mut f = Form::new("系列の設定");
+        let l = f.list("系列:", &names, 0, 10);
+        f.ok("次へ");
+        let Some(a) = f.show(frame, &|_| Ok(())) else {
             return;
-        }
+        };
+        k = a.pick(l);
     }
-    with(|a| {
-        a.chart_edit(i, |c| {
-            f(c);
-            c.raw = None;
-        });
+    let Some(s) = c.series.get(k) else { return };
+    let kind = s.kind.unwrap_or(c.kind);
+    let mut f = Form::new(&format!("系列の設定 - {}", names[k]));
+    let shown = LABELS.iter().position(|l| same_labels(l.1, s.labels));
+    let shown = f.choice("データ ラベル:", &LABELS.map(|l| l.0), shown.unwrap_or(1));
+    let places: Vec<_> = LabelPos::ALL
+        .iter()
+        .filter(|p| p.0 == LabelPos::Auto || p.0.fits(kind, c.stacking))
+        .collect();
+    let old = s.labels.unwrap_or_default();
+    let place = places.iter().position(|p| p.0 == old.pos).unwrap_or(0);
+    let list: Vec<&str> = places.iter().map(|p| p.1).collect();
+    let place = f.choice("ラベルの位置:", &list, place);
+    let size = |s: Option<f32>| s.map_or(String::new(), |s| s.to_string());
+    let label_size = f.text("ラベルの大きさ (pt):", &size(old.look.size));
+    let color = s.color.map_or(String::new(), |c| format!("{c:06X}"));
+    let color = f.text("色 (RRGGBB):", &color);
+    let t = s.trends.first().cloned();
+    let trend = takes_trend(kind).then(|| {
+        let now = t.clone().unwrap_or_default();
+        let at = |k: TrendKind| match k {
+            TrendKind::Linear => 1,
+            TrendKind::Exponential => 2,
+            TrendKind::Logarithmic => 3,
+            TrendKind::Power => 4,
+            TrendKind::Polynomial(_) => 5,
+            TrendKind::Average(_) => 6,
+        };
+        let all = [
+            "なし",
+            "線形近似",
+            "指数近似",
+            "対数近似",
+            "累乗近似",
+            "多項式近似",
+            "移動平均",
+        ];
+        let n = match now.kind {
+            TrendKind::Polynomial(n) | TrendKind::Average(n) => n,
+            _ => 2,
+        };
+        (
+            f.choice("近似曲線:", &all, t.as_ref().map_or(0, |t| at(t.kind))),
+            f.text("次数・区間:", &n.to_string()),
+            f.text("前方補外:", &now.ahead.to_string()),
+            f.text("後方補外:", &now.back.to_string()),
+            f.check("グラフに数式を表示する", now.equation),
+            f.check("グラフに R-2 乗値を表示する", now.r2),
+        )
     });
+    let read = |a: &super::form::Answers| -> std::result::Result<chart::Series, String> {
+        let mut s = s.clone();
+        s.color = match a.text(color).trim().trim_start_matches('#') {
+            "" => None,
+            t => Some(
+                u32::from_str_radix(t, 16)
+                    .ok()
+                    .filter(|_| t.len() == 6)
+                    .ok_or("色は 4472C4 のような 16 進の 6 桁で入れてください。")?,
+            ),
+        };
+        s.labels = LABELS[a.pick(shown)].1.map(|l| Labels {
+            pos: places[a.pick(place)].0,
+            look: old.look,
+            ..l
+        });
+        let size = text_size(a, label_size)?;
+        if let Some(l) = &mut s.labels {
+            l.look.size = size;
+        }
+        if let Some((kind, n, ahead, back, equation, r2)) = trend {
+            let n = a.number(n, "次数・区間")?.unwrap_or(2.0).clamp(2.0, 255.0) as u8;
+            let kind = match a.pick(kind) {
+                0 => None,
+                1 => Some(TrendKind::Linear),
+                2 => Some(TrendKind::Exponential),
+                3 => Some(TrendKind::Logarithmic),
+                4 => Some(TrendKind::Power),
+                5 => Some(TrendKind::Polynomial(n.min(6))),
+                _ => Some(TrendKind::Average(n)),
+            };
+            match kind {
+                None => s.trends.clear(),
+                Some(kind) => {
+                    let t = Trend {
+                        kind,
+                        ahead: a.number(ahead, "前方補外")?.unwrap_or(0.0).max(0.0),
+                        back: a.number(back, "後方補外")?.unwrap_or(0.0).max(0.0),
+                        equation: a.on(equation),
+                        r2: a.on(r2),
+                        ..s.trends.first().cloned().unwrap_or_default()
+                    };
+                    s.trends.truncate(1);
+                    s.trends = std::iter::once(t)
+                        .chain(s.trends.drain(..).skip(1))
+                        .collect();
+                }
+            }
+        }
+        Ok(s)
+    };
+    if let Some(a) = f.show(frame, &|a| read(a).map(drop))
+        && let Ok(s) = read(&a)
+    {
+        change(|c| c.series[k] = s);
+    }
+}
+
+/// 文字の大きさ（空なら既定）。
+fn text_size(a: &super::form::Answers, i: usize) -> std::result::Result<Option<f32>, String> {
+    match a.number(i, "文字の大きさ")? {
+        None => Ok(None),
+        Some(v) if (1.0..=409.0).contains(&v) => Ok(Some(v as f32)),
+        _ => Err("文字の大きさは 1～409 で入れてください。".into()),
+    }
+}
+
+/// グラフ全体の設定（文字の大きさ・軸の範囲・種類ごとの設定）。
+fn looks_dialog() {
+    let Some((frame, c)) = with(|a| {
+        let i = a.chart_selected()?;
+        Some((a.frame, a.sheet().charts[i].clone()))
+    })
+    .flatten() else {
+        return;
+    };
+    let mut f = Form::new("グラフの設定");
+    f.note("文字の大きさ（ポイント。空にすると既定の大きさ）", 1);
+    let l = &c.looks;
+    let sizes = [
+        ("グラフの全体:", l.all),
+        ("題名:", l.title),
+        ("凡例:", l.legend),
+        ("項目の軸:", l.ticks[0]),
+        ("値の軸:", l.ticks[1]),
+        ("項目の軸の題名:", l.axis_titles[0]),
+        ("値の軸の題名:", l.axis_titles[1]),
+    ];
+    let shown = if has_axes(c.kind) { 7 } else { 3 };
+    let size = |s: Option<f32>| s.map_or(String::new(), |s| s.to_string());
+    let ids: Vec<usize> = sizes[..shown]
+        .iter()
+        .map(|(n, l)| f.text(n, &size(l.size)))
+        .collect();
+    let bold = f.check("題名を太字にする", l.title.bold == Some(true));
+    let num = |v: Option<f64>| v.map_or(String::new(), |v| v.to_string());
+    let axis = has_axes(c.kind).then(|| {
+        f.note("値の軸の範囲（空にすると自動）", 1);
+        let r = c.ranges[0];
+        [
+            f.text("最小値:", &num(r.min)),
+            f.text("最大値:", &num(r.max)),
+            f.text("目盛りの間隔:", &num(r.major)),
+        ]
+    });
+    let gap = matches!(c.kind, ChartKind::Column | ChartKind::Bar)
+        .then(|| f.text("棒の間隔 (%):", &c.bars.gap.to_string()));
+    let totals = (c.kind == ChartKind::Waterfall).then(|| {
+        let t: Vec<String> = c.ex.totals.iter().map(|t| (t + 1).to_string()).collect();
+        f.text("合計にする棒の番号:", &t.join(","))
+    });
+    let bins = matches!(c.kind, ChartKind::Histogram | ChartKind::Pareto).then(|| {
+        [
+            f.text("区間の幅:", &num(c.ex.width)),
+            f.text("区間の数:", &num(c.ex.count.map(f64::from))),
+            f.text("これより大きい値をまとめる:", &num(c.ex.over)),
+            f.text("これ以下の値をまとめる:", &num(c.ex.under)),
+        ]
+    });
+    let read = |a: &super::form::Answers| -> std::result::Result<Chart, String> {
+        let mut c = c.clone();
+        let l = &mut c.looks;
+        let [t0, t1] = &mut l.ticks;
+        let [a0, a1] = &mut l.axis_titles;
+        let all = [&mut l.all, &mut l.title, &mut l.legend, t0, t1, a0, a1];
+        for (look, id) in all.into_iter().zip(&ids) {
+            look.size = text_size(a, *id)?;
+        }
+        if a.on(bold) != (l.title.bold == Some(true)) {
+            l.title.bold = Some(a.on(bold));
+        }
+        if let Some([min, max, major]) = axis {
+            let r = &mut c.ranges[0];
+            r.min = a.number(min, "最小値")?;
+            r.max = a.number(max, "最大値")?;
+            r.major = a.number(major, "目盛りの間隔")?;
+            if r.min.zip(r.max).is_some_and(|(a, b)| a >= b) {
+                return Err("最大値は最小値より大きくしてください。".into());
+            }
+            if r.major.is_some_and(|m| m <= 0.0) {
+                return Err("目盛りの間隔は 0 より大きくしてください。".into());
+            }
+        }
+        if let Some(g) = gap {
+            c.bars.gap = a.number(g, "棒の間隔")?.unwrap_or(150.0).clamp(0.0, 500.0) as u16;
+        }
+        if let Some(t) = totals {
+            c.ex.totals.clear();
+            for p in a.text(t).split([',', '、', ' ']).filter(|p| !p.is_empty()) {
+                let n: u32 = p
+                    .trim()
+                    .parse()
+                    .map_err(|_| "棒の番号は 1,5 のように入れてください。")?;
+                c.ex.totals.push(n.max(1) - 1);
+            }
+        }
+        if let Some([w, n, over, under]) = bins {
+            c.ex.width = a.number(w, "区間の幅")?.filter(|w| *w > 0.0);
+            let n = a.number(n, "区間の数")?;
+            c.ex.count = n.map(|n| n.clamp(1.0, 1000.0) as u32);
+            c.ex.over = a.number(over, "値")?;
+            c.ex.under = a.number(under, "値")?;
+        }
+        Ok(c)
+    };
+    if let Some(a) = f.show(frame, &|a| read(a).map(drop))
+        && let Ok(n) = read(&a)
+    {
+        change(|c| *c = n);
+    }
 }
 
 /// 題名などの文字を尋ねる。
@@ -1241,11 +1568,22 @@ pub(super) fn command(id: u16) -> bool {
                 s.kind = None;
                 s.markers = k == ChartKind::Scatter;
                 s.lines = false;
-                if k == ChartKind::Bar || k.is_round() {
+                if !matches!(k, ChartKind::Column | ChartKind::Line | ChartKind::Area) {
                     s.secondary = false;
                 }
+                if !takes_trend(k) {
+                    s.trends.clear();
+                }
+                if let Some(l) = &mut s.labels {
+                    if !l.pos.fits(k, c.stacking) {
+                        l.pos = LabelPos::Auto;
+                    }
+                    if l.percent && !k.is_round() {
+                        (l.percent, l.value) = (false, true);
+                    }
+                }
             }
-            if k.is_round() || k == ChartKind::Scatter {
+            if !stacks(k) {
                 c.stacking = Stacking::None;
             }
             if k.is_round() && c.legend == Legend::None {
@@ -1266,7 +1604,28 @@ pub(super) fn command(id: u16) -> bool {
         change(|c| c.legend = LEGENDS[i].1);
         return true;
     }
+    if let Some(i) = nth(ID_LABELS, LABELS.len()) {
+        change(|c| c.series.iter_mut().for_each(|s| set_labels(s, LABELS[i].1)));
+        return true;
+    }
+    if let Some(i) = nth(ID_TREND, TRENDS.len()) {
+        change(|c| {
+            for s in &mut c.series {
+                s.trends = TRENDS[i]
+                    .1
+                    .into_iter()
+                    .map(|kind| Trend {
+                        kind,
+                        ..Trend::default()
+                    })
+                    .collect();
+            }
+        });
+        return true;
+    }
     match id {
+        ID_SERIES => series_dialog(),
+        ID_LOOKS => looks_dialog(),
         ID_TITLE => {
             if let Some(t) = ask_text(
                 "グラフの題名",

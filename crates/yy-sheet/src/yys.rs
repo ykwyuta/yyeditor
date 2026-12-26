@@ -31,6 +31,7 @@ use crate::store::{Region, Store};
 use crate::style::{Layer, Styles};
 use crate::tables::{ColumnInfo, TableDef};
 use crate::value::Value;
+use crate::yysmore::{Ext14, ext14, put14, uses_parts};
 
 pub const MAGIC: &[u8; 8] = b"YYSHEET\0";
 pub const END_MAGIC: &[u8; 8] = b"YYSEND01";
@@ -138,10 +139,10 @@ struct NameDir {
 }
 
 /// 式と、計算できない式の値。
-type RefDir = (String, Option<crate::formula::Kept>);
+pub(crate) type RefDir = (String, Option<crate::formula::Kept>);
 
 #[derive(Serialize, Deserialize)]
-struct ChartDir {
+pub(crate) struct ChartDir {
     name: String,
     kind: ChartKind,
     stacking: Stacking,
@@ -170,18 +171,38 @@ struct SeriesDir {
     lines: bool,
 }
 
-fn ref_dir(f: &Formula) -> RefDir {
+pub(crate) fn ref_dir(f: &Formula) -> RefDir {
     (f.text.to_string(), f.kept.as_deref().cloned())
 }
 
-fn dir_ref(d: RefDir) -> Formula {
+pub(crate) fn dir_ref(d: RefDir) -> Formula {
     let mut f = Formula::parse_kept(&d.0);
     f.kept = d.1.map(Arc::new);
     f
 }
 
+/// 9 つ目・12 個目の記録に置くグラフ。
+fn old_charts(s: &Sheet) -> impl Iterator<Item = &Chart> {
+    s.charts.iter().filter(|c| !crate::yysmore::new_chart(c))
+}
+
+impl ChartMore {
+    pub(crate) fn of(c: &Chart) -> ChartMore {
+        ChartMore {
+            place: c.place,
+            bars: c.bars,
+            ranges: c.ranges,
+            z: c.z,
+        }
+    }
+
+    pub(crate) fn put(self, c: &mut Chart) {
+        (c.place, c.bars, c.ranges, c.z) = (self.place, self.bars, self.ranges, self.z);
+    }
+}
+
 impl ChartDir {
-    fn of(c: &Chart) -> ChartDir {
+    pub(crate) fn of(c: &Chart) -> ChartDir {
         ChartDir {
             name: c.name.to_string(),
             kind: c.kind,
@@ -221,7 +242,7 @@ impl ChartDir {
         }
     }
 
-    fn chart(self) -> Chart {
+    pub(crate) fn chart(self) -> Chart {
         Chart {
             name: self.name.into(),
             kind: self.kind,
@@ -253,6 +274,9 @@ impl ChartDir {
                     color: s.color,
                     markers: s.markers,
                     lines: s.lines,
+                    sizes: None,
+                    labels: None,
+                    trends: Vec::new(),
                 })
                 .collect(),
             ..Chart::default()
@@ -313,7 +337,7 @@ enum TargetDir {
 }
 
 #[derive(Serialize, Deserialize)]
-struct ChartMore {
+pub(crate) struct ChartMore {
     place: crate::geom::Placement,
     bars: crate::chart::Bars,
     ranges: [crate::chart::AxisRange; 3],
@@ -337,7 +361,7 @@ fn ext12(book: &Workbook) -> Ext12 {
     let mut index: HashMap<*const crate::shape::Media, u32> = HashMap::new();
     let mut shapes = Vec::new();
     for (i, s) in sheets() {
-        for c in s.shapes.iter() {
+        for c in s.shapes.iter().filter(|c| !uses_parts(c)) {
             let links = c.links.iter().map(|l| {
                 let to = match &l.to {
                     Target::Media(m) => {
@@ -347,6 +371,8 @@ fn ext12(book: &Workbook) -> Ext12 {
                         }))
                     }
                     Target::Url { target, external } => TargetDir::Url(target.clone(), *external),
+                    // 上で除いている
+                    Target::Part(_) => TargetDir::Url(String::new(), true),
                 };
                 (l.kind.clone(), to)
             });
@@ -372,12 +398,8 @@ fn ext12(book: &Workbook) -> Ext12 {
         shapes,
         charts: sheets()
             .flat_map(|(_, s)| s.charts.iter())
-            .map(|c| ChartMore {
-                place: c.place,
-                bars: c.bars,
-                ranges: c.ranges,
-                z: c.z,
-            })
+            .filter(|c| !crate::yysmore::new_chart(c))
+            .map(ChartMore::of)
             .collect(),
     }
 }
@@ -588,12 +610,16 @@ impl TableDir {
                 .columns
                 .into_iter()
                 .map(|(_, total, formula)| ColumnInfo {
+                    id: 0,
                     total: total.map(Arc::from),
                     formula: formula.map(|f| Formula::parse_kept(&f)),
                 })
                 .collect(),
             style: self.style,
             filter: self.filter,
+            tests: Vec::new(),
+            sort: Vec::new(),
+            id: 0,
         })
     }
 }
@@ -717,7 +743,7 @@ fn ext9(book: &Workbook) -> Ext9 {
             }
         }
         out.charts
-            .extend(s.charts.iter().map(|c| (i as u32, ChartDir::of(c))));
+            .extend(old_charts(s).map(|c| (i as u32, ChartDir::of(c))));
     }
     out
 }
@@ -1140,6 +1166,7 @@ fn write_into(
     bytes.extend(postcard::to_allocvec(&ext11(book)).map_err(|e| invalid(&e.to_string()))?);
     bytes.extend(postcard::to_allocvec(&ext12(book)).map_err(|e| invalid(&e.to_string()))?);
     bytes.extend(postcard::to_allocvec(&ext13(book)).map_err(|e| invalid(&e.to_string()))?);
+    bytes.extend(postcard::to_allocvec(&ext14(book)).map_err(|e| invalid(&e.to_string()))?);
     let dir_off = store.append(&bytes)?;
     let mut trailer = Vec::with_capacity(TRAILER as usize);
     trailer.extend_from_slice(&dir_off.to_le_bytes());
@@ -1171,6 +1198,7 @@ type Exts = (
     Ext11,
     Ext12,
     Ext13,
+    Ext14,
 );
 
 fn read_dir(store: &Store) -> io::Result<(Dir, Exts, u64)> {
@@ -1216,11 +1244,13 @@ fn read_dir(store: &Store) -> io::Result<(Dir, Exts, u64)> {
         let (ext10, rest): (Ext10, &[u8]) = postcard::take_from_bytes(rest).unwrap_or_default();
         let (ext11, rest): (Ext11, &[u8]) = postcard::take_from_bytes(rest).unwrap_or_default();
         let (ext12, rest): (Ext12, &[u8]) = postcard::take_from_bytes(rest).unwrap_or_default();
-        let (ext13, _): (Ext13, &[u8]) = postcard::take_from_bytes(rest).unwrap_or_default();
+        let (ext13, rest): (Ext13, &[u8]) = postcard::take_from_bytes(rest).unwrap_or_default();
+        let (ext14, _): (Ext14, &[u8]) = postcard::take_from_bytes(rest).unwrap_or_default();
         Some((
             d,
             (
                 ext, ext2, ext3, ext4, ext5, ext6, ext7, ext8, ext9, ext10, ext11, ext12, ext13,
+                ext14,
             ),
             off,
         ))
@@ -1263,7 +1293,7 @@ pub fn open(ctx: Arc<Context>, path: &Path) -> io::Result<Document> {
     let store = Store::open(path)?;
     let (
         dir,
-        (ext, ext2, ext3, ext4, ext5, ext6, ext7, ext8, ext9, ext10, ext11, ext12, ext13),
+        (ext, ext2, ext3, ext4, ext5, ext6, ext7, ext8, ext9, ext10, ext11, ext12, ext13, ext14),
         dir_off,
     ) = read_dir(&store)?;
     let chunks: Vec<Arc<Chunk>> = dir
@@ -1413,7 +1443,7 @@ pub fn open(ctx: Arc<Context>, path: &Path) -> io::Result<Document> {
         if let Some(s) = sheets.get_mut(i as usize) {
             let mut c = c.chart();
             match more {
-                Some(m) => (c.place, c.bars, c.ranges, c.z) = (m.place, m.bars, m.ranges, m.z),
+                Some(m) => m.put(&mut c),
                 None => {
                     // 前の版のファイル
                     c.bars = crate::chart::Bars::of(c.kind, c.stacking);
@@ -1438,6 +1468,14 @@ pub fn open(ctx: Arc<Context>, path: &Path) -> io::Result<Document> {
         .find(|f| !f.theme.is_empty())
         .and_then(|f| crate::shape::Look::read(f.theme.as_bytes()).ok())
         .unwrap_or_default();
+    // 前の版は、ラベル・近似曲線・文字の書式を元の XML の中だけに持っていた
+    for s in &mut sheets {
+        if s.charts.iter().any(|c| c.raw.is_some()) {
+            for c in Arc::make_mut(&mut s.charts) {
+                crate::xlsx::reread(c, &look.theme);
+            }
+        }
+    }
     let media: Vec<Arc<crate::shape::Media>> = ext12
         .media
         .into_iter()
@@ -1473,6 +1511,7 @@ pub fn open(ctx: Arc<Context>, path: &Path) -> io::Result<Document> {
                 .iter()
                 .map(|t| Formula::parse_kept(t))
                 .collect(),
+            charts: Vec::new(),
         });
     }
     let mut names = Vec::new();
@@ -1516,9 +1555,13 @@ pub fn open(ctx: Arc<Context>, path: &Path) -> io::Result<Document> {
             DateSystem::D1900
         },
         table_looks: Arc::default(),
+        caches: Arc::default(),
+        exts: Arc::default(),
+        protect: None,
     };
     let mut book = book;
     put13(&mut book, ext13);
+    put14(&mut book, ext14, &look);
     crate::formula::recalc(&mut book, &ctx);
     let mut doc = Document::with_book(ctx, book);
     doc.file = Some(store);
@@ -1568,6 +1611,7 @@ mod tests {
             links: Default::default(),
             table_looks: Default::default(),
             file: None,
+            ..Workbook::default()
         }
     }
 

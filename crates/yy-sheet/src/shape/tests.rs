@@ -16,6 +16,7 @@ fn object(xml: &str) -> Object {
         links: Vec::new(),
         client: String::new(),
         text_links: Vec::new(),
+        charts: Vec::new(),
         view: Arc::new(view(xml, &[], &Look::default())),
     }
 }

@@ -246,7 +246,8 @@ fn reads_formulas_with_saved_values() {
     assert_eq!(at(&ctx, &l.book, 0, 0, 1), 100.0.into());
     assert_eq!(at(&ctx, &l.book, 0, 0, 2), "kept".into());
     assert_eq!(text_of(&l.book, 0, 0, 5), "=XLOOKUP(1,A1:A3,A1:A3)");
-    assert_eq!(l.lost, ["印刷の設定"]);
+    assert!(l.lost.is_empty());
+    assert_eq!(l.book.sheets[0].extra.print.area, [Rect::new(0, 0, 0, 0)]);
     // 参照先を変えると、計算できる式だけが変わる
     let mut d = Document::with_book(ctx.clone(), l.book);
     d.edit(|b, ctx| b.sheets[0].set(ctx, 0, 0, 5.0.into()))
@@ -461,13 +462,7 @@ fn reports_what_is_not_read() {
     assert!(l.macros);
     assert_eq!(l.book.sheets[1].frozen, (2, 1));
     let all = l.lost.join("\n");
-    for w in [
-        "マクロ",
-        "オートフィルター",
-        "条件付き書式の一部",
-        "入力規則",
-        "ハイパーリンク",
-    ] {
+    for w in ["マクロ", "条件付き書式の一部"] {
         assert!(all.contains(w), "{w}: {all}");
     }
     let s = &l.book.sheets[1];
@@ -552,11 +547,10 @@ fn keeps_every_format() {
     check(&l.book, "読んだまま");
     let (l2, lost) = round(&ctx, &l.book);
     assert!(lost.is_empty(), "{lost:?}");
-    let mut book = l2.book;
-    // 絞り込みの範囲は書かないので、ただの非表示になる
-    assert!(book.sheets[1].hidden_rows.contains(8));
+    let book = l2.book;
+    // 絞り込みで隠れた行と、自分で隠した行の別も残る
+    assert!(book.sheets[1].filtered_rows.contains(8));
     check(&book, "xlsx");
-    book.sheets[1].filtered_rows = first.sheets[1].filtered_rows.clone();
     let path = std::env::temp_dir().join(format!("yysheet-format-{}.yys", std::process::id()));
     let mut d = crate::Document::with_book(ctx.clone(), book);
     crate::yys::save(&mut d, &path, &mut |_, _| true).unwrap();
@@ -802,7 +796,7 @@ fn writes_every_chart_kind() {
             (new.kind, new.stacking, new.legend)
         );
         assert_eq!((&old.title, old.auto_title), (&new.title, new.auto_title));
-        if !old.kind.is_round() {
+        if !old.kind.is_round() && !matches!(old.kind, ChartKind::Treemap | ChartKind::Sunburst) {
             assert_eq!(old.x_title, new.x_title);
         }
         assert_eq!(old.series.len(), new.series.len());
@@ -1297,7 +1291,7 @@ fn shapes_and_pictures_round_trip_in_place() {
     use crate::geom::Placement;
     use crate::shape::{Geometry, HeadKind, Target};
     let (ctx, l) = shape_book().open();
-    assert_eq!(l.lost, ["SmartArt"]);
+    assert_eq!(l.lost, ["ほかの部品を使う図形"]);
     let check = |s: &crate::Sheet, row: u64| {
         assert_eq!((s.shapes.len(), s.charts.len()), (2, 1));
         let (a, g) = (&s.shapes[0], &s.shapes[1]);

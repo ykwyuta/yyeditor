@@ -164,11 +164,35 @@ pub(crate) fn view(xml: &str, links: &[Link], look: &Look) -> View {
         links,
         parts: Vec::new(),
     };
-    r.object(n, None, &[], None);
+    // 新しい版向けの書き方が読めれば、それを使う
+    let n = match n.name.as_str() {
+        "AlternateContent" => match picked(n) {
+            Some(n) => n,
+            None => return View::default(),
+        },
+        _ => n,
+    };
+    match n.name.as_str() {
+        "graphicFrame" => r.frame(n),
+        _ => r.object(n, None, &[], None),
+    }
     View {
-        hidden: hidden(n),
+        // コントロールの枠は、前の版のために隠してある
+        hidden: hidden(n) && crate::xlsx::control_id(xml).is_none(),
         parts: r.parts,
     }
+}
+
+/// 版ごとの書き方から、読めるものを選ぶ。
+fn picked(n: &Node) -> Option<&Node> {
+    let ok = |k: &&Node| {
+        matches!(
+            k.name.as_str(),
+            "sp" | "cxnSp" | "pic" | "grpSp" | "graphicFrame"
+        )
+    };
+    let side = |name: &str| n.kid(name)?.kids.iter().find(ok);
+    side("Choice").or_else(|| side("Fallback"))
 }
 
 fn hidden(n: &Node) -> bool {
@@ -184,6 +208,26 @@ fn hidden(n: &Node) -> bool {
 struct Space {
     child: (f64, f64, f64, f64),
     at: (f32, f32, f32, f32),
+}
+
+/// 何も描かない四角。
+pub(super) fn blank(turn: Turn, groups: &[Turn]) -> Part {
+    Part {
+        turn,
+        groups: groups.to_vec(),
+        geometry: Geometry::Preset("rect".into(), Vec::new()),
+        fill: None,
+        line: None,
+        image: None,
+        text: None,
+        chart: None,
+    }
+}
+
+/// 位置と大きさ。
+fn box_of(x: &Node) -> Option<(f64, f64, f64, f64)> {
+    let (o, e) = (x.kid("off")?, x.kid("ext")?);
+    Some((o.num("x")?, o.num("y")?, e.num("cx")?, e.num("cy")?))
 }
 
 fn xfrm(p: Option<&Node>) -> (Option<(f64, f64, f64, f64)>, Turn) {
@@ -234,7 +278,12 @@ impl Reader<'_> {
         if self.parts.len() >= MAX_PARTS || (space.is_some() && hidden(n)) {
             return;
         }
-        let props = n.kid(if n.name == "grpSp" { "grpSpPr" } else { "spPr" });
+        let props = match n.name.as_str() {
+            "grpSp" => n.kid("grpSpPr"),
+            // 枠は、位置を直接持つ
+            "graphicFrame" => Some(n),
+            _ => n.kid("spPr"),
+        };
         let (rect, mut turn) = xfrm(props);
         if let Some(s) = space {
             let Some(b) = rect else { return };
@@ -260,10 +309,24 @@ impl Reader<'_> {
             let fill = props.and_then(|p| self.fill(p, group_fill)).flatten();
             let space = Space { child, at: turn.at };
             for k in &n.kids {
-                if matches!(k.name.as_str(), "sp" | "cxnSp" | "pic" | "grpSp") {
+                let k = match k.name.as_str() {
+                    "AlternateContent" => picked(k),
+                    "sp" | "cxnSp" | "pic" | "grpSp" | "graphicFrame" => Some(k),
+                    _ => None,
+                };
+                if let Some(k) = k {
                     self.object(k, Some(space), &chain, fill);
                 }
             }
+            return;
+        }
+        if n.name == "graphicFrame" {
+            let chart = n.at(&["graphic", "graphicData", "chart"]);
+            let id = chart.and_then(|c| c.attr("id")?.strip_prefix(super::CHART)?.parse().ok());
+            self.parts.push(Part {
+                chart: id,
+                ..blank(turn, groups)
+            });
             return;
         }
         let style = n.kid("style");
@@ -294,6 +357,68 @@ impl Reader<'_> {
             line,
             image: blip.and_then(|b| self.picture(b)),
             text: n.kid("txBody").and_then(|t| self.body(t, color)),
+            chart: None,
+        });
+        // SmartArt の文字は、形と別の場所に置く
+        if let (Some(s), Some(t)) = (space, n.kid("txXfrm"))
+            && let (Some(b), Some(p)) = (box_of(t), self.parts.last_mut())
+            && let Some(text) = p.text.take()
+        {
+            let turn = Turn {
+                at: s.place(b),
+                angle: turn.angle + (t.num("rot").unwrap_or(0.0) / 60_000.0) as f32,
+                ..Turn::default()
+            };
+            self.parts.push(Part {
+                text: Some(text),
+                ..blank(turn, groups)
+            });
+        }
+    }
+
+    /// SmartArt・スライサーなどの枠。
+    fn frame(&mut self, n: &Node) {
+        let whole = Turn {
+            at: (0.0, 0.0, 1.0, 1.0),
+            ..Turn::default()
+        };
+        let is_drawing = |l: &&Link| l.kind.ends_with("/diagramDrawing");
+        if let Some(Target::Part(b)) = self.links.iter().find(is_drawing).map(|l| &l.to)
+            && let Ok(xml) = std::str::from_utf8(&b.bytes)
+            && let Ok(root) = Node::parse(xml)
+            && let Some(tree) = root.at(&["drawing", "spTree"])
+        {
+            let size = n.at(&["xfrm", "ext"]);
+            let size = size.and_then(|e| Some((e.num("cx")?, e.num("cy")?)));
+            let (w, h) = size
+                .filter(|s| s.0 > 0.0 && s.1 > 0.0)
+                .unwrap_or((1.0, 1.0));
+            let space = Space {
+                child: (0.0, 0.0, w, h),
+                at: whole.at,
+            };
+            // 選んだり動かしたりするための、全体の枠
+            self.parts.push(blank(whole, &[]));
+            for k in &tree.kids {
+                if matches!(k.name.as_str(), "sp" | "cxnSp" | "pic" | "grpSp") {
+                    self.object(k, Some(space), &[], None);
+                }
+            }
+            return;
+        }
+        let name = n.at(&["nvGraphicFramePr", "cNvPr"]);
+        let name = name.and_then(|c| c.attr("name")).unwrap_or_default();
+        self.parts.push(Part {
+            fill: Some((0xFF_FFFF, 1.0)),
+            line: Some(Stroke {
+                color: 0xBF_BFBF,
+                alpha: 1.0,
+                width: 0.75,
+                dash: Dash::Solid,
+                heads: [Head::default(); 2],
+            }),
+            text: Some(super::plain_text(name, 1)),
+            ..blank(whole, &[])
         });
     }
 

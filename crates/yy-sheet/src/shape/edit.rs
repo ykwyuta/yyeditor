@@ -237,6 +237,7 @@ pub fn create(k: &Kind, look: &Look, (from, to): (Corner, Corner), size: (f64, f
         links: Vec::new(),
         client: String::new(),
         text_links: Vec::new(),
+        charts: Vec::new(),
     }
 }
 

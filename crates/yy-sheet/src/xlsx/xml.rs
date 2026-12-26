@@ -4,6 +4,7 @@
 //! 外して、要素は局所名で返す。文書型宣言（DTD）は受け付けないので、実体の展開で膨らむことはない。
 
 use std::borrow::Cow;
+use std::fmt::Write as _;
 use std::io::{self, Read};
 
 use super::zip::invalid;
@@ -93,6 +94,94 @@ impl<'a> Tag<'a> {
     pub(crate) fn flag(&self, name: &str) -> Option<bool> {
         self.raw(name)
             .map(|v| matches!(v.trim(), "1" | "true" | "on"))
+    }
+}
+
+/// 小さい部分を木にした要素（設定など、大きさの限られたところに使う）。
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Elem {
+    /// 局所名
+    pub(crate) name: String,
+    pub(crate) prefix: String,
+    attrs: String,
+    pub(crate) text: String,
+    pub(crate) kids: Vec<Elem>,
+}
+
+/// 1 つの木の要素の数の上限。
+const MAX_ELEMS: usize = 2_000_000;
+
+impl Elem {
+    pub(crate) fn of(t: &Tag<'_>) -> Elem {
+        Elem {
+            name: t.name.to_owned(),
+            prefix: t.prefix.to_owned(),
+            attrs: t.attrs.to_owned(),
+            ..Elem::default()
+        }
+    }
+
+    /// 文書の全体（一番外の要素）。
+    pub(crate) fn parse(b: &[u8]) -> io::Result<Elem> {
+        let mut x = Xml::new(b);
+        loop {
+            match x.next()? {
+                Event::Start(t) => {
+                    let head = Elem::of(&t);
+                    return x.tree(head);
+                }
+                Event::Eof => return Ok(Elem::default()),
+                _ => {}
+            }
+        }
+    }
+
+    pub(crate) fn tag(&self) -> Tag<'_> {
+        Tag {
+            name: &self.name,
+            prefix: &self.prefix,
+            attrs: &self.attrs,
+        }
+    }
+
+    pub(crate) fn kid(&self, name: &str) -> Option<&Elem> {
+        self.kids.iter().find(|k| k.name == name)
+    }
+
+    pub(crate) fn all<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Elem> + 'a {
+        self.kids.iter().filter(move |k| k.name == name)
+    }
+
+    /// 属性の値（なければ空）。
+    pub(crate) fn str(&self, name: &str) -> String {
+        self.tag().attr(name).unwrap_or_default().into_owned()
+    }
+
+    /// 接頭辞のない属性の値を変える（なければ足す）。
+    pub(crate) fn set(&mut self, name: &str, value: &str) {
+        let mut out = String::new();
+        let mut done = false;
+        for (n, v) in self.tag().attrs() {
+            if n == name {
+                done = true;
+                let _ = write!(out, " {n}=\"{}\"", esc(value));
+            } else {
+                let _ = write!(out, " {n}=\"{}\"", v.replace('"', "&quot;"));
+            }
+        }
+        if !done {
+            let _ = write!(out, " {name}=\"{}\"", esc(value));
+        }
+        self.attrs = out;
+    }
+
+    /// 属性を足す（` a="b"` の形。同じ名前がないこと）。
+    pub(crate) fn add_attrs(&mut self, s: &str) {
+        self.attrs.push_str(s);
+    }
+
+    pub(crate) fn on(&self, name: &str) -> bool {
+        self.tag().flag(name) == Some(true)
     }
 }
 
@@ -345,6 +434,42 @@ impl<R: Read> Xml<R> {
             }
         }
         Ok(())
+    }
+
+    /// 今開いた要素（`head`）の中身を木にする。
+    pub(crate) fn tree(&mut self, head: Elem) -> io::Result<Elem> {
+        let mut open = vec![head];
+        let mut count = 0;
+        loop {
+            match self.next()? {
+                Event::Start(t) => {
+                    count += 1;
+                    if count > MAX_ELEMS {
+                        return Err(bad("要素が多すぎます"));
+                    }
+                    open.push(Elem::of(&t));
+                }
+                Event::Text(t) => {
+                    if let Some(e) = open.last_mut()
+                        && (e.kids.is_empty() || !t.trim().is_empty())
+                    {
+                        e.text.push_str(&unescape(t));
+                    }
+                }
+                Event::Raw(t) => {
+                    if let Some(e) = open.last_mut() {
+                        e.text.push_str(t);
+                    }
+                }
+                Event::End(_) | Event::Eof => {
+                    let done = open.pop().unwrap_or_default();
+                    match open.last_mut() {
+                        Some(p) => p.kids.push(done),
+                        None => return Ok(done),
+                    }
+                }
+            }
+        }
     }
 
     /// 今開いた要素の中の文字をつなげたもの（中の要素の文字も含む）。

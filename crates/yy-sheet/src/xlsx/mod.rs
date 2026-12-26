@@ -7,8 +7,13 @@
 //! yysheet にないもの（結合セル・条件付き書式・マクロなど）は読まない。何を読まなかったかは
 //! [`Loaded::lost`] で返すので、上書きの前に利用者に知らせる。
 
+mod chartex;
+mod chartlook;
 pub(crate) mod cond;
 pub(crate) mod draw;
+pub(crate) mod extra;
+mod kept;
+mod notes;
 mod objects;
 mod parts;
 mod read;
@@ -21,8 +26,11 @@ mod zip;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use chartlook::reread;
+pub use chartlook::{change as change_chart, takes_trend};
 pub use read::open;
 pub use styles::Theme;
+pub(crate) use write::control_id;
 pub use write::{Report, save};
 
 /// Excel の行・列の数。

@@ -190,9 +190,7 @@ pub struct Rule {
 impl Rule {
     /// 式の基準のセル。
     pub fn origin(&self) -> (u64, u32) {
-        let top = self.ranges.iter().map(|r| r.top).min().unwrap_or(0);
-        let left = self.ranges.iter().map(|r| r.left).min().unwrap_or(0);
-        (top, left)
+        origin_of(&self.ranges)
     }
 
     pub fn contains(&self, row: u64, col: u32) -> bool {
@@ -222,52 +220,71 @@ impl Rule {
     ///
     /// 式の基準が動くので、先に基準を新しい左上のセルに移してから、残りの参照を付け替える。
     pub(crate) fn shift(&mut self, edit: Edit) -> bool {
-        let old = self.origin();
-        // 残る範囲の、編集の前の左上
-        let (mut kept, mut before) = (Vec::new(), Vec::new());
-        for r in &self.ranges {
-            if let Some(n) = r.shifted(edit) {
-                kept.push(n);
-                before.push(survivor(r, edit));
-            }
-        }
-        if kept.is_empty() {
-            return false;
-        }
-        self.ranges = before;
-        let new = self.origin();
-        self.ranges = kept;
-        let (dr, dc) = (
-            new.0 as i64 - old.0 as i64,
-            i64::from(new.1) - i64::from(old.1),
-        );
-        if (dr, dc) != (0, 0) {
-            for f in self.formulas_mut() {
-                *f = Formula::from_expr(shift_wrapped(&f.expr, dr, dc));
-            }
-        }
-        true
+        let mut ranges = std::mem::take(&mut self.ranges);
+        let keep = shift_area(&mut ranges, self.formulas_mut(), edit);
+        self.ranges = ranges;
+        keep
     }
+}
 
+/// 範囲の左上（式の基準のセル）。
+pub(crate) fn origin_of(ranges: &[Rect]) -> (u64, u32) {
+    let top = ranges.iter().map(|r| r.top).min().unwrap_or(0);
+    let left = ranges.iter().map(|r| r.left).min().unwrap_or(0);
+    (top, left)
+}
+
+impl Rule {
     /// `rect` を範囲から除く。残らなければ `false`。
     pub fn cut(&mut self, rect: &Rect) -> bool {
-        let old = self.origin();
-        self.ranges = self.ranges.iter().flat_map(|r| subtract(r, rect)).collect();
-        if self.ranges.is_empty() {
-            return false;
-        }
-        let new = self.origin();
-        let (dr, dc) = (
-            new.0 as i64 - old.0 as i64,
-            i64::from(new.1) - i64::from(old.1),
-        );
-        if (dr, dc) != (0, 0) {
-            for f in self.formulas_mut() {
-                *f = Formula::from_expr(shift_wrapped(&f.expr, dr, dc));
-            }
-        }
-        true
+        let mut ranges = std::mem::take(&mut self.ranges);
+        let keep = cut_area(&mut ranges, self.formulas_mut(), rect);
+        self.ranges = ranges;
+        keep
     }
+}
+
+/// 基準のセルが動いた分、式の相対参照をずらす。
+fn rebase(old: (u64, u32), new: (u64, u32), formulas: Vec<&mut Formula>) {
+    let (dr, dc) = (
+        new.0 as i64 - old.0 as i64,
+        i64::from(new.1) - i64::from(old.1),
+    );
+    if (dr, dc) != (0, 0) {
+        for f in formulas {
+            *f = Formula::from_expr(shift_wrapped(&f.expr, dr, dc));
+        }
+    }
+}
+
+/// 行・列の挿入と削除に、範囲と（左上を基準とする）式を合わせる。残らなければ `false`。
+pub(crate) fn shift_area(ranges: &mut Vec<Rect>, formulas: Vec<&mut Formula>, edit: Edit) -> bool {
+    let old = origin_of(ranges);
+    // 残る範囲の、編集の前の左上
+    let (mut kept, mut before) = (Vec::new(), Vec::new());
+    for r in ranges.iter() {
+        if let Some(n) = r.shifted(edit) {
+            kept.push(n);
+            before.push(survivor(r, edit));
+        }
+    }
+    *ranges = kept;
+    if ranges.is_empty() {
+        return false;
+    }
+    rebase(old, origin_of(&before), formulas);
+    true
+}
+
+/// `rect` を範囲から除き、（左上を基準とする）式を合わせる。残らなければ `false`。
+pub(crate) fn cut_area(ranges: &mut Vec<Rect>, formulas: Vec<&mut Formula>, rect: &Rect) -> bool {
+    let old = origin_of(ranges);
+    *ranges = ranges.iter().flat_map(|r| subtract(r, rect)).collect();
+    if ranges.is_empty() {
+        return false;
+    }
+    rebase(old, origin_of(ranges), formulas);
+    true
 }
 
 /// `r` のうち、削除で消えない部分（挿入ならそのまま）。
@@ -282,7 +299,7 @@ fn survivor(r: &Rect, edit: Edit) -> Rect {
 }
 
 /// `r` から `cut` を除いた残り。
-fn subtract(r: &Rect, cut: &Rect) -> Vec<Rect> {
+pub(crate) fn subtract(r: &Rect, cut: &Rect) -> Vec<Rect> {
     if !r.intersects(cut) {
         return vec![*r];
     }

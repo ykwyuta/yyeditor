@@ -6,12 +6,15 @@ use std::sync::Arc;
 
 use super::read::{MAX_PART, rels};
 use super::sheet::area_ref;
+use super::styles::Xfs;
 use super::write::{HEAD, MAIN, REL, cell_name};
-use super::xml::{Event, Xml, decode_x, esc};
+use super::xml::{Elem, Event, Xml, decode_x, esc};
 use super::zip::Zip;
 use super::{Lost, MAX_COLS, MAX_ROWS};
+use crate::extra::FilterTest;
 use crate::formula::Formula;
 use crate::links::{Link, LinkSheet, link_name, name_of};
+use crate::style::Rect;
 use crate::tables::{ColumnInfo, TableDef, TableStyle};
 use crate::{CellError, Value};
 
@@ -36,11 +39,10 @@ fn attr_text(s: &str) -> String {
 
 /// テーブルを読む（形が正しくなければ `None`）。
 /// テーブル。絞り込みの条件があれば、2 つ目が `true`。
-pub(super) fn table(b: &[u8], lost: &mut Lost) -> io::Result<Option<(TableDef, bool)>> {
+pub(super) fn table(b: &[u8], xfs: &Xfs) -> io::Result<Option<(TableDef, bool)>> {
     let mut x = Xml::new(b);
     let mut def: Option<TableDef> = None;
     let mut width = 0;
-    let mut filtered = false;
     loop {
         match x.next()? {
             Event::Start(t) => match (t.name, &mut def) {
@@ -69,14 +71,22 @@ pub(super) fn table(b: &[u8], lost: &mut Lost) -> io::Result<Option<(TableDef, b
                         info: Vec::new(),
                         style: TableStyle::default(),
                         filter: false,
+                        tests: Vec::new(),
+                        sort: Vec::new(),
+                        id: t.num("id").unwrap_or(0),
                     });
                 }
-                ("autoFilter", Some(d)) => d.filter = true,
-                ("filterColumn", Some(_)) => {
-                    if !t.flag("hiddenButton").unwrap_or(false) {
-                        lost.add("テーブルの絞り込みの条件（隠れた行は隠れたままです）");
-                        filtered = true;
-                    }
+                ("autoFilter", Some(d)) => {
+                    d.filter = true;
+                    let head = Elem::of(&t);
+                    let e = x.tree(head)?;
+                    let a = Rect::new(
+                        d.table.r0,
+                        d.table.c0,
+                        d.table.r1,
+                        d.table.c0 + width as u32 - 1,
+                    );
+                    (d.tests, d.sort) = super::extra::filter(&e, &a, &xfs.colors, &xfs.dxfs);
                 }
                 ("tableColumn", Some(d)) => {
                     let name = decode_x(&t.attr("name").unwrap_or_default()).into_owned();
@@ -87,6 +97,7 @@ pub(super) fn table(b: &[u8], lost: &mut Lost) -> io::Result<Option<(TableDef, b
                         return Ok(None);
                     }
                     d.info.push(ColumnInfo {
+                        id: t.num("id").unwrap_or(0),
                         total: total.map(Arc::from),
                         formula: None,
                     });
@@ -116,9 +127,10 @@ pub(super) fn table(b: &[u8], lost: &mut Lost) -> io::Result<Option<(TableDef, b
             _ => {}
         }
     }
-    Ok(def
-        .filter(|d| d.table.columns.len() == width)
-        .map(|d| (d, filtered)))
+    Ok(def.filter(|d| d.table.columns.len() == width).map(|d| {
+        let on = d.tests.iter().any(|t| t.test != FilterTest::None);
+        (d, on)
+    }))
 }
 
 /// 書くときに分かっている、列ごとの集計行の中身（文字列か、式）。
@@ -132,9 +144,10 @@ pub(super) enum Total {
 /// テーブルを書く。`formulas` は列の式（ファイルの書き方）。
 pub(super) fn table_xml(
     d: &TableDef,
-    id: usize,
+    id: u32,
     totals: &[Total],
     formulas: &[Option<String>],
+    dxf: &mut dyn FnMut(&crate::style::Style) -> Option<usize>,
 ) -> String {
     let t = &d.table;
     let last = t.r1.max(t.data().0 + u64::from(t.totals));
@@ -153,15 +166,29 @@ pub(super) fn table_xml(
         " totalsRowShown=\"0\">"
     });
     if d.filter && t.header {
-        let _ = write!(
-            o,
-            "<autoFilter ref=\"{}\"/>",
-            area(last - u64::from(t.totals))
-        );
+        let end = last - u64::from(t.totals);
+        let a = Rect::new(t.r0, t.c0, end, t.c1());
+        o.push_str(&super::extra::filter_xml(
+            &a,
+            &area(end),
+            &d.tests,
+            &d.sort,
+            "",
+            dxf,
+        ));
     }
     let _ = write!(o, "<tableColumns count=\"{}\">", t.columns.len());
+    let old: Vec<u32> = d.info.iter().map(|c| c.id).collect();
+    let mut used = std::collections::HashSet::new();
     for (i, c) in t.columns.iter().enumerate() {
-        let _ = write!(o, "<tableColumn id=\"{}\" name=\"{}\"", i + 1, attr_text(c));
+        let mut id = old[i];
+        if id == 0 || !used.insert(id) {
+            id = 1;
+            while old.contains(&id) || !used.insert(id) {
+                id += 1;
+            }
+        }
+        let _ = write!(o, "<tableColumn id=\"{id}\" name=\"{}\"", attr_text(c));
         let mut inner = String::new();
         if let Some(Some(f)) = formulas.get(i) {
             let _ = write!(

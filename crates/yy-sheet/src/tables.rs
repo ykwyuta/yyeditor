@@ -12,6 +12,8 @@ use crate::{Context, Sheet, Value, Workbook};
 /// テーブルの列の設定（書き戻すときに使う）。
 #[derive(Clone, Debug, Default)]
 pub struct ColumnInfo {
+    /// ファイルの中の番号（スライサーが指す。0 は未定）
+    pub id: u32,
     /// 集計行の種類（`sum`・`custom` など）
     pub total: Option<Arc<str>>,
     /// 列の式（Excel が行を足すときに使う）
@@ -37,6 +39,11 @@ pub struct TableDef {
     pub style: TableStyle,
     /// 見出しに絞り込みのボタンがある
     pub filter: bool,
+    /// 絞り込みの条件と、並べ替えの状態
+    pub tests: Vec<crate::extra::FilterCol>,
+    pub sort: Vec<crate::extra::SortMark>,
+    /// ファイルの中の番号（スライサーが指す。0 は未定）
+    pub id: u32,
 }
 
 /// 名前のテーブル（シートの番号も）。
@@ -62,6 +69,8 @@ fn unique(base: &str, used: &dyn Fn(&str) -> bool) -> Arc<str> {
 impl TableDef {
     /// 行・列の挿入と削除に合わせる。なくなったら `false`。
     fn shift(&mut self, edit: Edit) -> bool {
+        let left = self.table.c0;
+        crate::extra::shift_filter_cols(&mut self.tests, &mut self.sort, left, edit);
         let t = &mut self.table;
         match edit {
             Edit::InsertRows(at, n) => {

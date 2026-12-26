@@ -6,6 +6,8 @@
 mod cells;
 mod objects;
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use windows::Win32::Foundation::HWND;
@@ -260,6 +262,8 @@ pub struct GridPainter {
     /// 点線・破線
     dot: Option<ID2D1StrokeStyle>,
     dash: Option<ID2D1StrokeStyle>,
+    /// 丸い点線（近似曲線）
+    round_dot: Option<ID2D1StrokeStyle>,
     strokes: cells::Strokes,
     /// 画面の点の太さで描く罫線（Excel の見た目）
     fine: cells::Strokes,
@@ -269,7 +273,8 @@ pub struct GridPainter {
     /// 格子の上に置くグラフ（後のものほど上）
     pub charts: Vec<ChartBox>,
     /// グラフの目盛り（左・右・中央）と題名（中央）の文字
-    chart_text: Vec<IDWriteTextFormat>,
+    /// グラフの文字の書式（寄せ方・大きさ・太字 → 書式）
+    chart_text: RefCell<HashMap<(u8, u32, bool), IDWriteTextFormat>>,
     bitmaps: objects::Bitmaps,
     /// 描いておいたグラフの絵（今出しているもの）
     shots: Vec<Shot>,
@@ -304,7 +309,8 @@ impl GridPainter {
                 char_w: 7.0,
                 row_h: 20.0,
                 charts: Vec::new(),
-                chart_text: Vec::new(),
+                chart_text: Default::default(),
+                round_dot: None,
                 bitmaps: Default::default(),
                 shots: Vec::new(),
                 rough: false,
@@ -320,6 +326,12 @@ impl GridPainter {
             };
             p.dot = stroke(D2D1_DASH_STYLE_DOT);
             p.dash = stroke(D2D1_DASH_STYLE_DASH);
+            let props = D2D1_STROKE_STYLE_PROPERTIES {
+                dashStyle: D2D1_DASH_STYLE_DOT,
+                dashCap: D2D1_CAP_STYLE_ROUND,
+                ..Default::default()
+            };
+            p.round_dot = p.d2d.CreateStrokeStyle(&props, None).ok();
             Ok(p)
         }
     }
@@ -392,31 +404,7 @@ impl GridPainter {
                 f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
                 formats.push(f);
             }
-            let mut chart_text = Vec::new();
-            for (align, size) in [
-                (DWRITE_TEXT_ALIGNMENT_LEADING, 1.0),
-                (DWRITE_TEXT_ALIGNMENT_TRAILING, 1.0),
-                (DWRITE_TEXT_ALIGNMENT_CENTER, 1.0),
-                (DWRITE_TEXT_ALIGNMENT_CENTER, 14.0 / 9.0),
-            ] {
-                let f = self
-                    .dwrite
-                    .CreateTextFormat(
-                        &family,
-                        collection.as_ref(),
-                        DWRITE_FONT_WEIGHT_NORMAL,
-                        DWRITE_FONT_STYLE_NORMAL,
-                        DWRITE_FONT_STRETCH_NORMAL,
-                        size_dip * CHART_TEXT * size,
-                        w!("ja-jp"),
-                    )
-                    .context("CreateTextFormat")?;
-                f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-                f.SetTextAlignment(align)?;
-                f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-                chart_text.push(f);
-            }
-            self.chart_text = chart_text;
+            self.chart_text.take();
             let probe: Vec<u16> = "0000000000".encode_utf16().collect();
             let layout = self
                 .dwrite
@@ -892,7 +880,7 @@ fn many_points(shapes: &[Shape]) -> bool {
     let mut n = 0;
     shapes.iter().any(|s| {
         n += match s {
-            Shape::Line(p, ..) | Shape::Polygon(p, _) => p.len(),
+            Shape::Line(p, ..) | Shape::Dotted(p, ..) | Shape::Polygon(p, _) => p.len(),
             _ => 1,
         };
         n > SHOT_POINTS
@@ -1092,6 +1080,14 @@ impl GridPainter {
                     }
                 }
             }
+            Shape::Dotted(p, w, c) => {
+                if let Ok(g) = self.path(p, (ox, oy), false) {
+                    unsafe {
+                        brush.SetColor(&rgb_f(color(*c)));
+                        rt.DrawGeometry(&g, brush, *w, self.round_dot.as_ref());
+                    }
+                }
+            }
             Shape::Polygon(p, c) => {
                 if let Ok(g) = self.path(p, (ox, oy), true) {
                     unsafe {
@@ -1128,23 +1124,63 @@ impl GridPainter {
                 anchor,
                 size,
                 color: c,
+                bold,
             } => {
-                let a = match anchor {
-                    _ if *size > 1.0 => 3,
-                    Anchor::Start => 0,
-                    Anchor::End => 1,
-                    Anchor::Middle => 2,
-                };
-                self.text_in(
-                    rt,
-                    brush,
-                    &one_line(text),
-                    &self.chart_text[a],
-                    rect(ox + l, oy + t, ox + r, oy + b),
-                    color(*c),
-                );
+                if let Some(f) = self.chart_format(*anchor, *size, *bold) {
+                    self.text_in(
+                        rt,
+                        brush,
+                        &one_line(text),
+                        &f,
+                        rect(ox + l, oy + t, ox + r, oy + b),
+                        color(*c),
+                    );
+                }
             }
         }
+    }
+
+    /// グラフの文字の書式（`size` は目盛りの文字に対する大きさ）。
+    fn chart_format(&self, anchor: Anchor, size: f32, bold: bool) -> Option<IDWriteTextFormat> {
+        let (n, align) = match anchor {
+            Anchor::Start => (0, DWRITE_TEXT_ALIGNMENT_LEADING),
+            Anchor::End => (1, DWRITE_TEXT_ALIGNMENT_TRAILING),
+            Anchor::Middle => (2, DWRITE_TEXT_ALIGNMENT_CENTER),
+        };
+        let key = (n, (size * 1000.0) as u32, bold);
+        if let Some(f) = self.chart_text.borrow().get(&key) {
+            return Some(f.clone());
+        }
+        let (family, collection) = self.family();
+        let f = unsafe {
+            let f = self
+                .dwrite
+                .CreateTextFormat(
+                    &HSTRING::from(family),
+                    collection.as_ref(),
+                    if bold {
+                        DWRITE_FONT_WEIGHT_BOLD
+                    } else {
+                        DWRITE_FONT_WEIGHT_NORMAL
+                    },
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    self.size_pt * 96.0 / 72.0 * CHART_TEXT * size.max(0.01),
+                    w!("ja-jp"),
+                )
+                .ok()?;
+            f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP).ok()?;
+            f.SetTextAlignment(align).ok()?;
+            f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)
+                .ok()?;
+            f
+        };
+        let mut all = self.chart_text.borrow_mut();
+        if all.len() > 200 {
+            all.clear();
+        }
+        all.insert(key, f.clone());
+        Some(f)
     }
 
     /// 折れ線・多角形の形。

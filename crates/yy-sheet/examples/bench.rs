@@ -80,6 +80,7 @@ fn main() {
             links: Default::default(),
             table_looks: Default::default(),
             file: None,
+            ..Workbook::default()
         },
     );
     let out = dir.join("out.yys");

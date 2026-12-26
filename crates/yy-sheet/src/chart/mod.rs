@@ -5,7 +5,9 @@
 //! ときは参照だけを置き換えて使う（書体・目盛りなど、描かない設定も残る）。yysheet で種類・題名を変えた
 //! グラフは作り直す。
 
+mod ex;
 pub mod layout;
+mod trend;
 
 use std::sync::Arc;
 
@@ -38,11 +40,22 @@ pub enum ChartKind {
     Scatter,
     /// 描けない種類（枠だけを表示し、元の XML を残す）
     Other,
+    // ここから下は、`.yys` では追加の記録に置く
+    Radar,
+    Bubble,
+    Waterfall,
+    Treemap,
+    Sunburst,
+    Histogram,
+    Pareto,
+    /// 箱ひげ図
+    Box,
+    Funnel,
 }
 
 impl ChartKind {
     /// yysheet で作れる種類（メニューの順）。
-    pub const ALL: [ChartKind; 7] = [
+    pub const ALL: [ChartKind; 16] = [
         ChartKind::Column,
         ChartKind::Bar,
         ChartKind::Line,
@@ -50,6 +63,15 @@ impl ChartKind {
         ChartKind::Pie,
         ChartKind::Doughnut,
         ChartKind::Scatter,
+        ChartKind::Bubble,
+        ChartKind::Radar,
+        ChartKind::Waterfall,
+        ChartKind::Funnel,
+        ChartKind::Histogram,
+        ChartKind::Pareto,
+        ChartKind::Box,
+        ChartKind::Treemap,
+        ChartKind::Sunburst,
     ];
 
     pub fn label(self) -> &'static str {
@@ -62,7 +84,35 @@ impl ChartKind {
             ChartKind::Doughnut => "ドーナツ",
             ChartKind::Scatter => "散布図",
             ChartKind::Other => "表示できないグラフ",
+            ChartKind::Radar => "レーダー",
+            ChartKind::Bubble => "バブル",
+            ChartKind::Waterfall => "ウォーターフォール",
+            ChartKind::Treemap => "ツリーマップ",
+            ChartKind::Sunburst => "サンバースト",
+            ChartKind::Histogram => "ヒストグラム",
+            ChartKind::Pareto => "パレート図",
+            ChartKind::Box => "箱ひげ図",
+            ChartKind::Funnel => "じょうご",
         }
+    }
+
+    /// Excel 2016 からの種類（ファイルでは別の形の部品になり、ほかの種類と重ねられない）か。
+    pub fn is_ex(self) -> bool {
+        matches!(
+            self,
+            ChartKind::Waterfall
+                | ChartKind::Treemap
+                | ChartKind::Sunburst
+                | ChartKind::Histogram
+                | ChartKind::Pareto
+                | ChartKind::Box
+                | ChartKind::Funnel
+        )
+    }
+
+    /// 横・縦の値の軸を持つ、点を置くグラフか。
+    pub fn is_xy(self) -> bool {
+        matches!(self, ChartKind::Scatter | ChartKind::Bubble)
     }
 
     /// 円・ドーナツ（軸がない）か。
@@ -117,6 +167,168 @@ pub struct Series {
     /// 折れ線に点を付ける・散布図の点を線で結ぶ
     pub markers: bool,
     pub lines: bool,
+    /// バブルの大きさ
+    pub sizes: Option<Formula>,
+    pub labels: Option<Labels>,
+    pub trends: Vec<Trend>,
+}
+
+/// データ ラベル。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Labels {
+    pub value: bool,
+    pub category: bool,
+    pub series: bool,
+    /// 円グラフの割合
+    pub percent: bool,
+    pub pos: LabelPos,
+    pub look: TextLook,
+}
+
+/// データ ラベルの位置。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LabelPos {
+    #[default]
+    Auto,
+    Center,
+    InsideEnd,
+    InsideBase,
+    OutsideEnd,
+    Above,
+    Below,
+    Left,
+    Right,
+}
+
+impl LabelPos {
+    /// 名前と、ファイルでの書き方。
+    pub const ALL: [(LabelPos, &'static str, &'static str); 9] = [
+        (LabelPos::Auto, "自動", ""),
+        (LabelPos::Center, "中央", "ctr"),
+        (LabelPos::InsideEnd, "内部外側", "inEnd"),
+        (LabelPos::InsideBase, "内側軸寄り", "inBase"),
+        (LabelPos::OutsideEnd, "外側", "outEnd"),
+        (LabelPos::Above, "上", "t"),
+        (LabelPos::Below, "下", "b"),
+        (LabelPos::Left, "左", "l"),
+        (LabelPos::Right, "右", "r"),
+    ];
+
+    /// この種類のグラフで選べる位置か（選べない位置を書くと、Excel が開けない）。
+    pub fn fits(self, kind: ChartKind, stacking: Stacking) -> bool {
+        use LabelPos as P;
+        match kind {
+            _ if self == P::Auto => true,
+            ChartKind::Column | ChartKind::Bar => match self {
+                P::Center | P::InsideEnd | P::InsideBase => true,
+                P::OutsideEnd => stacking == Stacking::None,
+                _ => false,
+            },
+            ChartKind::Line | ChartKind::Scatter | ChartKind::Bubble => {
+                matches!(self, P::Center | P::Above | P::Below | P::Left | P::Right)
+            }
+            ChartKind::Pie => matches!(self, P::Center | P::InsideEnd | P::OutsideEnd),
+            ChartKind::Waterfall => {
+                matches!(
+                    self,
+                    P::Center | P::InsideEnd | P::InsideBase | P::OutsideEnd
+                )
+            }
+            ChartKind::Histogram | ChartKind::Pareto => {
+                matches!(
+                    self,
+                    P::Center | P::InsideEnd | P::InsideBase | P::OutsideEnd
+                )
+            }
+            _ => false,
+        }
+    }
+}
+
+/// 近似曲線の種類。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TrendKind {
+    #[default]
+    Linear,
+    Exponential,
+    Logarithmic,
+    Power,
+    /// 次数（2〜6）
+    Polynomial(u8),
+    /// 移動平均の区間（2 以上）
+    Average(u8),
+}
+
+impl TrendKind {
+    /// 凡例に出す名前。
+    pub fn label(self) -> String {
+        match self {
+            TrendKind::Linear => "線形".into(),
+            TrendKind::Exponential => "指数".into(),
+            TrendKind::Logarithmic => "対数".into(),
+            TrendKind::Power => "累乗".into(),
+            TrendKind::Polynomial(_) => "多項式".into(),
+            TrendKind::Average(n) => format!("{n} 区間移動平均"),
+        }
+    }
+}
+
+/// 近似曲線。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Trend {
+    pub kind: TrendKind,
+    pub name: String,
+    /// 前・後ろに延ばす長さ
+    pub ahead: f64,
+    pub back: f64,
+    /// 式・決定係数を出す
+    pub equation: bool,
+    pub r2: bool,
+    pub color: Option<u32>,
+}
+
+/// 文字の書式（決めていないものは既定）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TextLook {
+    /// 大きさ（ポイント）
+    pub size: Option<f32>,
+    pub color: Option<u32>,
+    pub bold: Option<bool>,
+}
+
+impl TextLook {
+    /// 決めていないものを `base` で補う。
+    pub fn or(self, base: TextLook) -> TextLook {
+        TextLook {
+            size: self.size.or(base.size),
+            color: self.color.or(base.color),
+            bold: self.bold.or(base.bold),
+        }
+    }
+}
+
+/// グラフの文字の書式。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Looks {
+    /// グラフの全体
+    pub all: TextLook,
+    pub title: TextLook,
+    pub legend: TextLook,
+    /// 項目（横）の軸・値（縦）の軸の、目盛りの文字と題名
+    pub ticks: [TextLook; 2],
+    pub axis_titles: [TextLook; 2],
+}
+
+/// Excel 2016 からの種類の設定。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ExSet {
+    /// ウォーターフォールの、合計にする点（0 から）
+    pub totals: Vec<u32>,
+    /// ヒストグラムの区間の幅・数・下と上のあふれ
+    pub width: Option<f64>,
+    pub count: Option<u32>,
+    pub under: Option<f64>,
+    pub over: Option<f64>,
 }
 
 impl Series {
@@ -130,6 +342,9 @@ impl Series {
             color: None,
             markers: false,
             lines: false,
+            sizes: None,
+            labels: None,
+            trends: Vec::new(),
         }
     }
 }
@@ -176,6 +391,10 @@ impl Bars {
         let (gap, overlap) = match (kind, stacking) {
             (_, Stacking::Stacked | Stacking::Percent) => (150, 100),
             (ChartKind::Bar, _) => (182, 0),
+            (ChartKind::Waterfall, _) => (50, 0),
+            (ChartKind::Funnel, _) => (6, 0),
+            (ChartKind::Histogram | ChartKind::Pareto, _) => (0, 0),
+            (ChartKind::Box, _) => (100, 0),
             _ => (219, -27),
         };
         Bars { gap, overlap }
@@ -213,6 +432,12 @@ pub struct Chart {
     pub ranges: [AxisRange; 3],
     /// 重なりの順（大きいほど手前）
     pub z: u32,
+    pub looks: Looks,
+    pub ex: ExSet,
+    /// 表示しか残せない Excel 2016 からの種類（`kind` は [`ChartKind::Other`]）
+    pub ex_other: bool,
+    /// 元の XML が使う部品（参照は `yy:rel:` と番号。参照のない部品も含む）
+    pub links: Vec<crate::shape::Link>,
     pub raw: Option<RawChart>,
 }
 
@@ -224,7 +449,10 @@ impl Chart {
                 SeriesName::Ref(f) => Some(f),
                 _ => None,
             };
-            name.into_iter().chain(&s.cats).chain([&s.vals])
+            name.into_iter()
+                .chain(&s.cats)
+                .chain([&s.vals])
+                .chain(&s.sizes)
         })
     }
 
@@ -234,7 +462,10 @@ impl Chart {
                 SeriesName::Ref(f) => Some(f),
                 _ => None,
             };
-            name.into_iter().chain(&mut s.cats).chain([&mut s.vals])
+            name.into_iter()
+                .chain(&mut s.cats)
+                .chain([&mut s.vals])
+                .chain(&mut s.sizes)
         })
     }
 
@@ -264,6 +495,10 @@ pub struct Points {
     /// 値・x の表示形式（軸の数字に使う）
     pub format: Option<Arc<str>>,
     pub x_format: Option<Arc<str>>,
+    /// バブルの大きさ
+    pub sizes: Vec<Option<f64>>,
+    /// 段になった項目名（点ごとに、外側から。1 段だけなら空）
+    pub levels: Vec<Vec<String>>,
 }
 
 /// 参照の値（シートの番号・式のあるシート `here`）。1 つのセル・範囲・定義された名前。
@@ -346,13 +581,42 @@ pub fn points(book: &Workbook, ctx: &Context, here: usize, s: &Series) -> Points
         }),
     }
     if let Some(c) = &s.cats {
+        // 段になった項目名（`A2:B9`）は、最後の列だけを項目名にする
+        let depth = match (&*c.expr, &c.kept) {
+            (Expr::Ref(r), None) if r.area.rows() > 1 => r.area.cols().min(16) as usize,
+            _ => 1,
+        };
+        let mut i = 0;
+        let mut row: Vec<String> = Vec::new();
         read(book, ctx, here, c, &mut |v, fmt| {
+            i += 1;
+            if depth > 1 {
+                row.push(shown(&v, fmt.as_deref(), book));
+                if i % depth != 0 {
+                    return;
+                }
+                // 空の段は、上と同じ
+                let now = std::mem::take(&mut row);
+                let last = p.levels.last().cloned().unwrap_or_default();
+                let mut same = true;
+                let now = now.into_iter().enumerate().map(|(k, t)| {
+                    same &= t.is_empty();
+                    match last.get(k) {
+                        Some(l) if same && k + 1 < depth => l.clone(),
+                        _ => t,
+                    }
+                });
+                p.levels.push(now.collect());
+            }
             p.xs.push(v.as_number());
             p.cats.push(shown(&v, fmt.as_deref(), book));
             if v.as_number().is_some() && p.x_format.is_none() {
                 p.x_format = fmt;
             }
         });
+    }
+    if let Some(f) = &s.sizes {
+        read(book, ctx, here, f, &mut |v, _| p.sizes.push(v.as_number()));
     }
     read(book, ctx, here, &s.vals, &mut |v, fmt| {
         let v = v.as_number().filter(|x| x.is_finite());
@@ -397,7 +661,7 @@ pub fn from_selection(
     // 日付の列も項目名にする
     let date_col = many_cols
         && !label_col
-        && (kind != ChartKind::Scatter)
+        && !kind.is_xy()
         && s.format_source(first, c0)
             .is_some_and(|f| yy_numfmt::format::parsed(&f).is_date());
     let labels = label_col || date_col;
@@ -422,8 +686,33 @@ pub fn from_selection(
     let mut series = Vec::new();
     let body_cols = u64::from(c1 - c0 + 1) - u64::from(labels);
     let body_rows = r1 - first + 1;
-    let by_col = body_rows >= body_cols || kind == ChartKind::Scatter;
-    if by_col {
+    let tree = matches!(kind, ChartKind::Treemap | ChartKind::Sunburst);
+    let by_col = body_rows >= body_cols || kind.is_xy() || tree;
+    let title_of = |c: u32| {
+        if head && !get(r0, c).is_empty() {
+            SeriesName::Ref(make(r0, c, r0, c))
+        } else {
+            SeriesName::None
+        }
+    };
+    if tree {
+        // 左に続く文字の列は、どれも階層にする
+        let Some(c) = (c0..=c1).find(|c| span(*c) || get(first, *c).as_number().is_some()) else {
+            return Err("選択範囲に数値がありません。数値の入った範囲を選んでください".into());
+        };
+        let cats = (c > c0).then(|| make(first, c0, r1, c - 1));
+        series.push(Series::new(title_of(c), cats, make(first, c, r1, c)));
+    } else if kind == ChartKind::Bubble {
+        // 横・縦・大きさの順。2 列なら縦・大きさ
+        let xs = (c1 - c0 >= 2).then(|| make(first, c0, r1, c0));
+        let mut c = c0 + u32::from(xs.is_some());
+        while c <= c1 && series.len() < MAX_SERIES {
+            let mut s = Series::new(title_of(c), xs.clone(), make(first, c, r1, c));
+            s.sizes = (c < c1).then(|| make(first, c + 1, r1, c + 1));
+            series.push(s);
+            c += 2;
+        }
+    } else if by_col {
         // 散布図: 最初の列が x
         let x_col = labels || (kind == ChartKind::Scatter && many_cols);
         let cats = x_col.then(|| make(first, c0, r1, c0));
@@ -434,12 +723,11 @@ pub fn from_selection(
             if !span(c) && get(first, c).as_number().is_none() {
                 continue;
             }
-            let n = if head && !get(r0, c).is_empty() {
-                SeriesName::Ref(make(r0, c, r0, c))
-            } else {
-                SeriesName::None
-            };
-            series.push(Series::new(n, cats.clone(), make(first, c, r1, c)));
+            series.push(Series::new(
+                title_of(c),
+                cats.clone(),
+                make(first, c, r1, c),
+            ));
         }
     } else {
         let left = c0 + u32::from(labels);
@@ -462,12 +750,34 @@ pub fn from_selection(
     if series.is_empty() {
         return Err("選択範囲に数値がありません。数値の入った範囲を選んでください".into());
     }
+    // 1 つの系列だけを表すもの
+    if kind.is_ex() && kind != ChartKind::Box {
+        series.truncate(1);
+    }
+    if matches!(kind, ChartKind::Waterfall | ChartKind::Funnel) {
+        // Excel の既定と同じく、値を出す
+        let l = Labels {
+            value: true,
+            ..Labels::default()
+        };
+        series.iter_mut().for_each(|s| s.labels = Some(l));
+    }
+    if tree {
+        let l = Labels {
+            category: true,
+            ..Labels::default()
+        };
+        series.iter_mut().for_each(|s| s.labels = Some(l));
+    }
+    if kind == ChartKind::Histogram {
+        series.iter_mut().for_each(|s| s.cats = None);
+    }
     if kind == ChartKind::Scatter {
         for s in &mut series {
             s.markers = true;
         }
     }
-    let legend = if series.len() > 1 || kind.is_round() {
+    let legend = if series.len() > 1 || kind.is_round() || kind == ChartKind::Waterfall {
         Legend::Right
     } else {
         Legend::None
