@@ -15,17 +15,17 @@ use super::chartui::{How, ID_REMOVE, Live, Moving, Pick, held};
 use super::frame::{Frame, snapped};
 use super::*;
 
-const ID_FILL_NONE: u16 = 470;
-const ID_LINE: u16 = 471;
-const ID_LINE_NONE: u16 = 472;
-const ID_EDIT_TEXT: u16 = 473;
-const ID_FRONT: u16 = 474;
-const ID_BACK: u16 = 475;
-const ID_TURN_RIGHT: u16 = 476;
-const ID_TURN_LEFT: u16 = 477;
-const ID_FLIP_H: u16 = 478;
-const ID_FLIP_V: u16 = 479;
-const ID_WIDTH: u16 = 480;
+pub(super) const ID_FILL_NONE: u16 = 470;
+pub(super) const ID_LINE: u16 = 471;
+pub(super) const ID_LINE_NONE: u16 = 472;
+pub(super) const ID_EDIT_TEXT: u16 = 473;
+pub(super) const ID_FRONT: u16 = 474;
+pub(super) const ID_BACK: u16 = 475;
+pub(super) const ID_TURN_RIGHT: u16 = 476;
+pub(super) const ID_TURN_LEFT: u16 = 477;
+pub(super) const ID_FLIP_H: u16 = 478;
+pub(super) const ID_FLIP_V: u16 = 479;
+pub(super) const ID_WIDTH: u16 = 480;
 const ID_KIND: u16 = 500;
 
 /// 線の太さ（ポイント）。
@@ -715,7 +715,14 @@ impl App {
         }
     }
 
-    fn shapes_edit(&mut self, e: Edit) {
+    /// 選んでいる図形の文字の、太字・斜体・下線。
+    pub(super) fn shape_marks(&self) -> Option<(bool, bool, bool)> {
+        let i = *self.picked_shapes().first()?;
+        let r = first_run(&self.sheet().shapes[i]);
+        Some(r.map_or((false, false, false), |r| (r.bold, r.italic, r.underline)))
+    }
+
+    pub(super) fn shapes_edit(&mut self, e: Edit) {
         let list = self.picked_shapes();
         let look = self.look();
         let mut done = false;
@@ -780,6 +787,36 @@ pub(super) struct Kinds {
     width: Option<f32>,
 }
 
+impl Kinds {
+    /// 文字を編集できる図形を 1 つ選んでいるか。
+    pub(super) fn one_text(&self) -> bool {
+        self.count == 1 && self.text
+    }
+}
+
+/// 回転・反転の項目。
+pub(super) const TURNS: [(u16, &str); 4] = [
+    (ID_TURN_RIGHT, "右へ 90 度回転(&R)"),
+    (ID_TURN_LEFT, "左へ 90 度回転(&L)"),
+    (ID_FLIP_V, "上下反転(&V)"),
+    (ID_FLIP_H, "左右反転(&H)"),
+];
+
+/// 線の太さのメニュー。
+pub(super) fn width_menu(k: Option<&Kinds>) -> Result<HMENU> {
+    unsafe {
+        let m = CreatePopupMenu()?;
+        let now = k.and_then(|k| k.width);
+        for (i, w) in WIDTHS.iter().enumerate() {
+            let on = now.is_some_and(|x| (x - w).abs() < 0.05);
+            let flag = if on { MF_CHECKED } else { MF_UNCHECKED };
+            let id = usize::from(ID_WIDTH) + i;
+            AppendMenuW(m, MF_STRING | flag, id, &HSTRING::from(format!("{w} pt")))?;
+        }
+        Ok(m)
+    }
+}
+
 /// 挿入のメニュー。
 pub(super) fn insert_menu() -> Result<HMENU> {
     unsafe {
@@ -830,21 +867,11 @@ pub(super) fn append_menu(menu: HMENU, k: &Kinds) -> Result<()> {
             }
             add(ID_LINE, "線の色(&L)...")?;
             add(ID_LINE_NONE, "線なし(&I)")?;
-            let m = CreatePopupMenu()?;
-            for (i, w) in WIDTHS.iter().enumerate() {
-                let on = k.width.is_some_and(|x| (x - w).abs() < 0.05);
-                let flag = if on { MF_CHECKED } else { MF_UNCHECKED };
-                item(m, flag, ID_WIDTH + i as u16, &format!("{w} pt"))?;
-            }
+            let m = width_menu(Some(k))?;
             AppendMenuW(menu, MF_POPUP, m.0 as usize, &HSTRING::from("線の太さ(&W)"))?;
             sep()?;
             let m = CreatePopupMenu()?;
-            for (id, t) in [
-                (ID_TURN_RIGHT, "右へ 90 度回転(&R)"),
-                (ID_TURN_LEFT, "左へ 90 度回転(&L)"),
-                (ID_FLIP_V, "上下反転(&V)"),
-                (ID_FLIP_H, "左右反転(&H)"),
-            ] {
+            for (id, t) in TURNS {
                 item(m, MF_ENABLED, id, t)?;
             }
             AppendMenuW(menu, MF_POPUP, m.0 as usize, &HSTRING::from("回転(&O)"))?;

@@ -149,6 +149,15 @@ impl Formula {
         }
     }
 
+    /// 式を付け替える。
+    pub(crate) fn map(&mut self, f: impl FnOnce(&Expr) -> Expr) {
+        let e = f(&self.expr);
+        if e != *self.expr {
+            self.text = Arc::from(yy_formula::formula_text(&e).as_str());
+            self.expr = Arc::new(e);
+        }
+    }
+
     /// 解析する。
     pub fn parse(text: &str) -> Result<Formula, String> {
         let expr = yy_formula::parse(text).map_err(|e| e.to_string())?;
@@ -343,61 +352,80 @@ impl Formulas {
     }
 }
 
-/// シート `sheet` の行・列の編集に合わせて、ブックのすべての式の参照を付け替える。
-pub fn adjust_refs(book: &mut Workbook, sheet: usize, edit: Edit) {
-    let name = book.sheets[sheet].name.clone();
+/// 式の置き場所（相対参照の見方が違う）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Spot {
+    /// 1 つのセル・名前・グラフなど
+    One,
+    /// 列の行ごと（共有式・テーブルの列の式）
+    Column,
+    /// 範囲のセルごと（条件付き書式）
+    Area,
+}
+
+/// ブックのすべての式を、式のあるシート（ブックの名前は `None`）と置き場所を付けて渡す。
+pub(crate) fn each_formula(
+    book: &mut Workbook,
+    f: &mut dyn FnMut(Option<usize>, Spot, &mut Formula),
+) {
     for (i, s) in book.sheets.iter_mut().enumerate() {
-        let hits = |r: Option<&str>| match r {
-            None => i == sheet,
-            Some(n) => yy_formula::eq_text(n, &name),
-        };
-        let fix = |f: &mut Formula| f.adjust(edit, &hits);
+        let i = Some(i);
         if !s.names.is_empty() {
             Arc::make_mut(&mut s.names)
                 .iter_mut()
-                .for_each(|n| fix(&mut n.formula));
+                .for_each(|n| f(i, Spot::One, &mut n.formula));
         }
         if !s.charts.is_empty() {
             Arc::make_mut(&mut s.charts)
                 .iter_mut()
-                .for_each(|c| c.adjust(edit, &hits));
+                .for_each(|c| c.each_ref(&mut |x| f(i, Spot::One, x)));
         }
         if s.shapes.iter().any(|c| !c.text_links.is_empty()) {
             Arc::make_mut(&mut s.shapes)
                 .iter_mut()
                 .flat_map(|c| &mut c.text_links)
-                .for_each(fix);
+                .for_each(|x| f(i, Spot::One, x));
         }
         if !s.formulas.cells.is_empty() {
             Arc::make_mut(&mut s.formulas.cells)
                 .values_mut()
-                .for_each(fix);
+                .for_each(|x| f(i, Spot::One, x));
         }
         if !s.formulas.shared.is_empty() {
             Arc::make_mut(&mut s.formulas.shared)
                 .iter_mut()
-                .for_each(|sh| fix(&mut sh.formula));
+                .for_each(|sh| f(i, Spot::Column, &mut sh.formula));
         }
         if !s.conds.is_empty() {
             Arc::make_mut(&mut s.conds)
                 .iter_mut()
                 .flat_map(|r| r.formulas_mut())
-                .for_each(fix);
+                .for_each(|x| f(i, Spot::Area, x));
         }
         if !s.tables.is_empty() {
             Arc::make_mut(&mut s.tables)
                 .iter_mut()
                 .flat_map(|t| &mut t.info)
                 .filter_map(|c| c.formula.as_mut())
-                .for_each(fix);
+                .for_each(|x| f(i, Spot::Column, x));
         }
     }
     if !book.names.is_empty() {
-        let hits = |r: Option<&str>| r.is_some_and(|n| yy_formula::eq_text(n, &name));
         Arc::make_mut(&mut book.names)
             .iter_mut()
-            .for_each(|n| n.formula.adjust(edit, &hits));
+            .for_each(|n| f(None, Spot::One, &mut n.formula));
     }
+}
+
+/// シート `sheet` の行・列の編集に合わせて、ブックのすべての式の参照を付け替える。
+pub fn adjust_refs(book: &mut Workbook, sheet: usize, edit: Edit) {
+    let name = book.sheets[sheet].name.clone();
+    each_formula(book, &mut |i, _, f| {
+        f.adjust(edit, &|r| match r {
+            None => i == Some(sheet),
+            Some(n) => yy_formula::eq_text(n, &name),
+        });
+    });
 }
 
 pub(crate) fn to_val(v: &Value) -> Val {

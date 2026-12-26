@@ -20,13 +20,13 @@ use super::shapeui::{Clip, TextEdit};
 use super::*;
 
 const ID_INSERT: u16 = 300;
-const ID_KIND: u16 = 310;
+pub(super) const ID_KIND: u16 = 310;
 const ID_STACKING: u16 = 320;
-const ID_LEGEND: u16 = 330;
-const ID_TITLE: u16 = 340;
+pub(super) const ID_LEGEND: u16 = 330;
+pub(super) const ID_TITLE: u16 = 340;
 const ID_X_TITLE: u16 = 341;
 const ID_Y_TITLE: u16 = 342;
-const ID_RANGE: u16 = 343;
+pub(super) const ID_RANGE: u16 = 343;
 pub(super) const ID_REMOVE: u16 = 344;
 
 /// 作るときの大きさ（DIP）。
@@ -134,6 +134,19 @@ impl Charts {
 
 impl App {
     /// 選んでいるグラフの番号（グラフを 1 つだけ選んでいるとき）。
+    /// 図の名前（名前ボックスに出す）。
+    pub(super) fn object_name(&self, p: Pick) -> String {
+        match p {
+            Pick::Chart(i) => self.sheet().charts[i].name.to_string(),
+            Pick::Shape(i) => self.sheet().shapes[i].name.to_string(),
+        }
+    }
+
+    /// 選んでいるグラフ（1 つだけのとき）。
+    pub(super) fn picked_chart(&self) -> Option<&Chart> {
+        self.chart_selected().map(|i| &self.sheet().charts[i])
+    }
+
     fn chart_selected(&self) -> Option<usize> {
         match self.picked()[..] {
             [Pick::Chart(i)] => Some(i),
@@ -1151,7 +1164,7 @@ pub(super) fn context_menu(hwnd: HWND, x: i32, y: i32) -> bool {
     true
 }
 
-const LEGENDS: [(&str, Legend); 5] = [
+pub(super) const LEGENDS: [(&str, Legend); 5] = [
     ("なし", Legend::None),
     ("右", Legend::Right),
     ("下", Legend::Bottom),

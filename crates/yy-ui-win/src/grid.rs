@@ -156,6 +156,8 @@ pub struct Scene<'a> {
     pub point: Option<Range4>,
     /// フィルハンドルで広げる先（点線の枠）
     pub fill: Option<Range4>,
+    /// コピー・切り取りした範囲（点線の枠）
+    pub clip: Option<Range4>,
     /// フィルハンドルを描く
     pub handle: bool,
     /// オートフィル オプションのボタン（DIP。左・上・右・下）
@@ -821,7 +823,7 @@ impl GridPainter {
                 rt.DrawRectangle(&r, brush, 2.0, None);
             }
         }
-        for (range, color) in [(s.point, ACTIVE), (s.fill, (90, 90, 90))] {
+        for (range, color) in [(s.clip, ACTIVE), (s.point, ACTIVE), (s.fill, (90, 90, 90))] {
             if let Some(r) = range.and_then(clip) {
                 unsafe {
                     brush.SetColor(&rgb_f(color));

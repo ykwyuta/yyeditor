@@ -238,13 +238,11 @@ impl Chart {
         })
     }
 
-    /// 行・列の挿入と削除に参照を合わせる（`hits` はその参照が編集したシートを指すか）。
-    pub(crate) fn adjust(&mut self, edit: Edit, hits: &dyn Fn(Option<&str>) -> bool) {
-        for f in self.refs_mut() {
-            f.adjust(edit, hits);
-        }
+    /// データの参照をすべて渡す。
+    pub(crate) fn each_ref(&mut self, f: &mut dyn FnMut(&mut Formula)) {
+        self.refs_mut().for_each(&mut *f);
         if let Some(r) = &mut self.raw {
-            r.refs.iter_mut().for_each(|f| f.adjust(edit, hits));
+            r.refs.iter_mut().for_each(f);
         }
     }
 

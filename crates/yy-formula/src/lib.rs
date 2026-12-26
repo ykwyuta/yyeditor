@@ -33,8 +33,8 @@ pub use collate::{Kana, cmp_text, kana, sort_text};
 pub use eval::{Context, Lambda, Scope, compare, eval};
 pub use file::{
     FileError, NameOf, evaluable, for_file, from_legacy, has_lambda, has_subtotal, is_dynamic,
-    is_volatile, map_tables, names_in, needs_array, parse_file, parse_kept, rename_sheets,
-    tables_in,
+    is_volatile, map_refs, map_tables, names_in, needs_array, parse_file, parse_kept,
+    rename_sheets, tables_in,
 };
 pub use index::{Cache, ExactIndex};
 pub use parse::{Area, AreaKind, BinOp, Expr, Func, ParseError, Ref, Rounding, parse};

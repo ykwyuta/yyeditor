@@ -1378,6 +1378,13 @@ impl Document {
         self.generation
     }
 
+    /// 直前の 2 つの操作を、1 つの操作として戻せるようにする。
+    pub fn join_last(&mut self) {
+        if self.undo.len() > 1 {
+            self.undo.pop();
+        }
+    }
+
     pub fn can_undo(&self) -> bool {
         !self.undo.is_empty()
     }

@@ -162,11 +162,15 @@ impl App {
 
     /// 矢印キーなどの 1 つ先のセル（非表示の行・列と、結合の中は飛ばす）。
     pub(super) fn step(&self, dr: i64, dc: i64) -> (u64, u32) {
+        self.step_from(self.cur, dr, dc)
+    }
+
+    pub(super) fn step_from(&self, from: (u64, u32), dr: i64, dc: i64) -> (u64, u32) {
         // 結合したセルを通り抜けるときは、入ってきた行・列を保つ
-        let m = self.merged(self.cur.0, self.cur.1);
+        let m = self.merged(from.0, from.1);
         let (mut r, mut c) = match m {
             Some(m) if m.contains(self.lane.0, self.lane.1) => self.lane,
-            _ => self.cur,
+            _ => from,
         };
         let m = m.unwrap_or(Rect::new(r, c, r, c));
         match dr {
@@ -537,6 +541,7 @@ impl App {
             marks: &[],
             point: None,
             fill: None,
+            clip: None,
             handle: false,
             fill_button: None,
             excel: self.sheet().base.is_some(),
@@ -554,6 +559,18 @@ impl App {
             .base
             .as_ref()
             .map(|b| (b.font.name.as_str(), b.font.size))
+    }
+
+    /// 標準のフォントの名前（画面に出すもの）と大きさ。
+    pub(super) fn base_font(&self) -> (String, f32) {
+        let own = &self.config.sheet.font_family;
+        match self.sheet_font() {
+            Some((n, z)) if !n.is_empty() => (n.to_owned(), z),
+            f => {
+                let own = if own.is_empty() { "Yu Gothic UI" } else { own };
+                (own.to_owned(), f.map_or(11.0, |f| f.1))
+            }
+        }
     }
 
     /// インデント 1 つの幅（100% のときのピクセル）。
@@ -805,8 +822,7 @@ impl App {
         if let Err(e) = res {
             error_box(self.frame, &format!("結合できませんでした: {e}"));
         }
-        self.cur = (t, l);
-        self.anchor = self.cur;
+        self.select((t, l), (t, l));
         self.after_edit();
     }
 
@@ -845,12 +861,12 @@ pub(super) fn draw_tab(a: &App, d: &DRAWITEMSTRUCT) {
         CreateSolidBrush, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DrawTextW, FillRect,
         SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
     };
-    let Some(s) = a.doc.book.sheets.get(d.itemID as usize) else {
-        return;
-    };
+    // 最後の見出しは「シートを追加」
+    let sheet = a.doc.book.sheets.get(d.itemID as usize);
+    let (tab, name) = sheet.map_or((None, tabsui::PLUS), |s| (s.tab, &*s.name));
     let selected = d.itemState.0 & ODS_SELECTED.0 != 0;
     let gdi = |c: u32| COLORREF((c & 0xFF) << 16 | c & 0xFF00 | c >> 16 & 0xFF);
-    let back = match s.tab {
+    let back = match tab {
         Some(c) if !selected => c,
         _ if selected => 0xFF_FFFF,
         _ => 0xF0_F0F0,
@@ -864,14 +880,14 @@ pub(super) fn draw_tab(a: &App, d: &DRAWITEMSTRUCT) {
     };
     let mut rc = d.rcItem;
     paint(&rc, back);
-    if let Some(c) = s.tab.filter(|_| selected) {
+    if let Some(c) = tab.filter(|_| selected) {
         let line = RECT {
             top: rc.bottom - (rc.bottom - rc.top) / 7,
             ..rc
         };
         paint(&line, c);
     }
-    let mut text: Vec<u16> = s.name.encode_utf16().collect();
+    let mut text: Vec<u16> = name.encode_utf16().collect();
     unsafe {
         let old = SelectObject(d.hDC, HGDIOBJ(a.ui_font.0));
         SetBkMode(d.hDC, TRANSPARENT);

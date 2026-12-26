@@ -330,8 +330,8 @@ fn replace_table(sheet: usize, old: &Table, new_table: Table, rows_changed: bool
         });
         if rows_changed {
             a.top = 0;
-            a.cur = (0, a.cur.1);
-            a.anchor = a.cur;
+            let at = (0, a.cur.1);
+            a.select(at, at);
         }
         a.after_edit();
     });

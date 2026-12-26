@@ -35,6 +35,32 @@ impl Default for Look {
 }
 
 impl Look {
+    /// 色の一覧（テーマの 10 色と、その明るさ・暗さを変えた 5 行。Excel と同じ並び）。
+    pub fn palette(&self) -> [[crate::style::Rgb; 10]; 6] {
+        const LIGHT: [f64; 5] = [-0.05, -0.15, -0.25, -0.35, -0.5];
+        const DARK: [f64; 5] = [0.5, 0.35, 0.25, 0.15, 0.05];
+        const PALE: [f64; 5] = [-0.1, -0.25, -0.5, -0.75, -0.9];
+        const OTHER: [f64; 5] = [0.8, 0.6, 0.4, -0.25, -0.5];
+        // 背景 1・文字 1・背景 2・文字 2・アクセント 1〜6
+        let base = [1, 0, 3, 2, 4, 5, 6, 7, 8, 9].map(|i| self.theme.0[i]);
+        std::array::from_fn(|r| {
+            std::array::from_fn(|c| {
+                if r == 0 {
+                    return base[c];
+                }
+                let v = base[c];
+                let sum = (v >> 16 & 0xFF) + (v >> 8 & 0xFF) + (v & 0xFF);
+                let t = match (c, sum) {
+                    (0..4, 700..) => LIGHT,
+                    (0..4, ..=65) => DARK,
+                    (0..4, 480..) => PALE,
+                    _ => OTHER,
+                };
+                crate::xlsx::styles::tint(v, t[r - 1])
+            })
+        })
+    }
+
     pub(crate) fn read(theme: &[u8]) -> std::io::Result<Look> {
         let mut look = Look {
             theme: Theme::read(theme)?,

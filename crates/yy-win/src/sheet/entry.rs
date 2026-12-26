@@ -29,11 +29,7 @@ pub(super) const ASSIST_CLASS: PCWSTR = w!("YYSheetAssist");
 /// 別のシートの参照を選んでいる間の、元のシートの表示（確定・取り消しで戻す）。
 pub(super) struct Home {
     pub sheet: usize,
-    top: u64,
-    left: u32,
-    cur: (u64, u32),
-    anchor: (u64, u32),
-    whole: (bool, bool),
+    place: Place,
 }
 
 /// 式に入れている参照。
@@ -448,11 +444,7 @@ impl App {
             if self.home.is_none() {
                 self.home = Some(Home {
                     sheet: self.sheet,
-                    top: self.top,
-                    left: self.left,
-                    cur: self.cur,
-                    anchor: self.anchor,
-                    whole: self.whole,
+                    place: self.here(),
                 });
             }
             let home = self.home.as_ref().map(|x| x.sheet).unwrap_or(self.sheet);
@@ -463,11 +455,7 @@ impl App {
                 }
             } else {
                 self.sheet = i;
-                self.top = 0;
-                self.left = 0;
-                self.cur = (0, 0);
-                self.anchor = (0, 0);
-                self.whole = (false, false);
+                self.go_place(Place::default());
                 let (start, end) = match &self.point {
                     Some(p) if p.hwnd == h => (p.start, p.end),
                     _ => edit_sel(h),
@@ -504,11 +492,7 @@ impl App {
             return;
         };
         self.sheet = h.sheet;
-        self.top = h.top;
-        self.left = h.left;
-        self.cur = h.cur;
-        self.anchor = h.anchor;
-        self.whole = h.whole;
+        self.go_place(h.place);
         unsafe {
             SendMessageW(self.tabs, TCM_SETCURSEL, Some(WPARAM(h.sheet)), None);
         }
@@ -602,10 +586,7 @@ impl App {
     /// セルが見えるように動かす（選択は変えない）。
     pub(super) fn reveal(&mut self, cell: (u64, u32)) {
         let (top, left) = (self.top, self.left);
-        let saved = self.cur;
-        self.cur = cell;
-        self.ensure_visible();
-        self.cur = saved;
+        self.ensure_visible(cell);
         if (top, left) != (self.top, self.left) {
             self.update_scrollbars();
             self.place_editor();
@@ -634,7 +615,7 @@ impl App {
                     rc.left,
                     rc.top,
                     (rc.right - rc.left).max(60),
-                    rc.bottom - rc.top,
+                    (rc.bottom - rc.top).max(self.editor_height(h)),
                     true,
                 ),
                 None => MoveWindow(h, -30000, -30000, 60, 20, false),
@@ -773,9 +754,7 @@ impl App {
         let text = target.map(window_text).unwrap_or_default();
         // セルの編集を数式バーに映す
         if self.editor.is_some() && window_text(self.formula) != text {
-            unsafe {
-                let _ = SetWindowTextW(self.formula, &HSTRING::from(text.as_str()));
-            }
+            set_entry(self.formula, &text);
         }
         // 式の参照の枠（絞り込み・並べ替えの表示中は行が合わないので出さない）
         let mut marks = Vec::new();

@@ -320,8 +320,7 @@ impl App {
             return;
         }
         self.doc.undo();
-        self.anchor = (f.src.0, f.src.1);
-        self.cur = (f.src.2, f.src.3);
+        self.select((f.src.0, f.src.1), (f.src.2, f.src.3));
         self.do_fill(f.dst, opts);
     }
 
@@ -354,8 +353,7 @@ impl App {
             self.after_edit();
             return;
         }
-        self.anchor = (dst.0, dst.1);
-        self.cur = (dst.2, dst.3);
+        self.select((dst.0, dst.1), (dst.2, dst.3));
         self.last_fill = matches!(filled, Filled::Series | Filled::Copy).then(|| LastFill {
             sheet,
             src,

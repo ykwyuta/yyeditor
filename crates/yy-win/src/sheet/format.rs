@@ -52,7 +52,7 @@ pub(super) const PRESETS: [(&str, &str); 17] = [
     ("@", "文字列"),
 ];
 
-fn colorref(c: Rgb) -> COLORREF {
+pub(super) fn colorref(c: Rgb) -> COLORREF {
     COLORREF(((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF))
 }
 
@@ -384,7 +384,7 @@ const FONTS: [&str; 10] = [
     "Arial",
     "Calibri",
 ];
-const SIZES: [&str; 14] = [
+pub(super) const SIZES: [&str; 14] = [
     "8", "9", "10", "10.5", "11", "12", "14", "16", "18", "20", "24", "28", "36", "48",
 ];
 
@@ -602,11 +602,7 @@ pub(super) fn format_dialog() {
     );
     button(&mut t, 203, 254, 50, IDCANCEL_, "キャンセル");
 
-    let base = with(|a| {
-        a.sheet_font()
-            .map_or((String::new(), 11.0), |f| (f.0.to_owned(), f.1))
-    })
-    .unwrap_or((String::new(), 11.0));
+    let base = with(|a| a.base_font()).unwrap_or((String::new(), 11.0));
     let mut state = FormatState {
         now: st.more.clone(),
         base,

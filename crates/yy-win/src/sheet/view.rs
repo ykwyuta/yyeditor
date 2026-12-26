@@ -151,8 +151,8 @@ fn set_view(sheet: usize, mut view: View, record: bool) {
         }
         if a.sheet == sheet {
             a.top = 0;
-            a.cur = (0, a.cur.1);
-            a.anchor = a.cur;
+            let at = (0, a.cur.1);
+            a.select(at, at);
         }
         a.after_edit();
         set_status(&msg);
