@@ -70,6 +70,7 @@ A spreadsheet application that reads and writes CSV / TSV, Excel `.xlsx`, its na
 - **Formatting**: Excel-compatible number, date, time, and Japanese-era formats, fonts, text colors, fills, underlines, alignment and wrapping, borders, merged cells, and conditional formatting (including data bars, color scales, and icon sets).
 - **Excel files**: Open, edit, and save `.xlsx`, keeping values, formulas, number formats, formatting, conditional formatting, merged cells, defined names, charts, shapes, lines, and images. Items that are not carried over, such as data validation, comments, and macros, are listed on opening and confirmed before overwriting.
 - **Charts**: Insert column, bar, line, area, pie, doughnut, and scatter charts; move, resize, and change them.
+- **Shapes**: Draw more than 60 kinds of shapes, lines, callouts, and text boxes; move, rotate, reshape, recolor, copy, and edit their text.
 - **Delimited data**: Import with inferred encoding, delimiter, headers, and column types. Supports quoted fields and embedded line breaks, as well as delimiters based on control characters such as US / RS.
 - **Fixed-length data**: Display COBOL copybook fields as columns. Edit text, zoned decimal, packed decimal (COMP-3), binary numbers, and other field types, and export in MS932 / EBCDIC. Supports multiple layouts, layout catalogs, and COBOL MOVE-style conversions.
 - **Remote files**: Open and save spreadsheet data on SSH hosts through shared workspaces. Uses SFTP by default, with optional agent support.

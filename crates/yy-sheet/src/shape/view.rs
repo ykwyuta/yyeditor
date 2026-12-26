@@ -16,10 +16,12 @@ const MAX_STEPS: usize = 50_000;
 
 /// 図形の見た目を決めるテーマ。
 #[derive(Clone, Debug)]
-pub(crate) struct Look {
+pub struct Look {
     pub(crate) theme: Theme,
     /// 線の太さ（ポイント。細い・中・太い）
     pub(crate) lines: [f32; 3],
+    /// 書体（本文・見出しの、英数字と日本語）
+    fonts: [[String; 2]; 2],
 }
 
 impl Default for Look {
@@ -27,6 +29,7 @@ impl Default for Look {
         Look {
             theme: Theme::default(),
             lines: [0.5, 1.0, 1.5],
+            fonts: [(); 2].map(|()| [(); 2].map(|()| "游ゴシック".to_owned())),
         }
     }
 }
@@ -39,9 +42,28 @@ impl Look {
         };
         let mut x = Xml::new(theme);
         let mut n = None;
+        let mut font: Option<usize> = None;
+        let mut fonts: [[String; 2]; 2] = Default::default();
         loop {
             match x.next()? {
                 Event::Start(t) => match (t.name, n) {
+                    ("minorFont", _) => font = Some(0),
+                    ("majorFont", _) => font = Some(1),
+                    ("latin" | "ea" | "font", _) => {
+                        if let (Some(i), Some(f)) = (font, t.attr("typeface"))
+                            && !f.is_empty()
+                        {
+                            match (t.name, t.attr("script").as_deref()) {
+                                ("latin", _) => fonts[i][0] = f.into_owned(),
+                                ("ea", _) => fonts[i][1] = f.into_owned(),
+                                // 日本語の書体の指定がなければ、文字の種類ごとの表から
+                                (_, Some("Jpan")) if fonts[i][1].is_empty() => {
+                                    fonts[i][1] = f.into_owned();
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                     ("lnStyleLst", _) => n = Some(0),
                     ("ln", Some(i)) => {
                         if let (Some(w), Some(l)) = (t.num::<f32>("w"), look.lines.get_mut(i))
@@ -53,11 +75,46 @@ impl Look {
                     }
                     _ => {}
                 },
-                Event::End("lnStyleLst") | Event::Eof => return Ok(look),
+                Event::End("minorFont" | "majorFont") => font = None,
+                Event::End("lnStyleLst") | Event::Eof => {
+                    look.fonts = fonts;
+                    return Ok(look);
+                }
                 _ => {}
             }
         }
     }
+}
+
+impl Look {
+    /// 書体の名前（`+mn-lt` などのテーマの書体は、その名前にする）。
+    fn font(&self, name: &str) -> String {
+        let i = match name.get(..3) {
+            Some("+mn") => 0,
+            Some("+mj") => 1,
+            _ => return name.to_owned(),
+        };
+        self.fonts[i][usize::from(name.ends_with("-ea"))].clone()
+    }
+}
+
+/// 英数字と日本語の文字の境で切る（書体が違うため）。どちらでもない文字は前に続ける。
+fn scripts(text: &str) -> Vec<(bool, &str)> {
+    let mut out: Vec<(bool, usize)> = Vec::new();
+    for (i, c) in text.char_indices() {
+        let wide = u32::from(c) >= 0x2E80;
+        match out.last() {
+            None => out.push((wide, 0)),
+            Some(&(w, _)) if w != wide && !c.is_whitespace() => out.push((wide, i)),
+            _ => {}
+        }
+    }
+    if out.is_empty() {
+        return vec![(false, text)];
+    }
+    let end = |k: usize| out.get(k + 1).map_or(text.len(), |x| x.1);
+    let cut = |(k, &(w, i)): (usize, &(bool, usize))| (w, &text[i..end(k)]);
+    out.iter().enumerate().map(cut).collect()
 }
 
 type Color = (u32, f32);
@@ -388,13 +445,14 @@ impl Reader<'_> {
                 let on = |k: &str| own.and_then(|p| p.on(k)) == Some(true);
                 let set =
                     |k: &str, none: &str| own.and_then(|p| p.attr(k)).is_some_and(|v| v != none);
-                let font = own.and_then(|p| {
-                    let ea = p.kid("ea").and_then(|f| f.attr("typeface"));
-                    let latin = p.kid("latin").and_then(|f| f.attr("typeface"));
-                    ea.or(latin).filter(|f| !f.starts_with('+'))
-                });
-                para.runs.push(Run {
-                    text: text.replace('\r', ""),
+                let face = |k: &str, none: &str| {
+                    let f = own.and_then(|p| p.kid(k)).and_then(|f| f.attr("typeface"));
+                    self.look.font(f.filter(|f| !f.is_empty()).unwrap_or(none))
+                };
+                let fonts = [face("latin", "+mn-lt"), face("ea", "+mn-ea")];
+                let text = text.replace('\r', "");
+                let runs = scripts(&text).into_iter().map(|(wide, text)| Run {
+                    text: text.to_owned(),
                     size: size.clamp(1.0, 4000.0) as f32,
                     bold: on("b"),
                     italic: on("i"),
@@ -404,8 +462,9 @@ impl Reader<'_> {
                         .and_then(|p| self.fill(p, None))
                         .flatten()
                         .map_or(color, |c| c.0),
-                    font: font.unwrap_or_default().to_owned(),
+                    font: fonts[usize::from(wide)].clone(),
                 });
+                para.runs.extend(runs);
             }
             paras.push(para);
         }
@@ -504,6 +563,7 @@ fn geometry(p: Option<&Node>) -> Geometry {
             }
         }
         out.push(Outline {
+            shade: 0.0,
             steps,
             fill: path.attr("fill") != Some("none"),
             stroke: path.on("stroke") != Some(false),

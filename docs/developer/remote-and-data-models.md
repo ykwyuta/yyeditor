@@ -56,7 +56,9 @@ Excelと同じく候補の中から選びます（10点を超えるデータは�
 [chart/layout](../../crates/yy-sheet/src/chart/layout.rs)は描く図形を求める計算で、描画は`yy-ui-win`の`grid`が行います。
 読んだグラフは元のXMLも持ち、書き戻すときは参照だけを置き換えます。
 [shape](../../crates/yy-sheet/src/shape/mod.rs)は図形・線・画像で、元のXML（関連は`yy:rel:`の印に置き換えたもの）を正とし、表示用の
-`View`はそこから作ります。書き戻すのは元のXMLなので、表示していない効果も残ります。
+`View`はそこから作ります。書き戻すのは元のXMLなので、表示していない効果も残ります。変更（文字・色・向き・調整値）は[edit](../../crates/yy-sheet/src/shape/edit.rs)が
+XMLの変えるところだけを直し、[handles](../../crates/yy-sheet/src/shape/handles.rs)が調整のつまみの位置と調整値を対応させます。
+画面の操作は`yy-win`の`sheet/chartui`（選択・つまみ。グラフと共通）と`sheet/shapeui`（作る・写す・文字・色）、枠の計算は`sheet/frame`です。
 [geom](../../crates/yy-sheet/src/geom.rs)は標準のフォント・既定の列幅と行高（`Base`）と、図の位置の計算です。Excelの既定の寸法は標準のフォントで
 決まるので、フォントとテーマを読んだまま書き戻さないと、図の位置と大きさがずれます。`workbookPr`の`defaultThemeVersion`は書きません
 （古い版を書くと、Excelがファイルのテーマを捨てて置き換えます）。列幅は余白を除いた文字数で持ちます。行・列の寸法を変えるときは

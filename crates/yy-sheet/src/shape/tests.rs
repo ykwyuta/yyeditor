@@ -189,3 +189,136 @@ fn callout_lines_reach_their_target() {
         matches!(tip.steps[0], Step::Move(p) if (p.0 - (125.0 - 2.7778)).abs() < 0.01 && (p.1 - 10.0).abs() < 0.01)
     );
 }
+
+#[test]
+fn handles_follow_the_pointer() {
+    let mut with = 0;
+    for name in NAMES.split(' ') {
+        for (xfrm, size) in [
+            ("", (200.0, 100.0)),
+            ("rot=\"5400000\" flipH=\"1\"", (90.0, 210.0)),
+        ] {
+            let mut o = object(&sp(xfrm, name, ""));
+            let points = layout::handle_points(&o, size, 1.0);
+            for (i, p) in points.iter().enumerate() {
+                with += 1;
+                // その場に置いても動かない
+                let v = layout::handle_drag(&o, size, 1.0, i, *p).unwrap();
+                Arc::make_mut(&mut o.view).set_adjust(v);
+                let q = layout::handle_points(&o, size, 1.0)[i];
+                assert!((q.0 - p.0).hypot(q.1 - p.1) < 0.6, "{name} {i} {p:?} {q:?}");
+                // 遠くへ引いても、離れる向きには動かない
+                let to = (p.0 + 7.0, p.1 - 5.0);
+                let v = layout::handle_drag(&o, size, 1.0, i, to).unwrap();
+                assert!(v.iter().all(|x| x.1.is_finite()), "{name} {v:?}");
+                let mut n = o.clone();
+                Arc::make_mut(&mut n.view).set_adjust(v);
+                let q = layout::handle_points(&n, size, 1.0)[i];
+                let far = |a: (f32, f32)| (a.0 - to.0).hypot(a.1 - to.1);
+                assert!(far(q) <= far(*p) + 0.6, "{name} {i} {p:?} {q:?}");
+                if name.starts_with("wedge") || name.contains("allout") {
+                    assert!(far(q) < 0.1, "{name} {i} {q:?}");
+                }
+            }
+        }
+    }
+    assert!(with > 150, "{with}");
+}
+
+#[test]
+fn edits_keep_the_rest_of_the_xml() {
+    let look = Look::default();
+    let xml = "<x:sp xmlns:x=\"s\" xmlns:d=\"http://schemas.openxmlformats.org/drawingml/2006/main\" textlink=\"\"><x:nvSpPr><x:cNvPr id=\"7\" name=\"a &amp; &quot;b&quot; 3\"><d:extLst><d:ext uri=\"u\"><z:creationId id=\"q\"/></d:ext></d:extLst></x:cNvPr></x:nvSpPr><x:spPr><d:prstGeom prst=\"rect\"/><d:ln w=\"12700\"><d:prstDash val=\"dash\"/></d:ln><d:effectLst/></x:spPr><x:txBody><d:bodyPr anchor=\"b\"/><d:p><d:pPr algn=\"ctr\"/><d:r><d:rPr b=\"1\" sz=\"2000\"/><d:t>あか</d:t></d:r><d:r><d:rPr sz=\"900\"/><d:t>&lt;あお</d:t></d:r></d:p><d:p><d:pPr algn=\"r\"/><d:r><d:t>末</d:t></d:r></d:p></x:txBody></x:sp>";
+    let mut o = object(xml);
+    assert_eq!(text(&o).unwrap(), "あか<あお\n末");
+    assert!(edit(
+        &mut o,
+        &look,
+        &Edit::Text("あかい<あお\n新\n末".into())
+    ));
+    let b = o.view.parts[0].text.as_ref().unwrap();
+    let runs: Vec<(u8, &str, f32, bool)> = b
+        .paras
+        .iter()
+        .flat_map(|p| p.runs.iter().map(|r| (p.align, &*r.text, r.size, r.bold)))
+        .collect();
+    // 同じ書式の文字は 1 つに続き（書体の違う英数字と日本語は分ける）、改行で足した行は前の行の書式になる
+    assert_eq!(
+        runs,
+        [
+            (1, "あかい", 20.0, true),
+            (1, "<", 9.0, false),
+            (1, "あお", 9.0, false),
+            (1, "新", 9.0, false),
+            (2, "末", 11.0, false)
+        ]
+    );
+    assert_eq!(b.anchor, 2);
+    for e in [
+        Edit::Fill(Some(0x11_2233)),
+        Edit::Line(Some(0x44_5566)),
+        Edit::Width(3.0),
+        Edit::TextColor(0x77_8899),
+        Edit::Turn(450.0, true, false),
+        Edit::Adjust(vec![("adj".into(), 5.0)]),
+    ] {
+        assert!(edit(&mut o, &look, &e), "{e:?}");
+    }
+    let p = &o.view.parts[0];
+    assert_eq!(p.fill, Some((0x11_2233, 1.0)));
+    let l = p.line.unwrap();
+    assert_eq!((l.color, l.width, l.dash), (0x44_5566, 3.0, Dash::Dash));
+    let runs = p.text.iter().flat_map(|b| &b.paras).flat_map(|p| &p.runs);
+    assert!(runs.into_iter().all(|r| r.color == 0x77_8899));
+    assert_eq!((p.turn.angle, p.turn.flip_h), (90.0, true));
+    // 順番の決まった要素: 形、塗り、線、効果
+    let at = |s: &str| o.xml.find(s).unwrap_or_else(|| panic!("{s}: {}", o.xml));
+    assert!(at("<d:prstGeom") < at("<d:solidFill>") && at("<d:solidFill>") < at("<d:ln "));
+    assert!(at("<d:xfrm") < at("<d:prstGeom") && at("</d:ln>") < at("<d:effectLst/>"));
+    assert!(o.xml.contains("name=\"a &amp; &quot;b&quot; 3\""));
+    let mut new = [o.clone()];
+    renumber(&mut new, &[o], &look);
+    assert_eq!(&*new[0].name, "a & \"b\" 7");
+    assert!(new[0].xml.contains("id=\"8\"") && !new[0].xml.contains("creationId"));
+    assert!(edit(&mut new[0], &look, &Edit::Fill(None)));
+    assert_eq!(new[0].view.parts[0].fill, None);
+    assert!(edit(&mut new[0], &look, &Edit::Text(String::new())));
+    assert_eq!(text(&new[0]).unwrap(), "");
+}
+
+#[test]
+fn makes_every_kind_of_shape() {
+    let look = Look::default();
+    for k in KINDS {
+        let at = (Corner::default(), Corner::default());
+        let mut o = create(k, &look, at, (914_400.0, 914_400.0));
+        assert!(!layout(&o, (96.0, 96.0), 1.0).is_empty(), "{}", k.name);
+        assert_eq!(text(&o).is_some(), !k.line);
+        assert_eq!(layout::is_line(&o), k.line);
+        assert_eq!(edit(&mut o, &look, &Edit::Text("あ\nい".into())), !k.line);
+        if !k.line {
+            assert_eq!(text(&o).unwrap(), "あ\nい");
+        }
+    }
+}
+
+#[test]
+fn copies_keep_connections_between_them() {
+    let look = Look::default();
+    let cxn = "<x:cxnSp><x:nvCxnSpPr><x:cNvPr id=\"4\" name=\"線 3\"/><x:cNvCxnSpPr><a:stCxn id=\"2\" idx=\"0\"/><a:endCxn id=\"3\" idx=\"1\"/></x:cNvCxnSpPr></x:nvCxnSpPr><x:spPr><a:prstGeom prst=\"line\"/></x:spPr></x:cxnSp>";
+    let a = object("<x:sp><x:nvSpPr><x:cNvPr id=\"2\" name=\"四角 1\"/></x:nvSpPr></x:sp>");
+    let mut new = [object(cxn), a];
+    let there = new.clone();
+    renumber(&mut new, &there, &look);
+    // 写した図形へのつながりは新しい番号に、ほかは外す
+    assert!(new[0].xml.contains("stCxn id=\"6\""), "{}", new[0].xml);
+    assert!(!new[0].xml.contains("endCxn"));
+    assert_eq!((&*new[0].name, &*new[1].name), ("線 4", "四角 5"));
+    let mut o = object(cxn);
+    assert_eq!(
+        (joins(&o).ids, joins(&o).ends),
+        (vec![4], [Some(2), Some(3)])
+    );
+    assert!(edit(&mut o, &look, &Edit::Loose(false, true)));
+    assert!(o.xml.contains("stCxn") && !o.xml.contains("endCxn"));
+}

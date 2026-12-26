@@ -6,7 +6,8 @@
 use std::sync::Arc;
 
 use super::geometry::{preset, text_area};
-use super::{Body, Dash, Geometry, Head, HeadKind, Media, Object, Outline, Step, Turn};
+use super::handles;
+use super::{Body, Dash, Geometry, Head, HeadKind, Media, Object, Outline, Part, Step, Turn};
 
 type P = (f32, f32);
 
@@ -79,6 +80,19 @@ impl Matrix {
         )
     }
 
+    /// 逆の変換。
+    fn back(&self, p: P) -> Option<P> {
+        let det = self.a * self.d - self.b * self.c;
+        if det == 0.0 {
+            return None;
+        }
+        let (x, y) = (p.0 - self.e, p.1 - self.f);
+        Some((
+            (self.d * x - self.c * y) / det,
+            (self.a * y - self.b * x) / det,
+        ))
+    }
+
     /// 自分の後に `o` を当てる。
     fn then(&self, o: &Matrix) -> Matrix {
         let (e, f) = o.apply((self.e, self.f));
@@ -94,7 +108,7 @@ impl Matrix {
 }
 
 /// ほぼ横倒し（45〜135 度・225〜315 度）か。このとき図の枠は、縦横を入れ替えて書かれている。
-pub(crate) fn sideways(angle: f32) -> bool {
+pub fn sideways(angle: f32) -> bool {
     (angle.rem_euclid(180.0) - 90.0).abs() <= 45.0
 }
 
@@ -160,14 +174,31 @@ fn flatten(o: &Outline, scale: impl Fn(P) -> P) -> Vec<(Vec<P>, bool)> {
     out
 }
 
-/// 線の端の形を足し、その分だけ線を短くする。`end` が端、`back` はその手前の点。
-fn head(h: Head, width: f32, end: &mut P, back: P, color: u32, alpha: f32, out: &mut Vec<Item>) {
+/// 白（負なら黒）を混ぜた色。
+fn shaded(c: u32, by: f32) -> u32 {
+    let mix = |s: u32| {
+        let v = (c >> s & 0xFF) as f32;
+        let to = if by < 0.0 { 0.0 } else { 255.0 };
+        ((v + (to - v) * by.abs()).round() as u32) << s
+    };
+    mix(16) | mix(8) | mix(0)
+}
+
+/// 線の端の形を足し、その分だけ線を短くする。大きさは `base`（2 ポイントより細い線は 2 ポイント）の倍数。`end` が端、`back` はその手前の点。
+fn head(
+    h: Head,
+    (width, base): P,
+    end: &mut P,
+    back: P,
+    color: u32,
+    alpha: f32,
+    out: &mut Vec<Item>,
+) {
     let len = (end.0 - back.0).hypot(end.1 - back.1);
     if h.kind == HeadKind::None || len <= 0.0 {
         return;
     }
     let u = ((end.0 - back.0) / len, (end.1 - back.1) / len);
-    let base = width.max(2.0);
     let (l, w) = (h.length * base, h.width * base / 2.0);
     let tip = *end;
     let at = |along: f32, side: f32| {
@@ -220,6 +251,115 @@ fn head(h: Head, width: f32, end: &mut P, back: P, color: u32, alpha: f32, out: 
     }
 }
 
+/// 形の行列（中心が原点）と大きさ。
+fn spot(p: &Part, (w, h): (f32, f32)) -> (Matrix, P) {
+    // 割合の枠を DIP にし、外のグループの回転・反転を内側から当てる
+    let (fw, fh) = if sideways(p.outer().angle) {
+        (h, w)
+    } else {
+        (w, h)
+    };
+    let (ox, oy) = ((w - fw) / 2.0, (h - fh) / 2.0);
+    let place = |t: &Turn| -> (P, P) {
+        (
+            (
+                ox + (t.at.0 + t.at.2 / 2.0) * fw,
+                oy + (t.at.1 + t.at.3 / 2.0) * fh,
+            ),
+            (t.at.2 * fw, t.at.3 * fh),
+        )
+    };
+    let (c, size) = place(&p.turn);
+    let mut m = Matrix::new(p.turn.angle, p.turn.flip_h, p.turn.flip_v, c);
+    for g in &p.groups {
+        let (c, _) = place(g);
+        let back = Matrix::new(0.0, false, false, (-c.0, -c.1));
+        m = m
+            .then(&back)
+            .then(&Matrix::new(g.angle, g.flip_h, g.flip_v, c));
+    }
+    (m, size)
+}
+
+/// 形・名前・調整値。
+type Alone<'a> = (&'a Part, &'a str, &'a [(String, f64)]);
+
+/// 1 つだけの組み込みの形（グループなら `None`）。
+fn alone(o: &Object) -> Option<Alone<'_>> {
+    match &o.view.parts[..] {
+        [p] if p.groups.is_empty() => match &p.geometry {
+            Geometry::Preset(n, a) => Some((p, n, a)),
+            Geometry::Custom(_) => None,
+        },
+        _ => None,
+    }
+}
+
+/// 調整のつまみの位置（図の枠の左上から。DIP）。
+pub fn handle_points(o: &Object, at: (f32, f32), zoom: f32) -> Vec<P> {
+    let Some((p, name, adj)) = alone(o) else {
+        return Vec::new();
+    };
+    let (m, size) = spot(p, at);
+    let pt = |v: f32| f64::from(v / zoom);
+    handles::points(name, adj, pt(size.0), pt(size.1))
+        .into_iter()
+        .map(|q| {
+            m.apply((
+                q.0 as f32 * zoom - size.0 / 2.0,
+                q.1 as f32 * zoom - size.1 / 2.0,
+            ))
+        })
+        .collect()
+}
+
+/// `n` 番目のつまみを `to`（図の枠の左上から）へ動かしたときの調整値。
+pub fn handle_drag(
+    o: &Object,
+    at: (f32, f32),
+    zoom: f32,
+    n: usize,
+    to: P,
+) -> Option<Vec<(String, f64)>> {
+    let (p, name, adj) = alone(o)?;
+    let (m, size) = spot(p, at);
+    let q = m.back(to)?;
+    let pt = |v: f32| f64::from(v / zoom);
+    handles::drag(
+        name,
+        adj,
+        (pt(size.0), pt(size.1)),
+        n,
+        (pt(q.0 + size.0 / 2.0), pt(q.1 + size.1 / 2.0)),
+    )
+}
+
+/// 線・コネクタ（両端で動かすもの）か。
+pub fn is_line(o: &Object) -> bool {
+    alone(o).is_some_and(|(_, name, _)| {
+        name == "line" || (name.contains("Connector") && !name.starts_with("flow"))
+    })
+}
+
+/// 文字を置く範囲（図の枠の左上から。左・上・右・下）。回転は戻した位置。
+pub fn text_box(o: &Object, at: (f32, f32), zoom: f32) -> Option<(f32, f32, f32, f32)> {
+    let [p] = &o.view.parts[..] else { return None };
+    let (m, s) = spot(p, at);
+    let r = match &p.geometry {
+        Geometry::Preset(n, adj) => text_area(n, adj, f64::from(s.0 / zoom), f64::from(s.1 / zoom)),
+        Geometry::Custom(_) => [0.0, 0.0, 1.0, 1.0],
+    }
+    .map(|v| v as f32);
+    let i = p.text.as_ref().map_or((7.2, 3.6, 7.2, 3.6), |t| t.inset);
+    let (l, t) = (m.e - s.0 / 2.0, m.f - s.1 / 2.0);
+    Some((
+        l + r[0] * s.0 + i.0 * zoom,
+        t + r[1] * s.1 + i.1 * zoom,
+        l + r[2] * s.0 - i.2 * zoom,
+        t + r[3] * s.1 - i.3 * zoom,
+    ))
+}
+
 /// 図形を `w` × `h` DIP の枠に置く。`zoom` は 1 ポイントの DIP（等倍なら 96/72）。
 pub fn layout(o: &Object, (w, h): (f32, f32), zoom: f32) -> Vec<Item> {
     let mut out = Vec::new();
@@ -227,32 +367,7 @@ pub fn layout(o: &Object, (w, h): (f32, f32), zoom: f32) -> Vec<Item> {
         return out;
     }
     for p in &o.view.parts {
-        // 割合の枠を DIP にし、外のグループの回転・反転を内側から当てる
-        let outer = p.groups.last().unwrap_or(&p.turn);
-        let (fw, fh) = if sideways(outer.angle) {
-            (h, w)
-        } else {
-            (w, h)
-        };
-        let (ox, oy) = ((w - fw) / 2.0, (h - fh) / 2.0);
-        let place = |t: &Turn| -> (P, P) {
-            (
-                (
-                    ox + (t.at.0 + t.at.2 / 2.0) * fw,
-                    oy + (t.at.1 + t.at.3 / 2.0) * fh,
-                ),
-                (t.at.2 * fw, t.at.3 * fh),
-            )
-        };
-        let (c, size) = place(&p.turn);
-        let mut m = Matrix::new(p.turn.angle, p.turn.flip_h, p.turn.flip_v, c);
-        for g in &p.groups {
-            let (c, _) = place(g);
-            let back = Matrix::new(0.0, false, false, (-c.0, -c.1));
-            m = m
-                .then(&back)
-                .then(&Matrix::new(g.angle, g.flip_h, g.flip_v, c));
-        }
+        let (m, size) = spot(p, (w, h));
         // 幅も高さもない形・表の大きさを超える形は描かない
         if !(size.0 <= 1e6 && size.1 <= 1e6) || (size.0 <= 0.0 && size.1 <= 0.0) {
             continue;
@@ -279,7 +394,7 @@ pub fn layout(o: &Object, (w, h): (f32, f32), zoom: f32) -> Vec<Item> {
                 .collect()
         };
         type Paths = Vec<(Vec<P>, bool)>;
-        let flat: Vec<(bool, bool, Paths)> = outlines
+        let flat: Vec<(Option<f32>, bool, Paths)> = outlines
             .iter()
             .map(|o| {
                 let v = flatten(o, scale)
@@ -287,11 +402,13 @@ pub fn layout(o: &Object, (w, h): (f32, f32), zoom: f32) -> Vec<Item> {
                     .map(|(v, c)| (put(v), c))
                     .filter(|v| v.0.len() > 1)
                     .collect();
-                (o.fill, o.stroke, v)
+                (o.fill.then_some(o.shade), o.stroke, v)
             })
             .collect();
         if let Some((color, alpha)) = p.fill {
-            for (_, _, v) in flat.iter().filter(|f| f.0) {
+            for (shade, _, v) in &flat {
+                let Some(shade) = *shade else { continue };
+                let color = shaded(color, shade);
                 let paths: Vec<Vec<P>> = v.iter().map(|v| v.0.clone()).collect();
                 if !paths.is_empty() {
                     out.push(Item::Fill {
@@ -313,7 +430,7 @@ pub fn layout(o: &Object, (w, h): (f32, f32), zoom: f32) -> Vec<Item> {
                     Vec::new()
                 } else {
                     flat.iter()
-                        .filter(|f| f.0)
+                        .filter(|f| f.0.is_some())
                         .flat_map(|f| f.2.iter().map(|v| v.0.clone()))
                         .collect()
                 },
@@ -329,11 +446,17 @@ pub fn layout(o: &Object, (w, h): (f32, f32), zoom: f32) -> Vec<Item> {
                     let n = v.len();
                     let (mut a, mut b) = (first, v[n - 1]);
                     head(
-                        l.heads[0], width, &mut a, second, l.color, l.alpha, &mut ends,
+                        l.heads[0],
+                        (width, width.max(2.0 * zoom)),
+                        &mut a,
+                        second,
+                        l.color,
+                        l.alpha,
+                        &mut ends,
                     );
                     head(
                         l.heads[1],
-                        width,
+                        (width, width.max(2.0 * zoom)),
                         &mut b,
                         v[n - 2],
                         l.color,
@@ -384,12 +507,9 @@ pub fn layout(o: &Object, (w, h): (f32, f32), zoom: f32) -> Vec<Item> {
 /// 位置 `p` が、描いたもの（線の太さに `near` を足した範囲・塗り・画像・文字の範囲）の上か。
 pub fn hit(items: &[Item], p: P, near: f32) -> bool {
     let inside = |m: &Matrix, size: (f32, f32)| {
-        let det = m.a * m.d - m.b * m.c;
-        if det == 0.0 {
+        let Some((u, v)) = m.back(p) else {
             return false;
-        }
-        let (x, y) = (p.0 - m.e, p.1 - m.f);
-        let (u, v) = ((m.d * x - m.c * y) / det, (m.a * y - m.b * x) / det);
+        };
         u.abs() <= size.0 / 2.0 && v.abs() <= size.1 / 2.0
     };
     items.iter().any(|i| match i {

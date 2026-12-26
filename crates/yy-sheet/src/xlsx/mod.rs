@@ -8,7 +8,7 @@
 //! [`Loaded::lost`] で返すので、上書きの前に利用者に知らせる。
 
 pub(crate) mod cond;
-mod draw;
+pub(crate) mod draw;
 mod objects;
 mod parts;
 mod read;

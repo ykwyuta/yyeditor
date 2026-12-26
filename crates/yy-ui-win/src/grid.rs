@@ -200,11 +200,24 @@ pub struct ChartBox {
     /// 左・上・右・下（DIP。ウィンドウの左上が原点）
     pub at: (f32, f32, f32, f32),
     pub content: Picture,
-    /// 枠とつまみを出す
-    pub selected: bool,
+    /// 選んでいる図の、枠とつまみ
+    pub marks: Option<Marks>,
 }
 
-/// グラフのつまみの大きさ（DIP）。
+/// 選んでいる図の枠とつまみ（DIP。ウィンドウの左上が原点）。
+#[derive(Clone, Debug, Default)]
+pub struct Marks {
+    /// 枠（回した図形は傾く）
+    pub outline: Vec<(f32, f32)>,
+    /// 大きさを変えるつまみ
+    pub grips: Vec<(f32, f32)>,
+    /// 回すつまみと、枠からの線の始まり
+    pub turn: Option<[(f32, f32); 2]>,
+    /// 形を調整するつまみ
+    pub adjust: Vec<(f32, f32)>,
+}
+
+/// 図のつまみの大きさ（DIP）。
 pub const CHART_HANDLE: f32 = 8.0;
 
 /// グラフの目盛りの文字の大きさ（11 ポイントの文字に対する 9 ポイント）。
@@ -874,36 +887,51 @@ impl GridPainter {
                     false
                 }
             };
-            if edge || c.selected {
+            if edge && c.marks.is_none() {
                 unsafe {
-                    brush.SetColor(&rgb_f(if c.selected { ACTIVE } else { CHART_EDGE }));
-                    let w = if c.selected && edge { 2.0 } else { 1.0 };
-                    rt.DrawRectangle(&frame, brush, w, None);
-                }
-            }
-            if c.selected {
-                let (mx, my) = ((l + r) / 2.0, (t + b) / 2.0);
-                let h = CHART_HANDLE / 2.0;
-                for (x, y) in [
-                    (l, t),
-                    (mx, t),
-                    (r, t),
-                    (l, my),
-                    (r, my),
-                    (l, b),
-                    (mx, b),
-                    (r, b),
-                ] {
-                    let at = rect(x - h, y - h, x + h, y + h);
-                    self.fill(rt, brush, at, BG);
-                    unsafe {
-                        brush.SetColor(&rgb_f(ACTIVE));
-                        rt.DrawRectangle(&at, brush, 1.0, None);
-                    }
+                    brush.SetColor(&rgb_f(CHART_EDGE));
+                    rt.DrawRectangle(&frame, brush, 1.0, None);
                 }
             }
             unsafe { rt.PopAxisAlignedClip() };
         }
+        // 枠とつまみは、ほかの図に隠れないように一番上に
+        unsafe { rt.PushAxisAlignedClip(&area, D2D1_ANTIALIAS_MODE_ALIASED) };
+        for c in &self.charts {
+            if let Some(m) = &c.marks {
+                let edge = matches!(c.content, Picture::Chart(_));
+                self.marks(rt, brush, m, if edge { 2.0 } else { 1.0 });
+            }
+        }
+        unsafe { rt.PopAxisAlignedClip() };
+    }
+
+    fn marks(&self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, m: &Marks, width: f32) {
+        let at = |p: (f32, f32)| Vector2 { X: p.0, Y: p.1 };
+        let line = |a, b, w| unsafe { rt.DrawLine(at(a), at(b), brush, w, None) };
+        let dot = |p, fill| {
+            let e = D2D1_ELLIPSE {
+                point: at(p),
+                radiusX: CHART_HANDLE / 2.0,
+                radiusY: CHART_HANDLE / 2.0,
+            };
+            unsafe {
+                brush.SetColor(&rgb_f(fill));
+                rt.FillEllipse(&e, brush);
+                brush.SetColor(&rgb_f(ACTIVE));
+                rt.DrawEllipse(&e, brush, 1.0, None);
+            }
+        };
+        unsafe { brush.SetColor(&rgb_f(ACTIVE)) };
+        for (i, a) in m.outline.iter().enumerate() {
+            line(*a, m.outline[(i + 1) % m.outline.len()], width);
+        }
+        if let Some([a, b]) = m.turn {
+            line(a, b, 1.0);
+            dot(b, BG);
+        }
+        m.grips.iter().for_each(|p| dot(*p, BG));
+        m.adjust.iter().for_each(|p| dot(*p, (255, 192, 0)));
     }
 
     fn shape(

@@ -14,6 +14,10 @@ struct Pen {
     out: Vec<Outline>,
 }
 
+/// 立体的な形の、明るい面と暗い面。
+const LIGHT: f32 = 0.4;
+const DARK: f32 = -0.4;
+
 fn f((x, y): P) -> (f32, f32) {
     (x as f32, y as f32)
 }
@@ -24,7 +28,17 @@ impl Pen {
             steps: Vec::new(),
             fill,
             stroke,
+            shade: 0.0,
         });
+        self
+    }
+
+    /// 明るさを変えた面（輪郭は描かない）。
+    fn face(&mut self, shade: f32) -> &mut Pen {
+        self.begin(true, false);
+        if let Some(o) = self.out.last_mut() {
+            o.shade = shade;
+        }
         self
     }
 
@@ -91,6 +105,12 @@ pub(super) fn eccentric((rx, ry): P, start: f64, sweep: f64) -> (f64, f64) {
         -(a - b).rem_euclid(360.0).max(turns)
     };
     (a, v)
+}
+
+/// 楕円の上の、中心から見た向き（度）の点。
+pub(super) fn point_on(c: P, r: P, angle: f64) -> P {
+    let t = eccentric(r, angle, 0.0).0.to_radians();
+    (c.0 + r.0 * t.cos(), c.1 + r.1 * t.sin())
 }
 
 /// 名前の形の輪郭（`w`・`h` はポイント）。`adj` は調整値。
@@ -696,10 +716,7 @@ pub(super) fn preset(name: &str, adj: &[(String, f64)], w: f64, h: f64) -> Vec<O
             if sweep == 0.0 {
                 sweep = 360.0;
             }
-            let at = |d: f64, rx: f64, ry: f64| {
-                let t = eccentric((rx, ry), d, 0.0).0.to_radians();
-                (cx + rx * t.cos(), cy + ry * t.sin())
-            };
+            let at = |d: f64, rx: f64, ry: f64| point_on((cx, cy), (rx, ry), d);
             let turn = |d: f64, sw: f64, rx: f64, ry: f64| eccentric((rx, ry), d, sw);
             let outer = turn(s, sweep, cx, cy);
             match name {
@@ -747,6 +764,10 @@ pub(super) fn preset(name: &str, adj: &[(String, f64)], w: f64, h: f64) -> Vec<O
                 .to((w, h - y))
                 .arc((cx, y), 0.0, 180.0)
                 .close();
+            if name == "can" {
+                p.face(LIGHT).ellipse((cx, y), (cx, y));
+                p.begin(false, true).go((0.0, y)).arc((cx, y), 180.0, 180.0);
+            }
             p.begin(false, true).go((w, y)).arc((cx, y), 0.0, 180.0);
         }
         "flowChartMagneticDrum" => {
@@ -782,6 +803,20 @@ pub(super) fn preset(name: &str, adj: &[(String, f64)], w: f64, h: f64) -> Vec<O
                 (w - d, h),
                 (0.0, h),
             ]);
+            p.face(LIGHT / 2.0)
+                .path(&[(0.0, d), (d, 0.0), (w, 0.0), (w - d, d)])
+                .close();
+            p.face(DARK / 2.0)
+                .path(&[(w - d, d), (w, 0.0), (w, h - d), (w - d, h)])
+                .close();
+            p.begin(false, true).path(&[
+                (0.0, d),
+                (d, 0.0),
+                (w, 0.0),
+                (w, h - d),
+                (w - d, h),
+                (0.0, h),
+            ]);
             p.begin(false, true)
                 .path(&[(0.0, d), (w - d, d), (w - d, h)]);
             p.begin(false, true).path(&[(w - d, d), (w, 0.0)]);
@@ -789,6 +824,18 @@ pub(super) fn preset(name: &str, adj: &[(String, f64)], w: f64, h: f64) -> Vec<O
         "bevel" => {
             let d = ss * a(1, 12_500.0).clamp(0.0, 0.5);
             p.poly(&[(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)]);
+            let (o, i) = (
+                [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)],
+                [(d, d), (w - d, d), (w - d, h - d), (d, h - d)],
+            );
+            for (k, shade) in [LIGHT / 2.0, DARK, DARK / 2.0, LIGHT]
+                .into_iter()
+                .enumerate()
+            {
+                let n = (k + 1) % 4;
+                p.face(shade).path(&[o[k], o[n], i[n], i[k]]).close();
+            }
+            p.begin(false, true).path(&o).close();
             p.begin(false, true)
                 .path(&[(d, d), (w - d, d), (w - d, h - d), (d, h - d)])
                 .close();
@@ -804,6 +851,9 @@ pub(super) fn preset(name: &str, adj: &[(String, f64)], w: f64, h: f64) -> Vec<O
         "foldedCorner" => {
             let d = ss * a(1, 16_667.0).clamp(0.0, 0.5);
             p.poly(&[(0.0, 0.0), (w, 0.0), (w, h - d), (w - d, h), (0.0, h)]);
+            p.face(DARK / 2.0)
+                .path(&[(w - d, h), (w - d * 0.8, h - d * 0.8), (w, h - d)])
+                .close();
             p.begin(false, true)
                 .path(&[(w - d, h), (w - d * 0.8, h - d * 0.8), (w, h - d)]);
         }
@@ -825,7 +875,7 @@ pub(super) fn preset(name: &str, adj: &[(String, f64)], w: f64, h: f64) -> Vec<O
             let r = (ss * a(1, 8_333.0)).clamp(0.0, h * k.min(1.0 - k) / 2.0 + 1e-9);
             let y = h * k;
             if name == "leftBrace" {
-                p.begin(false, true)
+                p.begin(true, true)
                     .go((w, h))
                     .arc((cx, r), 90.0, 90.0)
                     .to((cx, y + r))
@@ -834,7 +884,7 @@ pub(super) fn preset(name: &str, adj: &[(String, f64)], w: f64, h: f64) -> Vec<O
                     .to((cx, r))
                     .arc((cx, r), 180.0, 90.0);
             } else {
-                p.begin(false, true)
+                p.begin(true, true)
                     .go((0.0, 0.0))
                     .arc((cx, r), 270.0, 90.0)
                     .to((cx, y - r))
@@ -847,13 +897,13 @@ pub(super) fn preset(name: &str, adj: &[(String, f64)], w: f64, h: f64) -> Vec<O
         "leftBracket" | "rightBracket" => {
             let r = (ss * a(1, 8_333.0)).clamp(0.0, cy);
             if name == "leftBracket" {
-                p.begin(false, true)
+                p.begin(true, true)
                     .go((w, h))
                     .arc((w, r), 90.0, 90.0)
                     .to((0.0, r))
                     .arc((w, r), 180.0, 90.0);
             } else {
-                p.begin(false, true)
+                p.begin(true, true)
                     .go((0.0, 0.0))
                     .arc((w, r), 270.0, 90.0)
                     .to((w, h - r))

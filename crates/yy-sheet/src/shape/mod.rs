@@ -3,15 +3,19 @@
 //! `.xlsx` の図形は元の XML をそのまま持ち、位置だけを付け替えて書き戻す（表示しない設定も残る）。
 //! 画面には、XML から読み取った [`View`] を [`layout`] で並べて描く。
 
+mod edit;
 mod geometry;
+mod handles;
 pub mod layout;
 mod node;
 mod view;
 
 use std::sync::Arc;
 
-pub use layout::{hit, layout};
-pub(crate) use view::{Look, view};
+pub use edit::{Edit, Joins, KINDS, Kind, create, edit, joins, keeps_aspect, look, renumber, text};
+pub use layout::{handle_drag, handle_points, hit, is_line, layout, sideways, text_box};
+pub use view::Look;
+pub(crate) use view::view;
 
 use crate::chart::Corner;
 use crate::formula::Formula;
@@ -103,6 +107,37 @@ pub struct Part {
     pub text: Option<Body>,
 }
 
+impl Part {
+    /// 一番外の回転と反転。
+    pub fn outer(&self) -> &Turn {
+        self.groups.last().unwrap_or(&self.turn)
+    }
+}
+
+impl View {
+    /// 図全体の回転と反転。
+    pub fn turn(&self) -> Turn {
+        self.parts.first().map(|p| *p.outer()).unwrap_or_default()
+    }
+
+    /// 図全体の回転と反転を変える（動かしている途中の表示用。残すには [`edit`]）。
+    pub fn set_turn(&mut self, angle: f32, flip_h: bool, flip_v: bool) {
+        for p in &mut self.parts {
+            let t = p.groups.last_mut().unwrap_or(&mut p.turn);
+            (t.angle, t.flip_h, t.flip_v) = (angle, flip_h, flip_v);
+        }
+    }
+
+    /// 調整値を変える（表示用）。
+    pub fn set_adjust(&mut self, list: Vec<(String, f64)>) {
+        if let [p] = &mut self.parts[..]
+            && let Geometry::Preset(_, a) = &mut p.geometry
+        {
+            *a = list;
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Geometry {
     /// 名前と調整値
@@ -116,6 +151,8 @@ pub struct Outline {
     pub steps: Vec<Step>,
     pub fill: bool,
     pub stroke: bool,
+    /// 塗りの明るさ（白か黒を混ぜる割合。負なら黒）。立体的な形の面
+    pub shade: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -616,6 +616,7 @@ impl App {
     /// セルの編集の欄をセルに合わせる（見えなければ外へ出す。入力はそのまま続けられる）。
     pub(super) fn place_editor(&mut self) {
         self.compute_layout();
+        self.shape_text_place();
         let Some(ed) = &self.editor else {
             return;
         };

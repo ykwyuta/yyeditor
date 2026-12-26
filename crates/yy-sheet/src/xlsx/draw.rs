@@ -483,23 +483,23 @@ pub(super) fn chart(b: &[u8], book: &Workbook, theme: &Theme) -> io::Result<Char
 // ---- 元の XML --------------------------------------------------------------------------
 
 /// タグの位置。
-pub(super) struct Span<'a> {
-    pub(super) start: usize,
-    pub(super) end: usize,
+pub(crate) struct Span<'a> {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
     /// 局所名
-    pub(super) name: &'a str,
-    pub(super) kind: SpanKind,
+    pub(crate) name: &'a str,
+    pub(crate) kind: SpanKind,
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub(super) enum SpanKind {
+pub(crate) enum SpanKind {
     Open,
     Close,
     Empty,
 }
 
 /// 読めることを確かめた XML の、タグの並び。
-pub(super) fn spans(s: &str) -> Vec<Span<'_>> {
+pub(crate) fn spans(s: &str) -> Vec<Span<'_>> {
     let b = s.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;

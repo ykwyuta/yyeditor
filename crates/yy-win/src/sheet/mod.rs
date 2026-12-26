@@ -18,10 +18,12 @@ mod fillhandle;
 mod filter;
 mod fixedui;
 mod format;
+mod frame;
 mod look;
 mod multiui;
 mod paint;
 mod remotefile;
+mod shapeui;
 mod view;
 mod workspace;
 
@@ -31,8 +33,8 @@ use std::sync::Arc;
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, DeleteObject, EndPaint, HFONT, HGDIOBJ, InvalidateRect, PAINTSTRUCT,
-    ScreenToClient, UpdateWindow,
+    BeginPaint, CreateFontW, DeleteObject, EndPaint, HDC, HFONT, HGDIOBJ, InvalidateRect,
+    PAINTSTRUCT, ScreenToClient, UpdateWindow,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
@@ -450,6 +452,12 @@ fn create_menu() -> Result<HMENU> {
             MF_POPUP,
             chartui::insert_menu()?.0 as usize,
             &HSTRING::from("グラフ(&G)"),
+        )?;
+        AppendMenuW(
+            insert,
+            MF_POPUP,
+            shapeui::insert_menu()?.0 as usize,
+            &HSTRING::from("図形(&P)"),
         )?;
         sep(insert);
         add(insert, ID_ADD_SHEET, "シートを追加(&S)");
@@ -1864,6 +1872,7 @@ impl App {
     /// 編集を確定する（`false` なら取り消す）。
     /// 入力が受け付けられなかったら `false`。
     fn end_edit(&mut self, commit: bool) -> bool {
+        self.shape_text_end();
         let cell = self.editor.as_ref().map(|e| e.cell);
         let Some(text) = self.close_editor() else {
             return true;
@@ -2223,6 +2232,7 @@ impl App {
             Some(d) => self.painter.size_pt() + d,
             None => self.config.sheet.font_size,
         };
+        self.shape_text_end();
         let _ = self.painter.set_size(size);
         self.compute_layout();
         self.update_scrollbars();
@@ -2276,7 +2286,8 @@ impl App {
         self.commit_formula_bar();
         self.end_edit(true);
         self.sheet = i;
-        self.charts.selected = None;
+        self.charts.selected.clear();
+        self.charts.draft = None;
         self.top = 0;
         self.left = 0;
         self.cur = (0, 0);
@@ -2291,7 +2302,10 @@ impl App {
         if let (Origin::Fixed, Some(p)) = (&origin, &doc.path) {
             self.fixed_paths.insert(0, p.clone());
         }
+        self.shape_text_end();
+        let clip = self.clip_kept();
         self.charts = Default::default();
+        self.charts.clip = clip;
         self.forget_looks();
         self.doc = doc;
         self.doc.defer_recalc = true;
@@ -3574,6 +3588,22 @@ fn key_hook(msg: &MSG) -> bool {
         }
         return true;
     }
+    // 図形の文字の編集
+    if with(|a| a.charts.text.as_ref().is_some_and(|t| t.hwnd == msg.hwnd)) == Some(true) {
+        match vk {
+            VK_ESCAPE => {
+                with(|a| a.shape_text_end());
+            }
+            VK_A if ctrl && !shift => unsafe {
+                SendMessageW(msg.hwnd, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+            },
+            VK_Z if ctrl && !shift => command(ID_UNDO),
+            VK_C | VK_X | VK_V if ctrl => return false,
+            _ if !ctrl => return false,
+            _ => return shortcut(msg, vk, shift),
+        }
+        return true;
+    }
     // 数式バー
     if let Some(f) = with(|a| a.formula)
         && msg.hwnd == f
@@ -3618,9 +3648,11 @@ fn key_hook(msg: &MSG) -> bool {
         command(ID_FIND_NEXT);
         return true;
     }
-    if !ctrl {
-        return false;
-    }
+    ctrl && shortcut(msg, vk, shift)
+}
+
+/// Ctrl を押しながらのショートカット。
+fn shortcut(msg: &MSG, vk: VIRTUAL_KEY, shift: bool) -> bool {
     let alt = unsafe { GetKeyState(VK_MENU.0 as i32) } < 0;
     // 行列を入れ替えて貼り付け（格子にフォーカスがあるときだけ）
     if vk == VK_V && alt && !shift {
@@ -3900,7 +3932,7 @@ extern "system" fn grid_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 let _ = SetFocus(Some(hwnd));
                 SetCapture(hwnd);
             }
-            if with(|a| a.chart_down(x, y)) == Some(true) {
+            if with(|a| a.chart_down(x, y, msg == WM_LBUTTONDBLCLK)) == Some(true) {
                 return LRESULT(0);
             }
             // フィルハンドル
@@ -4155,6 +4187,21 @@ extern "system" fn grid_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             });
             LRESULT(0)
         }
+        // Alt+矢印（図形を回す）。上・下は F10 のようなメニューのキーではないので、扱わなければ既定へ
+        WM_SYSKEYDOWN if with(|a| a.chart_key(VIRTUAL_KEY(wparam.0 as u16))) == Some(true) => {
+            LRESULT(0)
+        }
+        WM_CTLCOLOREDIT => {
+            let (h, dc) = (HWND(lparam.0 as *mut _), HDC(wparam.0 as *mut _));
+            match with(|a| a.shape_text_color(h, dc)).flatten() {
+                Some(b) => LRESULT(b.0 as isize),
+                None => default_proc(hwnd, msg, wparam, lparam),
+            }
+        }
+        WM_COMMAND if hiword(wparam.0) == EN_CHANGE => {
+            with(|a| a.shape_text_place());
+            LRESULT(0)
+        }
         WM_KEYDOWN => {
             let vk = VIRTUAL_KEY(wparam.0 as u16);
             let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
@@ -4217,13 +4264,21 @@ extern "system" fn grid_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             {
                 let mut b = [0u8; 4];
                 let s = c.encode_utf8(&mut b).to_owned();
-                with(|a| a.begin_edit(Some(&s)));
+                with(|a| {
+                    if !a.chart_char(&s) {
+                        a.begin_edit(Some(&s));
+                    }
+                });
             }
             LRESULT(0)
         }
         WM_IME_STARTCOMPOSITION => {
             // 日本語の入力を始めたら、セルの編集を始めて IME の入力を編集の欄に移す
-            with(|a| a.begin_edit(Some("")));
+            with(|a| {
+                if !a.chart_char("") {
+                    a.begin_edit(Some(""));
+                }
+            });
             default_proc(hwnd, msg, wparam, lparam)
         }
         WM_SETFOCUS | WM_KILLFOCUS => {

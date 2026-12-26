@@ -530,9 +530,6 @@ impl GridPainter {
                     continue;
                 }
                 l.SetFontSize(size(r.size), at)?;
-                if r.bold {
-                    l.SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, at)?;
-                }
                 if r.italic {
                     l.SetFontStyle(DWRITE_FONT_STYLE_ITALIC, at)?;
                 }
@@ -543,7 +540,12 @@ impl GridPainter {
                     l.SetStrikethrough(true, at)?;
                 }
                 if !r.font.is_empty() {
-                    l.SetFontFamilyName(&HSTRING::from(&r.font), at)?;
+                    let (family, weight) = self.named(&r.font);
+                    l.SetFontFamilyName(&family, at)?;
+                    l.SetFontWeight(weight, at)?;
+                }
+                if r.bold {
+                    l.SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, at)?;
                 }
             }
             let mut tm = DWRITE_TEXT_METRICS::default();

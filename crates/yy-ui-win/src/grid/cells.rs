@@ -153,7 +153,7 @@ fn line_metrics(l: &IDWriteTextLayout) -> Vec<DWRITE_LINE_METRICS> {
 
 impl GridPainter {
     /// 名前のフォントと太さ。
-    fn named(&self, name: &str) -> (HSTRING, DWRITE_FONT_WEIGHT) {
+    pub(super) fn named(&self, name: &str) -> (HSTRING, DWRITE_FONT_WEIGHT) {
         if let Some(x) = self.cell_fonts.borrow().names.get(name) {
             return x.clone();
         }
