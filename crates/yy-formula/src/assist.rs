@@ -329,8 +329,28 @@ pub struct Typing {
     pub can_ref: bool,
 }
 
-fn is_name_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_' || c == '.'
+/// 名前・引用符なしのシート名に使える文字（`売上・原価`・`※1` なども。Excel と同じ）。
+pub fn is_name_char(c: char) -> bool {
+    c.is_alphanumeric()
+        || c == '_'
+        || c == '.'
+        || !(c.is_ascii()
+            || c.is_whitespace()
+            || c.is_control()
+            || matches!(
+                c,
+                '\u{a1}'..='\u{b6}'
+                    | '\u{2018}'..='\u{201f}'
+                    | '、'
+                    | '〜'
+                    | '！'..='－'
+                    | '／'
+                    | '：'..='＠'
+                    | '［'..='＾'
+                    | '｀'
+                    | '｛'..='～'
+                    | '￠'..='￮'
+            ))
 }
 
 /// `text` の `caret`（文字の番号）での入力の様子。`=` で始まらなければ何もない。
@@ -628,7 +648,7 @@ pub fn refs_in(text: &str) -> Vec<RefSpan> {
             i += 1;
             continue;
         }
-        if !(c == '$' || c == '_' || c.is_alphanumeric()) {
+        if !(c == '$' || c == '_' || (c != '.' && is_name_char(c))) {
             sheet = None;
             i += 1;
             continue;

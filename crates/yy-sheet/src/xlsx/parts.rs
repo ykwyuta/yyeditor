@@ -19,7 +19,7 @@ use crate::tables::{ColumnInfo, TableDef, TableStyle};
 use crate::{CellError, Value};
 
 /// ほかのブックの値の数の上限（リンクすべての合計）。
-const MAX_LINK_CELLS: usize = 2_000_000;
+pub(crate) const MAX_LINK_CELLS: usize = 2_000_000;
 /// リンクの数・リンクのシートと名前の数の上限。
 pub(super) const MAX_LINKS: usize = 4096;
 const MAX_LINK_ITEMS: usize = 65_536;

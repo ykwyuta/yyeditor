@@ -612,6 +612,17 @@ impl Workbook {
         self.exts = Arc::new(p.write());
     }
 
+    pub(crate) fn pivot_renamed(&mut self, tab: u32, old: &str, new: &str) {
+        self.each_cache(&mut |_, e| {
+            let list = e.kids.iter_mut().filter(|k| k.name == "pivotTables");
+            for p in list.flat_map(|k| &mut k.kids) {
+                if p.str("tabId") == tab.to_string() && p.str("name") == old {
+                    p.set("name", new);
+                }
+            }
+        });
+    }
+
     /// 画面の設定（見出し・列の数・見た目・単位など）を変える。
     pub fn slicer_set(&mut self, sheet: usize, name: &str, attrs: &[(&str, String)]) {
         let x = Arc::make_mut(&mut self.sheets[sheet].extra);
@@ -1248,7 +1259,8 @@ fn grid(s: &Slicer, n: usize, (w, h): (f32, f32), z: f32) -> Grid {
     let rows = n.div_ceil(cols);
     let room = (h - top - PAD * z).max(1.0);
     let shown = room / pitch;
-    let bar = rows as f32 * pitch - GAP * z > room + 0.5;
+    // 下の余白に少し入るだけなら、つまみは出さない
+    let bar = rows as f32 * pitch - GAP * z > room + 3.0 * z;
     let side = if bar { (BAR + 3.75) * z } else { 0.0 };
     Grid {
         top,
@@ -1328,6 +1340,8 @@ fn band(t: &Time, scroll: Option<f64>, show: bool, w: f32, z: f32, sys: Sys) -> 
         .or(t.scroll)
         .unwrap_or(t.from);
     let at = units.partition_point(|u| u.1 <= want);
+    // 選んでいる期間に合わせるときは、1 つ前から見せる
+    let at = at.saturating_sub(usize::from(scroll.is_none() && t.pick.is_some()));
     let first = at.min(units.len().saturating_sub(n));
     let up = if show { 0.0 } else { RULE + 2.5 };
     Band {

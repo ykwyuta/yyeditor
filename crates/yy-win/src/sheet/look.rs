@@ -37,10 +37,18 @@ pub(super) struct Looks {
     view: Option<(Stamp, View)>,
     busy: bool,
     sparks: Option<(Stamp, usize, yy_sheet::spark::Cache)>,
+    pub(super) pivots: Option<((Stamp, usize), Vec<super::pivotui::Shown>)>,
 }
 
 /// 描くテーブル。
 type Tables<'a> = Vec<(&'a TableDef, Arc<TableLook>)>;
+
+fn theme_of(s: &yy_sheet::Sheet) -> Theme {
+    let xml = s.base.as_ref().map(|b| b.font.theme.clone());
+    xml.filter(|x| !x.is_empty())
+        .and_then(|x| Theme::read(x.as_bytes()).ok())
+        .unwrap_or_default()
+}
 
 impl App {
     // ---- 寸法 ------------------------------------------------------------------------
@@ -205,18 +213,19 @@ impl App {
             {
                 continue;
             }
-            let theme = self.looks.theme.get_or_insert_with(|| {
-                let xml = s.base.as_ref().map(|b| b.font.theme.clone());
-                xml.filter(|x| !x.is_empty())
-                    .and_then(|x| Theme::read(x.as_bytes()).ok())
-                    .unwrap_or_default()
-            });
+            let theme = self.looks.theme.get_or_insert_with(|| theme_of(s));
             let own = book.table_looks.iter().find(|l| &*l.name == name);
             let look = own.cloned().or_else(|| TableLook::builtin(name, theme));
             self.looks
                 .tables
                 .insert(name.to_owned(), look.map(Arc::new));
         }
+    }
+
+    /// ブックの色。
+    pub(super) fn theme(&mut self) -> &Theme {
+        let s = &self.doc.book.sheets[self.sheet];
+        self.looks.theme.get_or_insert_with(|| theme_of(s))
     }
 
     fn tables_in(&self, area: &Rect) -> Tables<'_> {
@@ -336,6 +345,11 @@ impl App {
                 st = l.at(d, row, col);
             }
         }
+        if self.looks.pivots.is_some()
+            && let Some(p) = self.pivot_style(s.source_row(row), col)
+        {
+            st.apply(&p);
+        }
         st.apply(&s.style_at(row, col));
         if let Some((_, v)) = &self.looks.view
             && let Some(o) = v.get(s.source_row(row), col)
@@ -409,6 +423,7 @@ impl App {
         cell.note = s.extra.notes.get(&(src, col)).map(|n| !n.posts.is_empty());
         cell.drop = s
             .filter_button(src, col)
+            .or_else(|| self.pivot_button(src, col).map(|b| (b.0, b.1)))
             .map(|(filtered, sorted)| ButtonState { filtered, sorted });
         for (side, b) in cell.borders.iter_mut().enumerate() {
             *b = st.line(side).map(|l| {
@@ -440,6 +455,11 @@ impl App {
         cell.spill = matches!(v, Value::Text(_));
         cell.stretch = shown.stretch;
         cell.text = shown.text;
+        if !self.pages.on
+            && let Some(closed) = self.pivot_mark(src, col)
+        {
+            cell.text = format!("{} {}", if closed { "⊞" } else { "⊟" }, cell.text);
+        }
         if out.is_some_and(|o| o.hide_value) {
             cell.text.clear();
         }
@@ -520,6 +540,7 @@ impl App {
         };
         self.refresh_sparks(at.into_iter());
         self.table_looks(&area);
+        self.refresh_pivots();
         let tables = self.tables_in(&area);
         let tall = |h: f32| h > self.painter.row_h * 1.2;
         let mut cells = Vec::with_capacity(rows.len());

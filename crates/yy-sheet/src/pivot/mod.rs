@@ -872,6 +872,14 @@ fn free_name(book: &Workbook) -> String {
         .unwrap_or_default()
 }
 
+/// 名前を変える（スライサーのつながりも）。
+pub fn rename(book: &mut Workbook, (sheet, k): (usize, usize), name: &str) {
+    let x = Arc::make_mut(&mut book.sheets[sheet].extra);
+    let old = std::mem::replace(&mut x.pivots[k].name, name.into());
+    let id = x.id;
+    book.pivot_renamed(id, &old, name);
+}
+
 /// ピボットテーブルを消す（もとのデータは、ほかで使っていなければ消す）。
 pub fn remove(book: &mut Workbook, ctx: &Context, sheet: usize, k: usize) -> io::Result<()> {
     let t = read_table(book, sheet, k)?;

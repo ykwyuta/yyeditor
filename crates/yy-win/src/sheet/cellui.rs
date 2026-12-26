@@ -270,10 +270,21 @@ impl App {
             return Some(Pressed::Pick);
         }
         let (r, c) = self.cell_at(x, y)?;
-        self.sheet().filter_button(self.sheet().source_row(r), c)?;
+        let src = self.sheet().source_row(r);
         let b = self.cell_dip(r, c)?;
         let w = self.painter.button_w().min(b.2 - b.0);
-        inside((b.2 - w - 1.0, b.3 - w - 1.0, b.2, b.3)).then_some(Pressed::Filter(r, c))
+        let button = inside((b.2 - w - 1.0, b.3 - w - 1.0, b.2, b.3));
+        if self.pivot_mark(src, c).is_some() {
+            let s = self.sheet().style_at(r, c);
+            let x = b.0 + f32::from(s.more.indent.unwrap_or(0)) * self.indent_px() * self.scale();
+            let wide = 16.0 * self.scale();
+            return inside((x, b.1, x + wide, b.3)).then_some(Pressed::Toggle(r, c));
+        }
+        if let Some((_, _, fields)) = self.pivot_button(src, c) {
+            return button.then(|| Pressed::Pivot(r, c, fields.to_vec()));
+        }
+        self.sheet().filter_button(src, c)?;
+        button.then_some(Pressed::Filter(r, c))
     }
 
     /// 入れようとしている値が入力規則に合わないときに知らせる。入れてよければ `None`、入れずに
@@ -347,15 +358,37 @@ impl App {
 }
 
 /// 押したボタン。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Pressed {
     Pick,
     Filter(u64, u32),
+    /// ピボットテーブルの見出しのボタン（選べる列）
+    Pivot(u64, u32, Vec<usize>),
+    /// ピボットテーブルの項目を開く・閉じる
+    Toggle(u64, u32),
 }
 
 pub(super) fn press(p: Pressed) {
     match p {
         Pressed::Pick => pick(),
+        Pressed::Pivot(r, c, fields) => {
+            with(|a| {
+                a.end_edit(true);
+                a.move_to(r, c, false);
+            });
+            if !sheetui::refused(pivotui::ID_LAST) {
+                pivotui::choose(&fields);
+            }
+        }
+        Pressed::Toggle(r, c) => {
+            with(|a| {
+                a.end_edit(true);
+                a.move_to(r, c, false);
+            });
+            if !sheetui::refused(pivotui::ID_LAST) {
+                pivotui::toggle(false);
+            }
+        }
         Pressed::Filter(r, c) => {
             with(|a| {
                 a.end_edit(true);

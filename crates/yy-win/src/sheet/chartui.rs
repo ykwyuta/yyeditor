@@ -133,6 +133,10 @@ pub(super) struct Charts {
     pub(super) thumb: Option<(usize, i64, i64)>,
     /// 一覧を開くコントロール（図形の番号）
     pub(super) open: Option<usize>,
+    /// 単位を選ぶタイムライン・選んでいる途中の期間・動かしたスライサーの位置
+    pub(super) level: Option<usize>,
+    pub(super) span: Option<super::slicerui::Span>,
+    pub(super) scrolls: HashMap<(usize, String), f64>,
     /// 見せている、つなげる場所（DIP）
     pub(super) sites: Vec<(f32, f32)>,
     /// 作ろうとしている図形（種類の番号）
@@ -691,6 +695,15 @@ impl App {
                 return items;
             }
         }
+        if matches!(o.sort(), shape::Sort::Slicer | shape::Sort::Timeline)
+            && let Some(mut s) = self.doc.book.slicer(self.sheet, o)
+        {
+            if let Some(t) = self.slicer_span(o) {
+                s = t;
+            }
+            let scroll = self.slicer_scroll(&s.name);
+            return self.doc.book.slicer_draw(&self.ctx, &s, size, zoom, scroll);
+        }
         let mut items = shape::layout(o, size, zoom);
         if o.charts.is_empty() {
             return items;
@@ -774,7 +787,7 @@ impl App {
     }
 
     /// 位置（ピクセル）の図と、つかむ所。
-    fn chart_at(&self, x: i32, y: i32) -> Option<(Pick, How)> {
+    pub(super) fn chart_at(&self, x: i32, y: i32) -> Option<(Pick, How)> {
         let at = (self.painter.to_dip(x), self.painter.to_dip(y));
         if at.0 < self.header_w || at.1 < self.painter.row_h {
             return None;
@@ -843,6 +856,12 @@ impl App {
             return false;
         };
         self.end_edit(true);
+        if how == How::Move
+            && let Pick::Shape(i) = pick
+            && self.slicer_press(i, start)
+        {
+            return true;
+        }
         if how == How::Move
             && !held(VK_CONTROL)
             && !self.charts.selected.contains(&pick)
@@ -940,6 +959,10 @@ impl App {
         self.drag = Some(Drag::Chart(m));
         self.invalidate();
         if m.how == How::Thumb {
+            if self.charts.span.is_some() {
+                self.span_drag(m.now);
+                return;
+            }
             self.thumb_drag(d);
             return;
         }
@@ -1043,6 +1066,7 @@ impl App {
         self.charts.adjust = None;
         self.charts.sites.clear();
         self.charts.thumb = None;
+        self.charts.span = None;
         self.charts.items.clear();
         (self.charts.joint, self.charts.route) = (None, None);
         self.invalidate();
@@ -1057,6 +1081,10 @@ impl App {
         let adjust = self.charts.adjust.take();
         self.charts.sites.clear();
         if m.how == How::Thumb {
+            if self.charts.span.is_some() {
+                self.span_drop();
+                return;
+            }
             self.thumb_drop();
             return;
         }
@@ -1116,6 +1144,7 @@ impl App {
                     Pick::Shape(i) => drop(Arc::make_mut(&mut s.shapes).remove(i)),
                 }
             }
+            b.tidy_slicers();
             Ok(())
         });
         self.after_edit();
@@ -1231,6 +1260,12 @@ impl App {
             && let Pick::Shape(i) = p
             && !self.charts.selected.contains(&p)
             && self.is_control(i)
+        {
+            return Some(IDC_HAND);
+        }
+        if how == How::Move
+            && let Pick::Shape(i) = p
+            && self.slicer_hot(i, (self.painter.to_dip(x), self.painter.to_dip(y)))
         {
             return Some(IDC_HAND);
         }
@@ -1431,6 +1466,12 @@ pub(super) fn context_menu(hwnd: HWND, x: i32, y: i32) -> bool {
                 item(ID_SERIES, "系列の設定(&I)...")?;
                 item(ID_LOOKS, "グラフの設定(&F)...")?;
                 item(ID_RANGE, "選んでいるセルをデータにする(&D)")?;
+                AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
+            }
+            if with(|a| a.picked_slicer().is_some()) == Some(true) {
+                for (id, t) in super::slicerui::MENU {
+                    item(id, t)?;
+                }
                 AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
             }
             for (id, t) in [

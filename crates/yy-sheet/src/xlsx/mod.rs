@@ -29,6 +29,7 @@ mod tests;
 pub(crate) use chartlook::reread;
 pub use chartlook::{change as change_chart, takes_trend};
 pub(crate) use objects::chart_frame;
+pub(crate) use parts::MAX_LINK_CELLS;
 pub use read::open;
 pub use styles::Theme;
 pub(crate) use write::control_id;

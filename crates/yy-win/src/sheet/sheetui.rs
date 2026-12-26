@@ -248,6 +248,8 @@ fn need(id: u16) -> Need {
         cellui::ID_BY_VALUE..=cellui::ID_BY_ICON => Name("autoFilter"),
         cellui::ID_CHECK | cellui::ID_CHECK_CLEAR | cellui::ID_AUTOFILTER => Name(""),
         _ if chartui::edits(id) => Name("objects"),
+        pivotui::ID_NEW => Name(""),
+        821..=pivotui::ID_LAST | slicerui::ID_SLICER..=slicerui::ID_LAST => Name("pivotTables"),
         ID_MERGE
         | ID_MERGE_CENTER
         | ID_UNMERGE
@@ -282,6 +284,9 @@ pub(super) fn refused(id: u16) -> bool {
                 .as_ref()
                 .is_some_and(|p| p.structure)
                 .then_some("ブックの構成は保護されています。変えるには、「シート」メニューの「ブックの保護」で保護を解除してください。"),
+            Need::Cells if a.in_pivot(a.selection()) => Some(
+                "ピボットテーブルの中のセルは、直接には変えられません。「データ」メニューの「ピボットテーブル」で変えてください。",
+            ),
             Need::Cells => (!a.may_write(a.selection())).then_some(sheet),
             Need::Name(n) => p.filter(|p| n.is_empty() || p.denies(n)).map(|_| sheet),
         }
@@ -302,10 +307,24 @@ impl App {
         p.as_ref().is_some_and(|p| p.denies(name))
     }
 
+    /// ピボットテーブルに掛かるか。
+    pub(super) fn in_pivot(&self, (t, l, b, r): Range4) -> bool {
+        let s = self.sheet();
+        if s.extra.pivots.is_empty() {
+            return false;
+        }
+        let area = Rect::new(s.source_row(t), l, s.source_row(b), r);
+        let mut all = s.extra.pivots.iter();
+        all.any(|p| p.area.intersects(&area) || p.whole().intersects(&area))
+    }
+
     /// セルに書いてよいか（保護されていて、ロックされたセルがあれば書けない）。
     pub(super) fn may_write(&self, (t, l, b, r): Range4) -> bool {
         let s = self.sheet();
         let x = &s.extra;
+        if self.in_pivot((t, l, b, r)) {
+            return false;
+        }
         if !x.protect.as_ref().is_some_and(|p| p.on) {
             return true;
         }
@@ -328,6 +347,13 @@ impl App {
     pub(super) fn locked(&mut self, at: Range4) -> bool {
         if self.may_write(at) {
             return false;
+        }
+        if self.in_pivot(at) {
+            info_box(
+                self.frame,
+                "ピボットテーブルの中のセルは、直接には変えられません。「データ」メニューの「ピボットテーブル」で変えてください。",
+            );
+            return true;
         }
         let s = self.sheet();
         let rect = Rect::new(s.source_row(at.0), at.1, s.source_row(at.2), at.3);

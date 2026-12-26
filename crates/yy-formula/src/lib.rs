@@ -26,6 +26,7 @@ mod table;
 mod tests;
 
 pub use adjust::{Edit, adjust};
+pub use assist::is_name_char;
 pub use assist::{
     FuncInfo, RefSpan, Typing, area_text, functions, refs_in, sheet_prefix, toggle_abs, typing,
 };

@@ -24,6 +24,7 @@ mod fixedui;
 mod form;
 mod format;
 mod frame;
+mod linkui;
 mod look;
 mod multiui;
 mod nav;
@@ -31,6 +32,7 @@ mod pageui;
 mod paint;
 mod palette;
 mod picui;
+mod pivotui;
 mod previewui;
 mod printui;
 mod remotefile;
@@ -38,6 +40,7 @@ mod richui;
 mod ruleui;
 mod shapeui;
 mod sheetui;
+mod slicerui;
 mod sparkui;
 mod styleui;
 mod tableui;
@@ -574,6 +577,14 @@ fn create_menu() -> Result<HMENU> {
             shapeui::insert_menu()?.0 as usize,
             &HSTRING::from("図形(&P)"),
         )?;
+        let pivots = CreatePopupMenu()?;
+        for (id, t) in pivotui::MENU {
+            if id == 0 {
+                sep(pivots);
+            } else {
+                add(pivots, id, t);
+            }
+        }
         add(insert, picui::ID_PICTURE, "画像(&I)...");
         add(insert, picui::ID_GROUP, "図をグループ化(&B)");
         add(insert, picui::ID_UNGROUP, "図のグループ解除(&N)");
@@ -735,6 +746,13 @@ fn create_menu() -> Result<HMENU> {
             table.0 as usize,
             &HSTRING::from("テーブルと名前(&B)"),
         )?;
+        AppendMenuW(
+            data,
+            MF_POPUP,
+            pivots.0 as usize,
+            &HSTRING::from("ピボットテーブル(&P)"),
+        )?;
+        add(data, linkui::ID_LINKS, "ほかのブックへのリンク(&K)...");
         add(data, ID_DEDUP, "重複の削除(&U)...");
         add(data, ID_FIXED_LAYOUT, "固定長のレイアウト(&Y)...");
         add(data, ID_MULTI_LAYOUT, "マルチレイアウトの設定(&M)...");
@@ -3925,6 +3943,9 @@ fn command(id: u16) {
         || sheetui::command(id)
         || cellui::command(id)
         || sparkui::command(id)
+        || pivotui::command(id)
+        || linkui::command(id)
+        || slicerui::command(id)
         || pageui::command(id)
         || tableui::command(id)
         || styleui::command(id)
@@ -4874,6 +4895,12 @@ extern "system" fn grid_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                     }
                     ctlui::open_list();
                 }
+                if with(|a| a.charts.level.is_some()) == Some(true) {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                    slicerui::open_level();
+                }
                 return LRESULT(0);
             }
             // フィルハンドル
@@ -4958,6 +4985,17 @@ extern "system" fn grid_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                     (Some(r), Some(c)) => {
                         a.move_to(r, c, shift);
                         if msg == WM_LBUTTONDBLCLK {
+                            if a.pivot_here().is_some() {
+                                unsafe {
+                                    let _ = PostMessageW(
+                                        Some(a.frame),
+                                        WM_COMMAND,
+                                        WPARAM(usize::from(pivotui::ID_DOUBLE)),
+                                        LPARAM(0),
+                                    );
+                                }
+                                return;
+                            }
                             a.begin_edit(None);
                             return;
                         }
@@ -5111,9 +5149,19 @@ extern "system" fn grid_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let ctrl = wparam.0 & MK_CONTROL != 0;
             let shift = wparam.0 & MK_SHIFT != 0;
+            let mut at = {
+                let (x, y) = mouse_pos(lparam);
+                POINT { x, y }
+            };
+            unsafe {
+                let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut at);
+            }
             with(|a| {
                 if ctrl {
                     a.zoom(Some(if delta > 0 { 1.0 } else { -1.0 }));
+                    return;
+                }
+                if !shift && a.slicer_wheel(at.x, at.y, i64::from(-delta.signum())) {
                     return;
                 }
                 if shift {
@@ -5328,7 +5376,11 @@ extern "system" fn grid_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             unsafe {
                 if let Ok(menu) = CreatePopupMenu() {
                     let whole = with(|a| a.whole).unwrap_or_default();
-                    for (id, t) in cell_menu(whole) {
+                    let mut list = cell_menu(whole);
+                    if with(|a| a.pivot_here().is_some()) == Some(true) {
+                        list.extend(pivotui::CELL_MENU);
+                    }
+                    for (id, t) in list {
                         if id == 0 {
                             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
                         } else {

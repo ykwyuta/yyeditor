@@ -49,10 +49,11 @@ pub fn valid_name(name: &str) -> Result<(), String> {
     let Some(first) = chars.next() else {
         return Err("名前を入れてください。".into());
     };
-    if !(first.is_alphabetic() || matches!(first, '_' | '\\')) {
+    let digit = first.is_ascii_digit() || ('０'..='９').contains(&first);
+    if !(first == '\\' || first != '.' && !digit && yy_formula::is_name_char(first)) {
         return bad("文字か「_」で始めてください。");
     }
-    if !chars.all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '\\' | '?')) {
+    if !chars.all(|c| yy_formula::is_name_char(c) || matches!(c, '\\' | '?')) {
         return bad("空白と記号は使えません（「_」と「.」は使えます）。");
     }
     if name.encode_utf16().count() > 255 {

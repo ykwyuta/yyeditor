@@ -57,6 +57,7 @@ pub(super) struct Form {
     items: Vec<(String, Kind)>,
     buttons: Vec<String>,
     ok: String,
+    only_close: bool,
     /// 始めに選ぶ欄
     focus: Option<usize>,
 }
@@ -139,6 +140,7 @@ impl Form {
             items: Vec::new(),
             buttons: Vec::new(),
             ok: "OK".into(),
+            only_close: false,
             focus: None,
         }
     }
@@ -212,6 +214,12 @@ impl Form {
 
     pub(super) fn ok(&mut self, name: &str) {
         self.ok = name.to_owned();
+    }
+
+    /// 「OK」「キャンセル」の代わりに「閉じる」だけを出す。
+    pub(super) fn only_close(&mut self) {
+        self.ok("閉じる");
+        self.only_close = true;
     }
 
     pub(super) fn focus(&mut self, item: usize) {
@@ -330,6 +338,11 @@ impl Form {
             x += w + 4;
         }
         let style = WS_TABSTOP.0 | BS_DEFPUSHBUTTON as u32;
+        // 続けて変える画面には、取り消しがない（Esc で閉じる）
+        if self.only_close {
+            t.item(style, width - 61, y, 54, 14, IDOK_, CLASS_BUTTON, &self.ok);
+            return t;
+        }
         t.item(style, width - 119, y, 54, 14, IDOK_, CLASS_BUTTON, &self.ok);
         let style = WS_TABSTOP.0 | BS_PUSHBUTTON as u32;
         t.item(
