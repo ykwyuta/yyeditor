@@ -10,15 +10,17 @@ use yy_formula::Expr;
 use yy_numfmt::DateSystem;
 
 use super::objects::{self, MediaCache};
-use super::styles::Xfs;
+use super::styles::{Colors, Xfs};
 use super::xml::{Event, Xml, decode_x, unescape};
 use super::zip::{Zip, invalid};
 use super::{Loaded, Lost, Progress, cancelled, parts, sheet, styles};
 use crate::formula::{Formula, Name};
 use crate::geom::BaseFont;
 use crate::links::Link;
+use crate::rich::{MAX_RUNS, Rich};
 use crate::ruby::{Kind, Ruby};
 use crate::shape::Look;
+use crate::style::Style;
 use crate::tables::find_table;
 use crate::{Context, Sheet, Workbook};
 
@@ -111,25 +113,29 @@ fn resolve(dir: &str, target: &str) -> String {
 pub(super) struct Strings {
     text: String,
     ends: Vec<usize>,
-    /// 文字ごとの書式が付いた文字列か
-    rich: Vec<bool>,
+    /// 文字ごとの書式
+    rich: HashMap<usize, Arc<Rich>>,
     rubies: HashMap<usize, Arc<Ruby>>,
-    /// 持っているふりがなの大きさ（バイト）
+    /// 持っているふりがなと文字ごとの書式の大きさ（バイト）
     ruby_bytes: usize,
 }
 
 impl Strings {
-    pub(super) fn get(&self, i: usize) -> Option<(&str, bool)> {
+    pub(super) fn get(&self, i: usize) -> Option<&str> {
         let end = *self.ends.get(i)?;
         let start = if i == 0 { 0 } else { self.ends[i - 1] };
-        Some((&self.text[start..end], self.rich[i]))
+        Some(&self.text[start..end])
+    }
+
+    pub(super) fn rich(&self, i: usize) -> Option<&Arc<Rich>> {
+        self.rich.get(&i)
     }
 
     pub(super) fn ruby(&self, i: usize) -> Option<&Arc<Ruby>> {
         self.rubies.get(&i)
     }
 
-    fn push(&mut self, s: &str, rich: bool, ruby: Option<RubyXml>) -> io::Result<()> {
+    fn push(&mut self, s: &str, runs: Runs, ruby: Option<RubyXml>) -> io::Result<()> {
         let s = &*decode_x(s);
         self.text.push_str(s);
         if self.ruby_bytes < MAX_RUBY
@@ -138,8 +144,13 @@ impl Strings {
             self.ruby_bytes += s.len() + r.runs.iter().map(|r| 32 + r.2.len()).sum::<usize>();
             self.rubies.insert(self.ends.len(), Arc::new(r));
         }
+        if self.ruby_bytes < MAX_RUBY
+            && let Some(r) = Rich::new(s, runs)
+        {
+            self.ruby_bytes += s.len() + r.runs.len() * std::mem::size_of::<Style>();
+            self.rich.insert(self.ends.len(), Arc::new(r));
+        }
         self.ends.push(self.text.len());
-        self.rich.push(rich);
         if self.text.len() as u64 > MAX_STRINGS || self.ends.len() > MAX_STRING_COUNT {
             return Err(invalid("文字列が多すぎるため開けません"));
         }
@@ -163,15 +174,23 @@ impl RubyXml {
     }
 }
 
-/// `<si>`・`<is>` の中の文字と、文字ごとの書式があるか、ふりがな。
+/// 文字の書式の区切り（始まる位置（UTF-16 の数）と書式）。
+pub(super) type Runs = Vec<(u32, Option<Style>)>;
+
+/// `<si>`・`<is>` の中の文字と、文字ごとの書式、ふりがな。
 pub(super) fn rich_text<R: io::Read>(
     x: &mut Xml<R>,
     out: &mut String,
-) -> io::Result<(bool, Option<RubyXml>)> {
+    colors: &Colors,
+) -> io::Result<(Runs, Option<RubyXml>)> {
     let mut reads = RubyXml::default();
     let mut size = 0;
     out.clear();
-    let mut rich = false;
+    let mut runs = Runs::new();
+    // 書式（`<rPr>`）の中にいる深さ
+    let mut props = 0usize;
+    // 文字の長さ（UTF-16）と、そこまでのバイト数
+    let (mut units, mut seen) = (0u32, 0usize);
     let mut open = 1usize;
     let mut take = false;
     let mut ruby = 0usize;
@@ -198,14 +217,32 @@ pub(super) fn rich_text<R: io::Read>(
                             _ => Kind::Katakana,
                         };
                     }
-                    "rPr" => rich = true,
+                    "r" if ruby == 0 && runs.len() < MAX_RUNS => {
+                        units += decode_x(&out[seen..]).encode_utf16().count() as u32;
+                        seen = out.len();
+                        runs.push((units, None));
+                    }
+                    "rPr" => {
+                        props = open;
+                        if let Some(r) = runs.last_mut().filter(|r| r.0 == units) {
+                            r.1 = Some(Style::default());
+                        }
+                    }
                     "t" => take = true,
+                    _ if props > 0 => {
+                        if let Some((_, Some(s))) = runs.last_mut() {
+                            super::styles::font_item(s, &t, colors);
+                        }
+                    }
                     _ => {}
                 }
             }
             Event::End(_) => {
                 if ruby == open {
                     ruby = 0;
+                }
+                if props == open {
+                    props = 0;
                 }
                 take = false;
                 open -= 1;
@@ -230,7 +267,7 @@ pub(super) fn rich_text<R: io::Read>(
         }
     }
     let found = !reads.runs.is_empty() && reads.runs.len() <= MAX_READING;
-    Ok((rich, found.then_some(reads)))
+    Ok((runs, found.then_some(reads)))
 }
 
 /// 進み（圧縮した大きさで数える）。
@@ -250,7 +287,7 @@ impl Meter<'_> {
     }
 }
 
-fn strings(zip: &Zip, part: &str, m: &mut Meter<'_>) -> io::Result<Strings> {
+fn strings(zip: &Zip, part: &str, colors: &Colors, m: &mut Meter<'_>) -> io::Result<Strings> {
     let mut out = Strings::default();
     let Some(r) = zip.stream(part)? else {
         return Ok(out);
@@ -260,8 +297,8 @@ fn strings(zip: &Zip, part: &str, m: &mut Meter<'_>) -> io::Result<Strings> {
     loop {
         match x.next()? {
             Event::Start(t) if t.name == "si" => {
-                let (rich, ruby) = rich_text(&mut x, &mut buf)?;
-                out.push(&buf, rich, ruby)?;
+                let (runs, ruby) = rich_text(&mut x, &mut buf, colors)?;
+                out.push(&buf, runs, ruby)?;
                 if out.ends.len() % 4096 == 0 {
                     m.at(x.inner().consumed())?;
                 }
@@ -334,17 +371,18 @@ pub fn open(ctx: &Context, path: &Path, progress: Progress<'_>) -> io::Result<Lo
         Some(Some(b)) => (Look::read(&b)?, styles::keep_theme(&b)),
         _ => (Look::default(), None),
     };
-    let xfs = match part("styles").map(|p| zip.read(&p, MAX_PART)).transpose()? {
-        Some(Some(b)) => {
-            font = styles::normal_font(&b)?;
-            styles::read(&b, &look.theme)?
-        }
-        _ => Xfs::default(),
-    };
+    let style_part = part("styles").map(|p| zip.read(&p, MAX_PART)).transpose()?;
+    if let Some(Some(b)) = &style_part {
+        font = styles::normal_font(b)?;
+    }
     let font = Arc::new(BaseFont {
         theme: theme_xml.unwrap_or_default().into(),
         ..font.unwrap_or_default()
     });
+    let xfs = match &style_part {
+        Some(Some(b)) => styles::read(b, &look.theme, &font)?,
+        _ => Xfs::default(),
+    };
     // シートの部品
     let mut parts = Vec::new();
     for s in sheets {
@@ -401,7 +439,7 @@ pub fn open(ctx: &Context, path: &Path, progress: Progress<'_>) -> io::Result<Lo
     };
     meter.at(0)?;
     let strings = match &strings_part {
-        Some(p) => strings(&zip, p, &mut meter)?,
+        Some(p) => strings(&zip, p, &xfs.colors, &mut meter)?,
         None => Strings::default(),
     };
     // ほかのブックの値（式の中の番号は、ブックに書かれた順）
@@ -427,6 +465,7 @@ pub fn open(ctx: &Context, path: &Path, progress: Progress<'_>) -> io::Result<Lo
         },
         names: Arc::default(),
         links: Arc::new(books),
+        table_looks: Arc::new(xfs.tables.clone()),
         file: None,
     };
     let mut kept_parts = Vec::new();
@@ -445,6 +484,8 @@ pub fn open(ctx: &Context, path: &Path, progress: Progress<'_>) -> io::Result<Lo
     }
     add_names(&mut book, names, &map, &mut lost);
     let mut sheet_rels = Vec::new();
+    // 絞り込みの条件のあるテーブル（シート・範囲の行）
+    let mut filtered: Vec<Vec<(u64, u64)>> = vec![Vec::new(); kept_parts.len()];
     for (i, p) in kept_parts.iter().enumerate() {
         let rels = rels(&zip, p)?;
         for r in rels.iter().filter(|r| r.kind == "table" && !r.external) {
@@ -453,9 +494,12 @@ pub fn open(ctx: &Context, path: &Path, progress: Progress<'_>) -> io::Result<Lo
                 None => None,
             };
             match def {
-                Some(mut d) if find_table(&book, &d.table.name).is_none() => {
+                Some((mut d, on)) if find_table(&book, &d.table.name).is_none() => {
                     for f in d.info.iter_mut().filter_map(|c| c.formula.as_mut()) {
                         *f = Formula::from_expr(localize((*f.expr).clone(), &book.links));
+                    }
+                    if on {
+                        filtered[i].push((d.table.r0, d.table.r1));
                     }
                     Arc::make_mut(&mut book.sheets[i].tables).push(d);
                 }
@@ -482,6 +526,7 @@ pub fn open(ctx: &Context, path: &Path, progress: Progress<'_>) -> io::Result<Lo
                 used: &mut used,
                 lost: &mut lost,
                 font: &font,
+                filtered: std::mem::take(&mut filtered[i]),
             },
             r,
             &mut meter,

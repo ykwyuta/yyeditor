@@ -16,9 +16,10 @@ use yy_numfmt::DateSystem;
 
 use super::xml::{esc, escape};
 use super::zip::{EntryWriter, ZipWriter};
-use super::{Lost, MAX_COLS, MAX_ROWS, Progress, cancelled, draw, objects, parts, styles};
+use super::{Lost, MAX_COLS, MAX_ROWS, Progress, cancelled, cond, draw, objects, parts, styles};
 use crate::formula::{Formula, find_name};
-use crate::geom::Base;
+use crate::geom::{Base, BaseFont};
+use crate::rich::{Rich, Riches};
 use crate::ruby::{Kind, Rubies, Ruby};
 use crate::shape::{Media, Target};
 use crate::style::{Layer, Style};
@@ -112,6 +113,10 @@ struct Saver<'a> {
     strings: Strings,
     /// 書いているシートのふりがな
     rubies: Arc<Rubies>,
+    /// 書いているシートの番号と、文字ごとの書式
+    sheet: usize,
+    rich: Arc<Riches>,
+    font: Arc<BaseFont>,
     lost: Lost,
     dynamic: bool,
     done: u64,
@@ -124,13 +129,31 @@ struct Strings {
     index: HashMap<Arc<str>, u32>,
     /// ふりがなのある文字列
     rubies: HashMap<Arc<Ruby>, u32>,
+    /// 文字ごとの書式のある文字列（書いた形 → 番号）
+    rich: HashMap<String, u32>,
     xml: String,
     used: u64,
 }
 
 impl Strings {
     fn len(&self) -> usize {
-        self.index.len() + self.rubies.len()
+        self.index.len() + self.rubies.len() + self.rich.len()
+    }
+
+    /// 文字ごとの書式のある文字列（`<si>` の中身）の番号。
+    fn styled(&mut self, body: String) -> Option<u32> {
+        if let Some(i) = self.rich.get(&body) {
+            self.used += 1;
+            return Some(*i);
+        }
+        if self.len() >= MAX_SHARED_COUNT || self.xml.len() >= MAX_SHARED {
+            return None;
+        }
+        let i = self.len() as u32;
+        let _ = write!(self.xml, "<si>{body}</si>");
+        self.rich.insert(body, i);
+        self.used += 1;
+        Some(i)
     }
 
     fn id(&mut self, s: &Arc<str>, ruby: Option<&Arc<Ruby>>) -> Option<u32> {
@@ -159,6 +182,47 @@ impl Strings {
         self.used += 1;
         Some(i)
     }
+}
+
+/// 文字ごとの書式のある文字列の中身。`cell` はセルの書式。
+fn rich_element(r: &Rich, cell: &Style, base: &BaseFont) -> String {
+    let mut o = String::new();
+    // 始まる位置（UTF-16 の数）をバイトの位置にする
+    let mut at = Vec::with_capacity(r.runs.len() + 1);
+    let (mut unit, mut chars) = (0u32, r.text.char_indices().peekable());
+    for run in &r.runs {
+        while unit < run.0
+            && let Some((_, c)) = chars.next()
+        {
+            unit += c.len_utf16() as u32;
+        }
+        at.push(chars.peek().map_or(r.text.len(), |c| c.0));
+    }
+    at.push(r.text.len());
+    let first = at[0];
+    if first > 0 {
+        o.push_str("<r>");
+        text_element(&r.text[..first], &mut o);
+        o.push_str("</r>");
+    }
+    for (w, (_, style)) in at.windows(2).zip(&r.runs) {
+        if w[0] >= w[1] {
+            continue;
+        }
+        o.push_str("<r>");
+        if let Some(s) = style {
+            let mut full = cell.clone();
+            full.apply(s);
+            let _ = write!(
+                o,
+                "<rPr>{}</rPr>",
+                styles::font_xml(&full, base, true, "rFont")
+            );
+        }
+        text_element(&r.text[w[0]..w[1]], &mut o);
+        o.push_str("</r>");
+    }
+    o
 }
 
 /// `<rPh>`・`<phoneticPr>`。
@@ -226,12 +290,18 @@ fn save_to(
         styles: styles::Writer::new(font.clone()),
         strings: Strings::default(),
         rubies: Arc::default(),
+        sheet: 0,
+        rich: Arc::default(),
+        font: font.clone(),
         lost: Lost::default(),
         dynamic: false,
         done: 0,
         total: extents.iter().sum::<u64>().max(1),
         progress,
     };
+    for l in book.table_looks.iter() {
+        w.styles.table_look(l);
+    }
     if renamed {
         w.lost
             .add("シートの名前（Excel で使えない文字・長さを直しました）");
@@ -477,6 +547,10 @@ fn last_row(s: &Sheet) -> u64 {
     if let Some((r, _)) = s.row_heights.last_key_value() {
         n = n.max(r + 1);
     }
+    for (a, b) in s.hidden_rows.iter().chain(s.filtered_rows.iter()) {
+        // 下の端まで続く非表示は、行の既定として書く
+        n = n.max(if b < MAX_ROWS - 1 { b + 1 } else { a });
+    }
     for l in s.styles.layers() {
         // 下の端まで続く層は列の既定になるので、その上の行だけを書く
         n = n.max(if l.rect.bottom < MAX_ROWS - 1 {
@@ -486,6 +560,11 @@ fn last_row(s: &Sheet) -> u64 {
         });
     }
     n.min(MAX_ROWS)
+}
+
+/// 下の端まで続く非表示の行の始め。
+fn hidden_tail(s: &Sheet) -> Option<u64> {
+    s.hidden_rows.find(MAX_ROWS - 1).map(|r| r.0)
 }
 
 /// 計算の機能の印。これがないブックは、Excel が古い版のものと見て開いたときに計算し直す。
@@ -860,8 +939,14 @@ impl Saver<'_> {
     ) -> io::Result<()> {
         let s = &self.book.sheets[i];
         let mut bands = Bands::new(s, &mut self.styles);
-        let mut o =
-            format!("{HEAD}<worksheet xmlns=\"{MAIN}\" xmlns:r=\"{REL}\"><sheetViews><sheetView");
+        let mut o = format!("{HEAD}<worksheet xmlns=\"{MAIN}\" xmlns:r=\"{REL}\">");
+        if let Some(c) = s.tab {
+            let _ = write!(o, "<sheetPr><tabColor rgb=\"FF{c:06X}\"/></sheetPr>");
+        }
+        o.push_str("<sheetViews><sheetView");
+        if s.no_grid {
+            o.push_str(" showGridLines=\"0\"");
+        }
         if active {
             o.push_str(" tabSelected=\"1\"");
         }
@@ -903,12 +988,31 @@ impl Saver<'_> {
         if base.row_set {
             o.push_str(" customHeight=\"1\"");
         }
+        if hidden_tail(s).is_some() {
+            o.push_str(" zeroHeight=\"1\"");
+        }
         o.push_str("/>");
         columns(s, &bands.cols, &mut o);
         o.push_str("<sheetData>");
         out.write_all(o.as_bytes())?;
         self.rows(i, rows, &mut bands, out)?;
         let mut o = String::from("</sheetData>");
+        let merges: Vec<String> = s.merges.iter().filter_map(cond::range_name).collect();
+        if !merges.is_empty() {
+            let _ = write!(o, "<mergeCells count=\"{}\">", merges.len());
+            for m in &merges {
+                let _ = write!(o, "<mergeCell ref=\"{m}\"/>");
+            }
+            o.push_str("</mergeCells>");
+        }
+        let mut looks = std::mem::replace(&mut self.styles, styles::Writer::new(self.font.clone()));
+        let text = |f: &Formula| self.text(f, false).ok();
+        let conds = cond::write(&s.conds, i, &text, &mut |s| looks.dxf(s, &[None; 2]));
+        self.styles = looks;
+        if conds.lost {
+            self.lost.add("条件付き書式の一部");
+        }
+        o.push_str(&conds.main);
         o.push_str("<pageMargins left=\"0.7\" right=\"0.7\" top=\"0.75\" bottom=\"0.75\" header=\"0.3\" footer=\"0.3\"/>");
         if has_drawing(s) {
             o.push_str("<drawing r:id=\"rId1\"/>");
@@ -920,6 +1024,14 @@ impl Saver<'_> {
                 let _ = write!(o, "<tablePart r:id=\"rId{id}\"/>");
             }
             o.push_str("</tableParts>");
+        }
+        if !conds.modern.is_empty() {
+            let _ = write!(
+                o,
+                "<extLst><ext xmlns:x14=\"{}\" uri=\"{{78C0D931-6437-407d-A8EE-F0AAD7539E65}}\"><x14:conditionalFormattings>{}</x14:conditionalFormattings></ext></extLst>",
+                cond::X14,
+                conds.modern
+            );
         }
         o.push_str("</worksheet>");
         if s.view.rows.is_some() || !s.view.is_empty() {
@@ -941,7 +1053,11 @@ impl Saver<'_> {
     ) -> io::Result<()> {
         let s = &self.book.sheets[si];
         self.rubies = s.rubies.clone();
+        self.rich = s.rich.clone();
+        self.sheet = si;
         let row_pt = s.base().row_pt;
+        // 書かない行がすべて非表示になるときは、表示する行をすべて書く
+        let tail = hidden_tail(s).is_some();
         let step = block_rows(s.table.cols());
         // 結果のある列
         let mut result_cols: Vec<u32> = Vec::new();
@@ -976,8 +1092,11 @@ impl Saver<'_> {
                 }
                 let height = s.row_heights.get(&r).copied();
                 let over = blank > MAX_BLANK;
+                let away = s.row_hidden(r);
                 if cells.is_empty()
                     && height.is_none()
+                    && !away
+                    && !tail
                     && band.row.is_none()
                     && (band.segs.is_empty() || over)
                 {
@@ -1004,6 +1123,9 @@ impl Saver<'_> {
                         " ht=\"{}\" customHeight=\"1\"",
                         (h * row_pt * 100.0).round() / 100.0
                     );
+                }
+                if away {
+                    o.push_str(" hidden=\"1\"");
                 }
                 o.push('>');
                 let mut k = 0;
@@ -1275,6 +1397,17 @@ impl Saver<'_> {
                     return;
                 }
                 let ruby = self.rubies.get(&(r, c.col)).filter(|x| x.text == t);
+                if let Some(x) = self.rich.get(&(r, c.col)).filter(|x| x.text == t) {
+                    let cell = self.book.sheets[self.sheet].styles.at(r, c.col);
+                    let mut body = rich_element(x, &cell, &self.font);
+                    if let Some(r) = ruby {
+                        ruby_element(r, &mut body);
+                    }
+                    if let Some(i) = self.strings.styled(body) {
+                        let _ = write!(o, " t=\"s\"><v>{i}</v></c>");
+                        return;
+                    }
+                }
                 if let Some(i) = self.strings.id(&t, ruby) {
                     let _ = write!(o, " t=\"s\"><v>{i}</v></c>");
                 } else {
@@ -1308,7 +1441,7 @@ impl Saver<'_> {
 }
 
 /// 式がほかのシートを参照するか（Excel は共有式にしない）。
-fn has_sheet(e: &Expr) -> bool {
+pub(super) fn has_sheet(e: &Expr) -> bool {
     match e {
         Expr::Ref(r) => r.sheet.is_some(),
         Expr::Neg(x) | Expr::Plus(x) | Expr::Percent(x) | Expr::Paren(x) | Expr::At(x) => {
@@ -1342,22 +1475,27 @@ fn columns(s: &Sheet, styles: &[(u32, u32, u32)], o: &mut String) {
     for &c in widths.keys().filter(|&&c| c < MAX_COLS) {
         cuts.extend([c, c + 1]);
     }
+    for (a, b) in s.hidden_cols.iter() {
+        let max = u64::from(MAX_COLS);
+        cuts.extend([a.min(max) as u32, b.saturating_add(1).min(max) as u32]);
+    }
     cuts.sort_unstable();
     cuts.dedup();
-    let mut list: Vec<(u32, u32, Option<f32>, u32)> = Vec::new();
+    let mut list: Vec<(u32, u32, Option<f32>, u32, bool)> = Vec::new();
     for w in cuts.windows(2) {
         let (width, style) = (widths.get(&w[0]).copied(), style_in(styles, w[0]));
+        let away = s.col_hidden(w[0]);
         match list.last_mut() {
-            Some(l) if l.2 == width && l.3 == style => l.1 = w[1] - 1,
-            _ => list.push((w[0], w[1] - 1, width, style)),
+            Some(l) if l.2 == width && l.3 == style && l.4 == away => l.1 = w[1] - 1,
+            _ => list.push((w[0], w[1] - 1, width, style, away)),
         }
     }
-    list.retain(|l| l.2.is_some() || l.3 != 0);
+    list.retain(|l| l.2.is_some() || l.3 != 0 || l.4);
     if list.is_empty() {
         return;
     }
     o.push_str("<cols>");
-    for (a, b, w, st) in list {
+    for (a, b, w, st, away) in list {
         let _ = write!(
             o,
             "<col min=\"{}\" max=\"{}\" width=\"{}\"",
@@ -1367,6 +1505,9 @@ fn columns(s: &Sheet, styles: &[(u32, u32, u32)], o: &mut String) {
         );
         if st != 0 {
             let _ = write!(o, " style=\"{st}\"");
+        }
+        if away {
+            o.push_str(" hidden=\"1\"");
         }
         if w.is_some() {
             o.push_str(" customWidth=\"1\"");

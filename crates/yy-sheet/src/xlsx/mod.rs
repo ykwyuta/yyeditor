@@ -7,6 +7,7 @@
 //! yysheet にないもの（結合セル・条件付き書式・マクロなど）は読まない。何を読まなかったかは
 //! [`Loaded::lost`] で返すので、上書きの前に利用者に知らせる。
 
+pub(crate) mod cond;
 mod draw;
 mod objects;
 mod parts;
@@ -21,6 +22,7 @@ mod zip;
 mod tests;
 
 pub use read::open;
+pub use styles::Theme;
 pub use write::{Report, save};
 
 /// Excel の行・列の数。

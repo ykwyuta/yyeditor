@@ -382,6 +382,161 @@ fn ext12(book: &Workbook) -> Ext12 {
     }
 }
 
+/// 13 個目の追加の記録: 書式の残り・結合・非表示・文字ごとの書式・条件付き書式・テーブルの見た目。
+#[derive(Serialize, Deserialize, Default)]
+struct Ext13 {
+    /// （シートの番号, 層の番号, 残りの項目, 横の配置, 罫線）。横の配置と罫線は、前の版で読めない種類が
+    /// あるときだけ
+    layers: Vec<(u32, u32, LayerMore)>,
+    sheets: Vec<(u32, SheetMore)>,
+    /// ブックに書かれていたテーブルの見た目（`styles.xml` の形）
+    looks: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct LayerMore {
+    more: crate::style::More,
+    align: Option<crate::style::HAlign>,
+    border: Option<[Option<crate::style::Line>; 4]>,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct SheetMore {
+    merges: Vec<crate::style::Rect>,
+    hidden_rows: crate::ranges::Ranges,
+    filtered_rows: crate::ranges::Ranges,
+    hidden_cols: crate::ranges::Ranges,
+    rich: Vec<(u64, u32, crate::rich::RichDir)>,
+    no_grid: bool,
+    tab: Option<u32>,
+    /// 条件付き書式（`.xlsx` と同じ形の XML）
+    conds: String,
+}
+
+/// 前の版でも読める形にした層と、失われる分。
+fn plain_layer(l: &crate::style::Layer) -> (crate::style::Layer, Option<LayerMore>) {
+    use crate::style::{HAlign, LineStyle};
+    let mut out = l.clone();
+    let mut more = LayerMore {
+        more: l.style.more.clone(),
+        align: None,
+        border: None,
+    };
+    if let Some(a) = l.style.align
+        && !matches!(
+            a,
+            HAlign::General | HAlign::Left | HAlign::Center | HAlign::Right
+        )
+    {
+        more.align = Some(a);
+        out.style.align = Some(match a {
+            HAlign::Fill | HAlign::Justify => HAlign::Left,
+            _ => HAlign::Center,
+        });
+    }
+    for x in out.style.border.iter_mut().flatten() {
+        let old = match x.style {
+            LineStyle::Hair => LineStyle::Dotted,
+            LineStyle::DashDot | LineStyle::DashDotDot => LineStyle::Dashed,
+            LineStyle::MediumDashed
+            | LineStyle::MediumDashDot
+            | LineStyle::MediumDashDotDot
+            | LineStyle::SlantDashDot => LineStyle::Medium,
+            _ => continue,
+        };
+        x.style = old;
+        more.border = Some(l.style.border);
+    }
+    let empty = more.more.is_empty() && more.align.is_none() && more.border.is_none();
+    (out, (!empty).then_some(more))
+}
+
+fn ext13(book: &Workbook) -> Ext13 {
+    let mut out = Ext13::default();
+    for (i, s) in book.sheets.iter().enumerate() {
+        for (k, l) in s.styles.layers().iter().enumerate() {
+            if let Some(m) = plain_layer(l).1 {
+                out.layers.push((i as u32, k as u32, m));
+            }
+        }
+        let more = SheetMore {
+            merges: s.merges.to_vec(),
+            hidden_rows: s.hidden_rows.clone(),
+            filtered_rows: s.filtered_rows.clone(),
+            hidden_cols: s.hidden_cols.clone(),
+            rich: s.rich.iter().map(|(&(r, c), x)| (r, c, x.dir())).collect(),
+            no_grid: s.no_grid,
+            tab: s.tab,
+            conds: if s.conds.is_empty() {
+                String::new()
+            } else {
+                crate::xlsx::cond::to_text(&s.conds)
+            },
+        };
+        let empty = more.merges.is_empty()
+            && more.hidden_rows.is_empty()
+            && more.filtered_rows.is_empty()
+            && more.hidden_cols.is_empty()
+            && more.rich.is_empty()
+            && !more.no_grid
+            && more.tab.is_none()
+            && more.conds.is_empty();
+        if !empty {
+            out.sheets.push((i as u32, more));
+        }
+    }
+    if !book.table_looks.is_empty() {
+        out.looks = crate::xlsx::styles::looks_text(&book.table_looks);
+    }
+    out
+}
+
+/// 13 個目の記録をブックに入れる（壊れた値は使わない）。
+fn put13(book: &mut Workbook, ext: Ext13) {
+    for (i, k, m) in ext.layers {
+        let Some(s) = book.sheets.get_mut(i as usize) else {
+            continue;
+        };
+        if let Some(l) = s.styles.layers_mut().get_mut(k as usize) {
+            l.style.more = m.more;
+            if m.align.is_some() {
+                l.style.align = m.align;
+            }
+            if let Some(b) = m.border {
+                l.style.border = b;
+            }
+        }
+    }
+    for (i, m) in ext.sheets {
+        let Some(s) = book.sheets.get_mut(i as usize) else {
+            continue;
+        };
+        s.merges = Arc::new(
+            m.merges
+                .into_iter()
+                .filter(|r| r.top <= r.bottom && r.left <= r.right)
+                .collect(),
+        );
+        s.hidden_rows = m.hidden_rows;
+        s.filtered_rows = m.filtered_rows;
+        s.hidden_cols = m.hidden_cols;
+        s.rich = Arc::new(
+            m.rich
+                .into_iter()
+                .map(|(r, c, x)| ((r, c), Arc::new(x.rich())))
+                .collect(),
+        );
+        s.no_grid = m.no_grid;
+        s.tab = m.tab;
+        if !m.conds.is_empty() {
+            s.conds = Arc::new(crate::xlsx::cond::from_text(&m.conds).unwrap_or_default());
+        }
+    }
+    if !ext.looks.is_empty() {
+        book.table_looks = Arc::new(crate::xlsx::styles::looks_from(&ext.looks));
+    }
+}
+
 fn ext11(book: &Workbook) -> Ext11 {
     let mut out = Ext11::default();
     let mut index: HashMap<&crate::ruby::Ruby, u32> = HashMap::new();
@@ -869,7 +1024,10 @@ fn write_into(
             .iter()
             .enumerate()
             .filter(|(_, s)| !s.styles.is_empty())
-            .map(|(i, s)| (i as u32, s.styles.layers().to_vec()))
+            .map(|(i, s)| {
+                let layers = s.styles.layers().iter();
+                (i as u32, layers.map(|l| plain_layer(l).0).collect())
+            })
             .collect(),
     };
     bytes.extend(postcard::to_allocvec(&ext2).map_err(|e| invalid(&e.to_string()))?);
@@ -981,6 +1139,7 @@ fn write_into(
     bytes.extend(postcard::to_allocvec(&ext10(book)).map_err(|e| invalid(&e.to_string()))?);
     bytes.extend(postcard::to_allocvec(&ext11(book)).map_err(|e| invalid(&e.to_string()))?);
     bytes.extend(postcard::to_allocvec(&ext12(book)).map_err(|e| invalid(&e.to_string()))?);
+    bytes.extend(postcard::to_allocvec(&ext13(book)).map_err(|e| invalid(&e.to_string()))?);
     let dir_off = store.append(&bytes)?;
     let mut trailer = Vec::with_capacity(TRAILER as usize);
     trailer.extend_from_slice(&dir_off.to_le_bytes());
@@ -1011,6 +1170,7 @@ type Exts = (
     Ext10,
     Ext11,
     Ext12,
+    Ext13,
 );
 
 fn read_dir(store: &Store) -> io::Result<(Dir, Exts, u64)> {
@@ -1055,11 +1215,12 @@ fn read_dir(store: &Store) -> io::Result<(Dir, Exts, u64)> {
         let (ext9, rest): (Ext9, &[u8]) = postcard::take_from_bytes(rest).unwrap_or_default();
         let (ext10, rest): (Ext10, &[u8]) = postcard::take_from_bytes(rest).unwrap_or_default();
         let (ext11, rest): (Ext11, &[u8]) = postcard::take_from_bytes(rest).unwrap_or_default();
-        let (ext12, _): (Ext12, &[u8]) = postcard::take_from_bytes(rest).unwrap_or_default();
+        let (ext12, rest): (Ext12, &[u8]) = postcard::take_from_bytes(rest).unwrap_or_default();
+        let (ext13, _): (Ext13, &[u8]) = postcard::take_from_bytes(rest).unwrap_or_default();
         Some((
             d,
             (
-                ext, ext2, ext3, ext4, ext5, ext6, ext7, ext8, ext9, ext10, ext11, ext12,
+                ext, ext2, ext3, ext4, ext5, ext6, ext7, ext8, ext9, ext10, ext11, ext12, ext13,
             ),
             off,
         ))
@@ -1100,8 +1261,11 @@ fn read_dir(store: &Store) -> io::Result<(Dir, Exts, u64)> {
 /// 開く。
 pub fn open(ctx: Arc<Context>, path: &Path) -> io::Result<Document> {
     let store = Store::open(path)?;
-    let (dir, (ext, ext2, ext3, ext4, ext5, ext6, ext7, ext8, ext9, ext10, ext11, ext12), dir_off) =
-        read_dir(&store)?;
+    let (
+        dir,
+        (ext, ext2, ext3, ext4, ext5, ext6, ext7, ext8, ext9, ext10, ext11, ext12, ext13),
+        dir_off,
+    ) = read_dir(&store)?;
     let chunks: Vec<Arc<Chunk>> = dir
         .chunks
         .iter()
@@ -1351,8 +1515,10 @@ pub fn open(ctx: Arc<Context>, path: &Path) -> io::Result<Document> {
         } else {
             DateSystem::D1900
         },
+        table_looks: Arc::default(),
     };
     let mut book = book;
+    put13(&mut book, ext13);
     crate::formula::recalc(&mut book, &ctx);
     let mut doc = Document::with_book(ctx, book);
     doc.file = Some(store);
@@ -1400,6 +1566,7 @@ mod tests {
             date_system: DateSystem::D1900,
             names: Default::default(),
             links: Default::default(),
+            table_looks: Default::default(),
             file: None,
         }
     }

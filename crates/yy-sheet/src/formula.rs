@@ -378,6 +378,12 @@ pub fn adjust_refs(book: &mut Workbook, sheet: usize, edit: Edit) {
                 .iter_mut()
                 .for_each(|sh| fix(&mut sh.formula));
         }
+        if !s.conds.is_empty() {
+            Arc::make_mut(&mut s.conds)
+                .iter_mut()
+                .flat_map(|r| r.formulas_mut())
+                .for_each(fix);
+        }
         if !s.tables.is_empty() {
             Arc::make_mut(&mut s.tables)
                 .iter_mut()
@@ -447,19 +453,26 @@ type Spills = BTreeMap<(u64, u32), (u64, u32)>;
 struct BookGrid<'a> {
     book: &'a Workbook,
     ctx: &'a Context,
-    results: &'a [BTreeMap<(u32, u64), Value>],
-    /// シートごとの（列, 行）→ 式の番号
-    formulas: &'a [BTreeMap<(u32, u64), usize>],
-    /// シートごとの共有式の結果（`formulas.shared` と同じ並び）
-    shared: &'a [Vec<Option<crate::Column>>],
-    /// シートごとのスピルした大きさ
-    spills: &'a [Spills],
+    /// 計算の途中の結果（計算し終えたブックを読むだけなら `None`）
+    work: Option<Work<'a>>,
     /// シートごとの隠れた行
     hidden: &'a [std::cell::OnceCell<Hidden>],
     /// 計算して初めて分かった、読んだ範囲
     reads: std::cell::RefCell<Vec<(usize, yy_formula::Area)>>,
     /// 覚え書き（1 つの式・共有式を計算する間だけ）: シートの使っている範囲・最後に使った索引
     memo: std::cell::RefCell<GridMemo>,
+}
+
+/// 計算の途中の結果（どれもシートごと）。
+#[derive(Clone, Copy)]
+struct Work<'a> {
+    results: &'a [BTreeMap<(u32, u64), Value>],
+    /// （列, 行）→ 式の番号
+    formulas: &'a [BTreeMap<(u32, u64), usize>],
+    /// 共有式の結果（`formulas.shared` と同じ並び）
+    shared: &'a [Vec<Option<crate::Column>>],
+    /// スピルした大きさ
+    spills: &'a [Spills],
 }
 
 /// 索引の範囲（シート・列・行）。
@@ -508,7 +521,45 @@ impl Hidden {
     }
 }
 
-impl BookGrid<'_> {
+impl<'a> BookGrid<'a> {
+    /// 計算し終えたブックを読む。
+    fn still(
+        book: &'a Workbook,
+        ctx: &'a Context,
+        hidden: &'a [std::cell::OnceCell<Hidden>],
+    ) -> BookGrid<'a> {
+        BookGrid {
+            book,
+            ctx,
+            work: None,
+            hidden,
+            reads: Default::default(),
+            memo: Default::default(),
+        }
+    }
+
+    fn results(&self, sheet: usize) -> &'a BTreeMap<(u32, u64), Value> {
+        match self.work {
+            Some(w) => &w.results[sheet],
+            None => &self.book.sheets[sheet].formulas.results,
+        }
+    }
+
+    fn spills(&self, sheet: usize) -> &'a Spills {
+        match self.work {
+            Some(w) => &w.spills[sheet],
+            None => &self.book.sheets[sheet].formulas.spills,
+        }
+    }
+
+    /// 共有式の結果の列。
+    fn shared(&self, sheet: usize, i: usize) -> Option<&'a crate::Column> {
+        match self.work {
+            Some(w) => w.shared[sheet][i].as_ref(),
+            None => self.book.sheets[sheet].formulas.shared[i].results.as_ref(),
+        }
+    }
+
     /// ほかのブックのシート（番号は、このブックのシートの後ろに続く）。
     fn link(&self, sheet: usize) -> Option<&crate::links::LinkSheet> {
         crate::links::sheet(&self.book.links, sheet.checked_sub(self.book.sheets.len())?)
@@ -518,7 +569,7 @@ impl BookGrid<'_> {
     fn shared_value(&self, sheet: usize, row: u64, col: u32) -> Option<Value> {
         let list = &self.book.sheets[sheet].formulas.shared;
         let i = list.iter().position(|s| s.contains(row, col))?;
-        Some(match &self.shared[sheet][i] {
+        Some(match self.shared(sheet, i) {
             Some(c) => c
                 .get(self.ctx, row - list[i].r0)
                 .unwrap_or(Value::Error(CellError::Ref)),
@@ -535,7 +586,8 @@ impl BookGrid<'_> {
         f: &mut dyn FnMut(u64, Cell<'_>),
     ) {
         let s = &self.book.sheets[sheet];
-        let res: HashMap<u64, &Value> = self.results[sheet]
+        let res: HashMap<u64, &Value> = self
+            .results(sheet)
             .range((col, rows.start)..(col, rows.end))
             .map(|(&(_, r), v)| (r, v))
             .collect();
@@ -724,7 +776,7 @@ impl Grid for BookGrid<'_> {
             return None;
         }
         // 1 つの値の配列の式も `A1#` で参照できる
-        self.spills[sheet].get(&(row, col)).copied().or_else(|| {
+        self.spills(sheet).get(&(row, col)).copied().or_else(|| {
             let f = self.book.sheets[sheet].formulas.cells.get(&(row, col))?;
             yy_formula::needs_array(&f.expr, &|_| None).then_some((1, 1))
         })
@@ -735,6 +787,18 @@ impl Grid for BookGrid<'_> {
             && self.hidden[sheet]
                 .get_or_init(|| Hidden::new(&self.book.sheets[sheet]))
                 .contains(row)
+            || self
+                .book
+                .sheets
+                .get(sheet)
+                .is_some_and(|s| s.filtered_rows.contains(row))
+    }
+
+    fn is_put_away(&self, sheet: usize, row: u64) -> bool {
+        self.book
+            .sheets
+            .get(sheet)
+            .is_some_and(|s| s.hidden_rows.contains(row))
     }
 
     fn cobol_move(&self, src: (usize, yy_formula::Area), dst: (usize, yy_formula::Area)) -> Val {
@@ -754,14 +818,10 @@ impl Grid for BookGrid<'_> {
             return false;
         }
         (a.c0..=a.c1).all(|c| {
-            self.formulas[sheet]
-                .range((c, a.r0)..=(c, a.r1))
-                .next()
-                .is_none()
-                && self.results[sheet]
-                    .range((c, a.r0)..=(c, a.r1))
-                    .next()
-                    .is_none()
+            let at = (c, a.r0)..=(c, a.r1);
+            self.work
+                .is_none_or(|w| w.formulas[sheet].range(at.clone()).next().is_none())
+                && self.results(sheet).range(at).next().is_none()
         })
     }
 
@@ -834,7 +894,7 @@ impl Grid for BookGrid<'_> {
         if let Some(s) = self.link(sheet) {
             return s.cells.get(&(col, row)).map(to_val).unwrap_or_default();
         }
-        if let Some(v) = self.results[sheet].get(&(col, row)) {
+        if let Some(v) = self.results(sheet).get(&(col, row)) {
             return to_val(v);
         }
         if let Some(v) = self.shared_value(sheet, row, col) {
@@ -852,7 +912,7 @@ impl Grid for BookGrid<'_> {
         }
         let s = &self.book.sheets[sheet];
         let (mut rows, mut cols) = s.source_extent();
-        for &(c, r) in self.results[sheet].keys() {
+        for &(c, r) in self.results(sheet).keys() {
             rows = rows.max(r + 1);
             cols = cols.max(c + 1);
         }
@@ -891,7 +951,7 @@ impl Grid for BookGrid<'_> {
             if row < lo {
                 self.scan_plain(sheet, col, row..lo, f);
             }
-            match &self.shared[sheet][i] {
+            match self.shared(sheet, i) {
                 Some(c) => {
                     let base = s.r0;
                     if c.for_each(self.ctx, lo - base..hi - base, |r, v| {
@@ -915,6 +975,71 @@ impl Grid for BookGrid<'_> {
         if row < rows.end {
             self.scan_plain(sheet, col, row..rows.end, f);
         }
+    }
+}
+
+/// 計算し終えたブックで、式を計算する（条件付き書式）。
+pub(crate) struct Evaluator<'a> {
+    book: &'a Workbook,
+    ctx: &'a Context,
+    hidden: Vec<std::cell::OnceCell<Hidden>>,
+    cache: yy_formula::Cache,
+    now: Option<yy_numfmt::DateTime>,
+}
+
+impl<'a> Evaluator<'a> {
+    pub(crate) fn new(book: &'a Workbook, ctx: &'a Context) -> Evaluator<'a> {
+        Evaluator {
+            book,
+            ctx,
+            hidden: book.sheets.iter().map(|_| Default::default()).collect(),
+            cache: Default::default(),
+            now: ctx.now(),
+        }
+    }
+
+    /// `(row, col)` のセルにある式としての値（配列なら先頭の値）。
+    pub(crate) fn eval(&self, sheet: usize, (row, col): (u64, u32), e: &Expr) -> Val {
+        let grid = BookGrid::still(self.book, self.ctx, &self.hidden);
+        let v = yy_formula::eval(
+            e,
+            &yy_formula::Context {
+                grid: &grid,
+                sheet,
+                sys: self.book.date_system,
+                cache: Some(&self.cache),
+                offset: 0,
+                row,
+                col,
+                now: self.now,
+                scope: None,
+                depth: 0,
+            },
+        );
+        match v {
+            Val::Array(a) => a.data.first().cloned().unwrap_or_default(),
+            v => v,
+        }
+    }
+
+    pub(crate) fn get(&self, sheet: usize, row: u64, col: u32) -> Val {
+        BookGrid::still(self.book, self.ctx, &self.hidden).get(sheet, row, col)
+    }
+
+    /// 使っている範囲（行数・列数）。
+    pub(crate) fn used(&self, sheet: usize) -> (u64, u32) {
+        BookGrid::still(self.book, self.ctx, &self.hidden).used(sheet)
+    }
+
+    /// 1 列の値を行の順に渡す。
+    pub(crate) fn scan(
+        &self,
+        sheet: usize,
+        col: u32,
+        rows: Range<u64>,
+        f: &mut dyn FnMut(u64, Cell<'_>),
+    ) {
+        BookGrid::still(self.book, self.ctx, &self.hidden).scan(sheet, col, rows, f);
     }
 }
 
@@ -1591,10 +1716,12 @@ fn recalc_once(book: &mut Workbook, ctx: &Context) -> bool {
                 let grid = BookGrid {
                     book,
                     ctx,
-                    results: &results,
-                    formulas: &index,
-                    shared: &shared_res,
-                    spills: &spills,
+                    work: Some(Work {
+                        results: &results,
+                        formulas: &index,
+                        shared: &shared_res,
+                        spills: &spills,
+                    }),
                     hidden: &hidden,
                     reads: Default::default(),
                     memo: Default::default(),
@@ -1647,10 +1774,12 @@ fn recalc_once(book: &mut Workbook, ctx: &Context) -> bool {
             let grid = BookGrid {
                 book,
                 ctx,
-                results: &results,
-                formulas: &index,
-                shared: &shared_res,
-                spills: &spills,
+                work: Some(Work {
+                    results: &results,
+                    formulas: &index,
+                    shared: &shared_res,
+                    spills: &spills,
+                }),
                 hidden: &hidden,
                 reads: Default::default(),
                 memo: Default::default(),
@@ -1745,10 +1874,12 @@ fn recalc_once(book: &mut Workbook, ctx: &Context) -> bool {
             let grid = BookGrid {
                 book,
                 ctx,
-                results: &results,
-                formulas: &index,
-                shared: &shared_res,
-                spills: &spills,
+                work: Some(Work {
+                    results: &results,
+                    formulas: &index,
+                    shared: &shared_res,
+                    spills: &spills,
+                }),
                 hidden: &hidden,
                 reads: Default::default(),
                 memo: Default::default(),
@@ -1803,10 +1934,12 @@ fn recalc_once(book: &mut Workbook, ctx: &Context) -> bool {
                 let grid = BookGrid {
                     book,
                     ctx,
-                    results: &results,
-                    formulas: &index,
-                    shared: &shared_res,
-                    spills: &spills,
+                    work: Some(Work {
+                        results: &results,
+                        formulas: &index,
+                        shared: &shared_res,
+                        spills: &spills,
+                    }),
                     hidden: &hidden,
                     reads: Default::default(),
                     memo: Default::default(),

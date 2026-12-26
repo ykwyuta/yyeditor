@@ -35,10 +35,12 @@ fn attr_text(s: &str) -> String {
 }
 
 /// テーブルを読む（形が正しくなければ `None`）。
-pub(super) fn table(b: &[u8], lost: &mut Lost) -> io::Result<Option<TableDef>> {
+/// テーブル。絞り込みの条件があれば、2 つ目が `true`。
+pub(super) fn table(b: &[u8], lost: &mut Lost) -> io::Result<Option<(TableDef, bool)>> {
     let mut x = Xml::new(b);
     let mut def: Option<TableDef> = None;
     let mut width = 0;
+    let mut filtered = false;
     loop {
         match x.next()? {
             Event::Start(t) => match (t.name, &mut def) {
@@ -72,7 +74,8 @@ pub(super) fn table(b: &[u8], lost: &mut Lost) -> io::Result<Option<TableDef>> {
                 ("autoFilter", Some(d)) => d.filter = true,
                 ("filterColumn", Some(_)) => {
                     if !t.flag("hiddenButton").unwrap_or(false) {
-                        lost.add("テーブルの絞り込みの条件");
+                        lost.add("テーブルの絞り込みの条件（隠れた行は隠れたままです）");
+                        filtered = true;
                     }
                 }
                 ("tableColumn", Some(d)) => {
@@ -113,7 +116,9 @@ pub(super) fn table(b: &[u8], lost: &mut Lost) -> io::Result<Option<TableDef>> {
             _ => {}
         }
     }
-    Ok(def.filter(|d| d.table.columns.len() == width))
+    Ok(def
+        .filter(|d| d.table.columns.len() == width)
+        .map(|d| (d, filtered)))
 }
 
 /// 書くときに分かっている、列ごとの集計行の中身（文字列か、式）。

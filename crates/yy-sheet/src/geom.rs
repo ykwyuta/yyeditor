@@ -32,6 +32,8 @@ pub struct BaseFont {
     pub minor: bool,
     /// ブックのテーマの XML（色・書体・線の太さ。空なら既定）
     pub theme: Arc<str>,
+    /// 標準の縦の配置
+    pub valign: crate::style::VAlign,
 }
 
 impl Default for BaseFont {
@@ -44,6 +46,7 @@ impl Default for BaseFont {
             charset: Some(128),
             minor: false,
             theme: "".into(),
+            valign: crate::style::VAlign::Center,
         }
     }
 }
@@ -151,6 +154,9 @@ impl Sheet {
     }
 
     pub(crate) fn col_emu(&self, c: u32) -> f64 {
+        if self.col_hidden(c) {
+            return 0.0;
+        }
         let (digit, col) = match &self.base {
             Some(b) => (b.digit, b.col),
             None => (8.0, 8.38),
@@ -164,7 +170,18 @@ impl Sheet {
     }
 
     pub(crate) fn row_emu(&self, r: u64) -> f64 {
-        (f64::from(self.row_lines(r)) * self.row_unit()).max(1.0)
+        let lines = f64::from(self.row_lines(r));
+        if lines == 0.0 {
+            return 0.0;
+        }
+        (lines * self.row_unit()).max(1.0)
+    }
+
+    /// `r` 行から続く非表示の行の最後。
+    fn hidden_until(&self, r: u64) -> Option<u64> {
+        let a = self.hidden_rows.find(r).map(|x| x.1);
+        let b = self.filtered_rows.find(r).map(|x| x.1);
+        a.max(b)
     }
 
     /// 角の位置（シートの左上から）。
@@ -176,10 +193,23 @@ impl Sheet {
         let extra: f64 = self
             .row_heights
             .range(..c.row)
+            .filter(|(r, _)| !self.row_hidden(**r))
             .map(|(_, l)| (f64::from(*l) - 1.0) * unit)
             .sum();
-        let y = c.row as f64 * unit + extra + f64::from(c.y.min(1.0)) * self.row_emu(c.row);
+        let away = self.rows_away(0, c.row);
+        let y =
+            (c.row - away) as f64 * unit + extra + f64::from(c.y.min(1.0)) * self.row_emu(c.row);
         (x, y)
+    }
+
+    /// `a` 以上 `b` 未満の非表示の行の数。
+    pub fn rows_away(&self, a: u64, b: u64) -> u64 {
+        if self.filtered_rows.is_empty() {
+            return self.hidden_rows.count(a, b);
+        }
+        let mut all = self.hidden_rows.clone();
+        self.filtered_rows.iter().for_each(|(a, b)| all.add(a, b));
+        all.count(a, b)
     }
 
     /// 図の位置と大きさ。
@@ -201,30 +231,49 @@ impl Sheet {
         let mut r = from.row.min(MAX_ROWS - 1);
         let mut y = f64::from(from.y.min(1.0)) * self.row_emu(r) + ok(h);
         let unit = self.row_unit();
-        for (&k, _) in self.row_heights.range(r..MAX_ROWS) {
-            let gap = (k - r) as f64 * unit;
+        while r + 1 < MAX_ROWS {
+            if let Some(end) = self.hidden_until(r) {
+                r = (end + 1).min(MAX_ROWS - 1);
+                continue;
+            }
+            if self.row_heights.contains_key(&r) {
+                let own = self.row_emu(r);
+                if y < own {
+                    break;
+                }
+                y -= own;
+                r += 1;
+                continue;
+            }
+            // 既定の高さの行が続くところはまとめて進む
+            let tall = self.row_heights.range(r..).next().map(|(k, _)| *k);
+            let next = [&self.hidden_rows, &self.filtered_rows]
+                .into_iter()
+                .filter_map(|l| l.next(r))
+                .chain(tall)
+                .fold(MAX_ROWS - 1, u64::min);
+            let gap = (next - r) as f64 * unit;
             if y < gap {
+                let n = (y / unit).floor();
+                y -= n * unit;
+                r += n as u64;
                 break;
             }
             y -= gap;
-            r = k;
-            let own = self.row_emu(k);
-            if y < own || k + 1 >= MAX_ROWS {
-                break;
+            r = next;
+        }
+        let part = |d: f64, all: f64| {
+            if all > 0.0 {
+                (d / all).clamp(0.0, 1.0) as f32
+            } else {
+                0.0
             }
-            y -= own;
-            r = k + 1;
-        }
-        if !self.row_heights.contains_key(&r) {
-            let n = ((y / unit).floor() as u64).min(MAX_ROWS - 1 - r);
-            y -= n as f64 * unit;
-            r += n;
-        }
+        };
         Corner {
             row: r,
             col: c,
-            x: (x / self.col_emu(c)).clamp(0.0, 1.0) as f32,
-            y: (y / self.row_emu(r)).clamp(0.0, 1.0) as f32,
+            x: part(x, self.col_emu(c)),
+            y: part(y, self.row_emu(r)),
         }
     }
 
@@ -232,7 +281,7 @@ impl Sheet {
     pub(crate) fn corner(&self, row: u64, col: u32, dx: f64, dy: f64) -> Corner {
         let (row, col) = (row.min(MAX_ROWS - 1), col.min(MAX_COLS - 1));
         let part = |d: f64, all: f64| {
-            if d.is_finite() {
+            if d.is_finite() && all > 0.0 {
                 (d / all).clamp(0.0, PART_MAX) as f32
             } else {
                 0.0

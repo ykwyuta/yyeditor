@@ -187,7 +187,13 @@ fn reads_every_value_type() {
     assert_eq!(v(0, 6), Value::Empty);
     assert_eq!(v(2, 1), "a\r<b>".into());
     assert_eq!((v(3, 0), v(3, 1)), (7.0.into(), 8.0.into()));
-    assert!(l.lost[0].contains("文字ごとの書式"), "{:?}", l.lost);
+    assert!(l.lost.is_empty(), "{:?}", l.lost);
+    let rich = &l.book.sheets[0].rich[&(0, 4)];
+    assert_eq!(&*rich.text, "赤 青");
+    assert_eq!(rich.runs[1].0, 1);
+    assert_eq!(rich.runs[1].1.as_ref().unwrap().bold, Some(true));
+    // 書式のない区切りは持たない
+    assert!(!l.book.sheets[0].rich.contains_key(&(2, 1)));
 }
 
 #[test]
@@ -410,11 +416,12 @@ fn styles_become_ranges() {
             (a.bold, a.italic, a.color),
             (Some(true), None, Some(0xFF0000))
         );
-        assert_eq!(s.styles.at(99, 2).fill, Some(0xA2B8E2));
+        assert_eq!(s.styles.at(99, 2).fill, Some(0xA2B8E1));
         assert_eq!(s.styles.at(100, 2).fill, None);
         assert!(s.styles.at(3, 3).is_empty());
         let e = s.styles.at(150, 5);
         assert_eq!(e.align, Some(HAlign::Center));
+        assert_eq!(e.more.wrap, Some(true));
         assert_eq!(e.border[TOP].unwrap().style, LineStyle::Thin);
         assert_eq!(
             e.border[crate::style::BOTTOM].unwrap(),
@@ -426,14 +433,14 @@ fn styles_become_ranges() {
         // 列の書式の中の、書式のないセル
         assert!(s.styles.at(5, 4).is_empty());
         assert_eq!(s.styles.at(5, 5).align, Some(HAlign::Center));
-        assert_eq!(s.styles.at(199, 9999).fill, Some(0xA2B8E2));
+        assert_eq!(s.styles.at(199, 9999).fill, Some(0xA2B8E1));
         assert_eq!(s.styles.at(199, 4).align, None);
         assert_eq!(s.row_heights.get(&199), Some(&2.0));
         assert_eq!(s.col_widths.get(&5), Some(&(12.5 - 5.0 / 8.0)));
         assert!(s.styles.layers().len() <= 6, "{:?}", s.styles.layers());
     };
     check(&l.book);
-    assert!(l.lost.iter().any(|x| x.contains("文字の配置")));
+    assert!(l.lost.is_empty(), "{:?}", l.lost);
     let (l, lost) = round(&ctx, &l.book);
     assert!(lost.is_empty(), "{lost:?}");
     check(&l.book);
@@ -456,15 +463,105 @@ fn reports_what_is_not_read() {
     let all = l.lost.join("\n");
     for w in [
         "マクロ",
-        "非表示の行",
         "オートフィルター",
-        "結合セル（左上のセルだけに値が残ります）（2 か所）",
-        "条件付き書式",
+        "条件付き書式の一部",
         "入力規則",
         "ハイパーリンク",
     ] {
         assert!(all.contains(w), "{w}: {all}");
     }
+    let s = &l.book.sheets[1];
+    assert_eq!(s.merges.len(), 2);
+    assert!(s.row_hidden(0) && !s.row_hidden(1));
+}
+
+/// 書式・結合・非表示・条件付き書式が、`.xlsx` と `.yys` の往復で変わらない。
+#[test]
+fn keeps_every_format() {
+    let styles = format!(
+        "<styleSheet {NS}><fonts><font><sz val=\"11\"/><color theme=\"1\"/><name val=\"A\"/></font>\
+         <font><strike/><u val=\"doubleAccounting\"/><vertAlign val=\"subscript\"/><sz val=\"14.5\"/><color theme=\"1\"/><name val=\"メイリオ\"/></font></fonts>\
+         <fills><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill>\
+         <fill><patternFill patternType=\"darkGrid\"><fgColor rgb=\"FF112233\"/><bgColor rgb=\"FF445566\"/></patternFill></fill>\
+         <fill><gradientFill degree=\"45\"><stop position=\"0\"><color rgb=\"FFFFFFFF\"/></stop><stop position=\"1\"><color rgb=\"FF0000FF\"/></stop></gradientFill></fill>\
+         <fill><gradientFill type=\"path\" left=\"0.5\" right=\"0.5\" top=\"0.25\" bottom=\"0.25\"><stop position=\"0\"><color rgb=\"FFFF0000\"/></stop><stop position=\"1\"><color rgb=\"FF00FF00\"/></stop></gradientFill></fill></fills>\
+         <borders><border/><border diagonalUp=\"1\"><left style=\"hair\"/><right style=\"slantDashDot\"><color rgb=\"FF010203\"/></right><top style=\"mediumDashDotDot\"/><bottom style=\"dashDot\"/><diagonal style=\"medium\"><color rgb=\"FF00FF00\"/></diagonal></border></borders>\
+         <cellStyleXfs><xf fontId=\"0\"><alignment vertical=\"center\"/></xf></cellStyleXfs>\
+         <cellXfs><xf><alignment vertical=\"center\"/></xf><xf fontId=\"1\" fillId=\"2\"><alignment vertical=\"top\" horizontal=\"distributed\" indent=\"2\" textRotation=\"255\"/></xf>\
+         <xf fillId=\"3\" borderId=\"1\"/><xf fillId=\"4\"><alignment horizontal=\"centerContinuous\" vertical=\"center\" shrinkToFit=\"1\"/><protection locked=\"0\" hidden=\"1\"/></xf></cellXfs>\
+         <cellStyles><cellStyle xfId=\"0\" builtinId=\"0\"/></cellStyles>\
+         <dxfs><dxf><font><b/><color rgb=\"FF9C0006\"/></font><fill><patternFill><bgColor rgb=\"FFFFC7CE\"/></patternFill></fill></dxf><dxf><border><horizontal style=\"thin\"/></border></dxf></dxfs>\
+         <tableStyles count=\"1\"><tableStyle name=\"自分\" count=\"2\"><tableStyleElement type=\"wholeTable\" dxfId=\"1\"/><tableStyleElement type=\"firstRowStripe\" size=\"2\" dxfId=\"0\"/></tableStyle></tableStyles></styleSheet>"
+    );
+    let mut b = Book::new("");
+    b.sheet(
+        "書式",
+        "<sheetPr><tabColor rgb=\"FFABCDEF\"/></sheetPr><sheetViews><sheetView showGridLines=\"0\"/></sheetViews>\
+         <cols><col min=\"3\" max=\"4\" width=\"9\" hidden=\"1\" customWidth=\"1\"/></cols>\
+         <sheetData><row r=\"1\"><c r=\"A1\" s=\"1\" t=\"inlineStr\"><is><r><rPr><b/><sz val=\"14.5\"/><rFont val=\"メイリオ\"/></rPr><t>太字</t></r><r><t>ふつう</t></r></is></c><c r=\"B1\" s=\"2\"/><c r=\"C1\" s=\"3\"/></row>\
+         <row r=\"3\" hidden=\"1\"/><row r=\"4\" hidden=\"1\"/><row r=\"9\" hidden=\"1\"/></sheetData><autoFilter ref=\"A7:B9\"/>\
+         <mergeCells><mergeCell ref=\"A6:B7\"/><mergeCell ref=\"B7:C8\"/></mergeCells>\
+         <conditionalFormatting sqref=\"A1:A9 C2\"><cfRule type=\"expression\" dxfId=\"0\" priority=\"2\"><formula>A1&gt;1</formula></cfRule><cfRule type=\"duplicateValues\" dxfId=\"0\" priority=\"1\" stopIfTrue=\"1\"/></conditionalFormatting>",
+    );
+    b.linked("styles", "styles.xml", &styles);
+    let (ctx, l) = b.open();
+    let first = l.book.clone();
+    let check = |b: &Workbook, what: &str| {
+        let s = &b.sheets[1];
+        let old = &first.sheets[1];
+        for c in 0..3 {
+            assert_eq!(s.styles.at(0, c), old.styles.at(0, c), "{what} {c}");
+        }
+        assert_eq!(s.merges, old.merges, "{what}");
+        assert_eq!(s.hidden_cols, old.hidden_cols, "{what}");
+        assert_eq!(s.col_widths, old.col_widths, "{what}");
+        assert_eq!(s.rich, old.rich, "{what}");
+        assert_eq!((s.no_grid, s.tab), (true, Some(0xABCDEF)), "{what}");
+        let conds = |s: &crate::Sheet| format!("{:?}", s.conds);
+        assert_eq!(conds(s), conds(old), "{what}");
+        assert_eq!(b.table_looks, first.table_looks, "{what}");
+        assert!(
+            (0..12).all(|r| s.row_hidden(r) == old.row_hidden(r)),
+            "{what}"
+        );
+    };
+    let s = &l.book.sheets[1];
+    let a = s.styles.at(0, 0);
+    assert_eq!(a.align, Some(HAlign::Distributed));
+    assert_eq!(a.more.size, Some(14.5));
+    assert_eq!(a.more.font.as_deref(), Some("メイリオ"));
+    assert_eq!(a.more.valign, Some(crate::style::VAlign::Top));
+    assert_eq!((a.more.indent, a.more.rotation), (Some(2), Some(255)));
+    assert_eq!(s.styles.at(0, 2).more.valign, None);
+    // 重なる結合は先のものだけ
+    assert_eq!(s.merges.len(), 1);
+    assert!(s.hidden_rows.contains(2) && s.filtered_rows.contains(8));
+    assert_eq!(s.conds.len(), 2);
+    assert!(matches!(s.conds[0].kind, crate::cond::Kind::Duplicate));
+    assert_eq!(s.conds[0].style.fill, Some(0xFFC7CE));
+    let run = s.rich[&(0, 0)].runs[0].1.as_ref().unwrap();
+    // セルの書式と同じ大きさ・フォントは持たない
+    assert_eq!((run.more.size, run.more.font.is_none()), (None, true));
+    check(&l.book, "読んだまま");
+    let (l2, lost) = round(&ctx, &l.book);
+    assert!(lost.is_empty(), "{lost:?}");
+    let mut book = l2.book;
+    // 絞り込みの範囲は書かないので、ただの非表示になる
+    assert!(book.sheets[1].hidden_rows.contains(8));
+    check(&book, "xlsx");
+    book.sheets[1].filtered_rows = first.sheets[1].filtered_rows.clone();
+    let path = std::env::temp_dir().join(format!("yysheet-format-{}.yys", std::process::id()));
+    let mut d = crate::Document::with_book(ctx.clone(), book);
+    crate::yys::save(&mut d, &path, &mut |_, _| true).unwrap();
+    drop(d);
+    let d = crate::yys::open(ctx, &path).unwrap();
+    check(&d.book, "yys");
+    assert_eq!(
+        d.book.sheets[1].filtered_rows,
+        first.sheets[1].filtered_rows
+    );
+    drop(d);
+    let _ = std::fs::remove_file(path);
 }
 
 /// 多いセルは表（列のチャンク）になり、見出し・離れたセル・共有式・空の行を保つ。

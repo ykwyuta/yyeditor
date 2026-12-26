@@ -24,6 +24,120 @@ pub enum HAlign {
     Left,
     Center,
     Right,
+    /// セルの幅まで繰り返す
+    Fill,
+    /// 両端揃え（折り返す）
+    Justify,
+    /// 右の空のセルも含めた中央（選択範囲内で中央）
+    Across,
+    /// 均等割り付け
+    Distributed,
+}
+
+/// 縦の配置。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum VAlign {
+    Top,
+    #[default]
+    Center,
+    Bottom,
+    /// 両端揃え
+    Justify,
+    /// 均等割り付け
+    Distributed,
+}
+
+/// 下線。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Underline {
+    #[default]
+    None,
+    Single,
+    Double,
+    /// 会計用（文字から離す）
+    SingleLow,
+    DoubleLow,
+}
+
+/// 上付き・下付きの文字。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Script {
+    #[default]
+    Base,
+    Super,
+    Sub,
+}
+
+/// 塗りつぶしの模様。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Pattern {
+    /// 網かけ（`.xlsx` の種類の名前と、線の色。地の色は塗りつぶしの色）
+    Hatch(Arc<str>, Rgb),
+    /// グラデーション
+    Gradient(Arc<Gradient>),
+    /// なし（下の層の模様を消す）
+    Plain,
+}
+
+/// グラデーションの塗りつぶし。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Gradient {
+    /// 線形なら角度（度。0 は左から右、90 は上から下）。中心から広がるものなら `None`
+    pub angle: Option<f32>,
+    /// 中心の範囲（左・右・上・下。0〜1）
+    pub center: [f32; 4],
+    /// （位置 0〜1, 色）
+    pub stops: Vec<(f32, Rgb)>,
+}
+
+/// 斜めの罫線。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Diagonal {
+    /// 左下から右上
+    pub up: bool,
+    /// 左上から右下
+    pub down: bool,
+    pub line: Line,
+}
+
+/// 書式の残りの項目（差分。`None` は下の層のまま）。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct More {
+    /// フォントの名前（空なら標準）
+    pub font: Option<Arc<str>>,
+    /// 文字の大きさ（ポイント。0 なら標準）
+    pub size: Option<f32>,
+    pub underline: Option<Underline>,
+    pub strike: Option<bool>,
+    pub script: Option<Script>,
+    /// 縦の配置（なければシートの標準）
+    pub valign: Option<VAlign>,
+    pub wrap: Option<bool>,
+    pub shrink: Option<bool>,
+    pub indent: Option<u8>,
+    /// 文字の向き（`.xlsx` の値。1〜90 は左回り、91〜180 は右回りの角度 + 90、255 は縦書き）
+    pub rotation: Option<u8>,
+    pub pattern: Option<Pattern>,
+    pub diagonal: Option<Diagonal>,
+    /// シートを保護したときに、書き換えられるか・式を隠すか
+    pub unlocked: Option<bool>,
+    pub hidden: Option<bool>,
+}
+
+impl More {
+    pub fn is_empty(&self) -> bool {
+        *self == More::default()
+    }
+
+    fn apply(&mut self, o: &More) {
+        macro_rules! set {
+            ($($f:ident),*) => {$(if o.$f.is_some() { self.$f.clone_from(&o.$f); })*};
+        }
+        set!(
+            font, size, underline, strike, script, valign, wrap, shrink, indent, rotation, pattern,
+            diagonal, unlocked, hidden
+        );
+    }
 }
 
 /// 罫線の種類。
@@ -37,6 +151,13 @@ pub enum LineStyle {
     Dotted,
     Dashed,
     Double,
+    Hair,
+    MediumDashed,
+    DashDot,
+    MediumDashDot,
+    DashDotDot,
+    MediumDashDotDot,
+    SlantDashDot,
 }
 
 impl LineStyle {
@@ -44,10 +165,14 @@ impl LineStyle {
     pub fn weight(self) -> u8 {
         match self {
             LineStyle::None => 0,
-            LineStyle::Dotted => 1,
-            LineStyle::Dashed => 2,
+            LineStyle::Dotted | LineStyle::Hair => 1,
+            LineStyle::Dashed | LineStyle::DashDot | LineStyle::DashDotDot => 2,
             LineStyle::Thin => 3,
-            LineStyle::Medium => 4,
+            LineStyle::Medium
+            | LineStyle::MediumDashed
+            | LineStyle::MediumDashDot
+            | LineStyle::MediumDashDotDot
+            | LineStyle::SlantDashDot => 4,
             LineStyle::Double => 5,
             LineStyle::Thick => 6,
         }
@@ -81,6 +206,9 @@ pub struct Style {
     pub align: Option<HAlign>,
     /// 罫線（上・右・下・左）
     pub border: [Option<Line>; 4],
+    /// 残りの項目（`.yys` では別の記録に置く）
+    #[serde(skip)]
+    pub more: More,
 }
 
 impl Style {
@@ -96,7 +224,12 @@ impl Style {
         macro_rules! set {
             ($($f:ident),*) => {$(if o.$f.is_some() { self.$f = o.$f; })*};
         }
+        // 新しい塗りつぶしは、下の層の網かけも消す
+        if o.fill.is_some() && o.more.pattern.is_none() {
+            self.more.pattern = None;
+        }
         set!(fill, color, bold, italic, align);
+        self.more.apply(&o.more);
         for i in 0..4 {
             if o.border[i].is_some() {
                 self.border[i] = o.border[i];
@@ -143,9 +276,98 @@ impl Rect {
         (self.top..=self.bottom).contains(&row) && (self.left..=self.right).contains(&col)
     }
 
+    pub fn intersects(&self, o: &Rect) -> bool {
+        overlaps(self, o)
+    }
+
+    /// 行・列の挿入と削除に合わせた範囲（すべて消えたら `None`）。
+    pub fn shifted(&self, edit: yy_formula::Edit) -> Option<Rect> {
+        use yy_formula::Edit;
+        match edit {
+            Edit::InsertRows(at, n) => Some(self.rows_inserted(at, n)),
+            Edit::DeleteRows(at, n) => self.rows_deleted(at, n),
+            Edit::InsertCols(at, n) => Some(self.cols_inserted(at, n)),
+            Edit::DeleteCols(at, n) => self.cols_deleted(at, n),
+        }
+    }
+
     /// 列全体か。
     pub fn whole_cols(&self) -> bool {
         self.top == 0 && self.bottom == u64::MAX
+    }
+}
+
+impl Rect {
+    fn rows_inserted(&self, at: u64, n: u64) -> Rect {
+        let mut r = *self;
+        if r.top >= at {
+            r.top = r.top.saturating_add(n);
+        }
+        if r.bottom >= at && r.bottom != u64::MAX {
+            r.bottom = r.bottom.saturating_add(n);
+        }
+        r
+    }
+
+    fn cols_inserted(&self, at: u32, n: u32) -> Rect {
+        let mut r = *self;
+        if r.left >= at {
+            r.left = r.left.saturating_add(n);
+        }
+        if r.right >= at && r.right != u32::MAX {
+            r.right = r.right.saturating_add(n);
+        }
+        r
+    }
+
+    fn rows_deleted(&self, at: u64, n: u64) -> Option<Rect> {
+        let end = at + n;
+        let mut r = *self;
+        let shrink = |x: u64| {
+            if x == u64::MAX || x < at {
+                x
+            } else if x >= end {
+                x - n
+            } else {
+                at
+            }
+        };
+        if r.top >= at && r.bottom < end {
+            return None;
+        }
+        let bottom_inside = r.bottom >= at && r.bottom < end;
+        r.top = shrink(r.top);
+        r.bottom = if bottom_inside {
+            at.checked_sub(1)?
+        } else {
+            shrink(r.bottom)
+        };
+        (r.top <= r.bottom).then_some(r)
+    }
+
+    fn cols_deleted(&self, at: u32, n: u32) -> Option<Rect> {
+        let end = at + n;
+        let mut r = *self;
+        let shrink = |x: u32| {
+            if x == u32::MAX || x < at {
+                x
+            } else if x >= end {
+                x - n
+            } else {
+                at
+            }
+        };
+        if r.left >= at && r.right < end {
+            return None;
+        }
+        let right_inside = r.right >= at && r.right < end;
+        r.left = shrink(r.left);
+        r.right = if right_inside {
+            at.checked_sub(1)?
+        } else {
+            shrink(r.right)
+        };
+        (r.left <= r.right).then_some(r)
     }
 }
 
@@ -226,6 +448,11 @@ impl RowIndex {
 impl Styles {
     pub fn layers(&self) -> &[Layer] {
         &self.layers
+    }
+
+    /// 層の中身を直す（ファイルから読むとき）。
+    pub(crate) fn layers_mut(&mut self) -> &mut [Layer] {
+        self.change()
     }
 
     pub fn from_layers(layers: Vec<Layer>) -> Styles {
@@ -318,86 +545,22 @@ impl Styles {
 
     /// 行の挿入（`at` 行目の前に `n` 行）。
     pub fn insert_rows(&mut self, at: u64, n: u64) {
-        self.map(|r| {
-            let mut r = *r;
-            if r.top >= at {
-                r.top = r.top.saturating_add(n);
-            }
-            if r.bottom >= at && r.bottom != u64::MAX {
-                r.bottom = r.bottom.saturating_add(n);
-            }
-            Some(r)
-        });
+        self.map(|r| Some(r.rows_inserted(at, n)));
     }
 
     /// 行の削除（`at` 行目から `n` 行）。
     pub fn delete_rows(&mut self, at: u64, n: u64) {
-        let end = at + n;
-        self.map(|r| {
-            let mut r = *r;
-            let shrink = |x: u64| {
-                if x == u64::MAX || x < at {
-                    x
-                } else if x >= end {
-                    x - n
-                } else {
-                    at
-                }
-            };
-            if r.top >= at && r.bottom < end {
-                return None;
-            }
-            let bottom_inside = r.bottom >= at && r.bottom < end;
-            r.top = shrink(r.top);
-            r.bottom = if bottom_inside {
-                at.checked_sub(1)?
-            } else {
-                shrink(r.bottom)
-            };
-            (r.top <= r.bottom).then_some(r)
-        });
+        self.map(|r| r.rows_deleted(at, n));
     }
 
     /// 列の挿入。
     pub fn insert_cols(&mut self, at: u32, n: u32) {
-        self.map(|r| {
-            let mut r = *r;
-            if r.left >= at {
-                r.left = r.left.saturating_add(n);
-            }
-            if r.right >= at && r.right != u32::MAX {
-                r.right = r.right.saturating_add(n);
-            }
-            Some(r)
-        });
+        self.map(|r| Some(r.cols_inserted(at, n)));
     }
 
     /// 列の削除。
     pub fn delete_cols(&mut self, at: u32, n: u32) {
-        let end = at + n;
-        self.map(|r| {
-            let mut r = *r;
-            let shrink = |x: u32| {
-                if x == u32::MAX || x < at {
-                    x
-                } else if x >= end {
-                    x - n
-                } else {
-                    at
-                }
-            };
-            if r.left >= at && r.right < end {
-                return None;
-            }
-            let right_inside = r.right >= at && r.right < end;
-            r.left = shrink(r.left);
-            r.right = if right_inside {
-                at.checked_sub(1)?
-            } else {
-                shrink(r.right)
-            };
-            (r.left <= r.right).then_some(r)
-        });
+        self.map(|r| r.cols_deleted(at, n));
     }
 
     fn map(&mut self, f: impl Fn(&Rect) -> Option<Rect>) {

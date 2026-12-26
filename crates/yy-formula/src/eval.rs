@@ -926,7 +926,7 @@ pub(crate) fn binary(op: BinOp, a: &Val, b: &Val, sys: DateSystem) -> Val {
 }
 
 /// 比べる（数値 < 文字列 < 真偽値。空は相手の型の 0・""・FALSE）。
-pub(crate) fn compare(a: Cell<'_>, b: Cell<'_>) -> Result<Ordering, Error> {
+pub fn compare(a: Cell<'_>, b: Cell<'_>) -> Result<Ordering, Error> {
     fn class(c: &Cell<'_>) -> u8 {
         match c {
             Cell::Num(_) => 0,

@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use yy_formula::Expr;
 
-use super::styles::{Theme, hex, tint};
+use super::styles::{Theme, hex};
 use super::xml::{Event, Xml, esc, unescape};
 use crate::chart::{
     AxisRange, Bars, Chart, ChartKind, Legend, MAX_POINTS, MAX_SERIES, RawChart, Series,
@@ -227,7 +227,14 @@ pub(super) fn chart(b: &[u8], book: &Workbook, theme: &Theme) -> io::Result<Char
                     "schemeClr" => clr = val.and_then(|n| theme.named(n)),
                     "lumMod" | "lumOff" => {
                         let v = t.num::<f64>("val").unwrap_or(0.0) / 100_000.0;
-                        clr = clr.map(|c| tint(c, if t.name == "lumOff" { v } else { v - 1.0 }));
+                        clr = clr.map(|c| {
+                            let (mul, off) = if t.name == "lumOff" {
+                                (1.0 - v, v)
+                            } else {
+                                (v, 0.0)
+                            };
+                            crate::shape::lum(c, mul, off, 1.0)
+                        });
                     }
                     _ => {}
                 }
