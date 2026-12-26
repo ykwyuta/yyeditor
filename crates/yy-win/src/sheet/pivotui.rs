@@ -1125,6 +1125,13 @@ fn details() {
             a.switch_sheet(sheet);
             a.refresh_tabs();
             a.move_to(0, 0, false);
+            let cols: Vec<u32> = (0..a.sheet().extent().1).collect();
+            // 見出しのボタンの分もあるので、もとの幅より狭くはしない
+            a.set_col_chars(&cols, |a, c| {
+                Some(a.fit_col_chars(c)?.max(a.px_chars(a.cols_width(c, c + 1))))
+            });
+            a.compute_layout();
+            a.invalidate();
             set_status("もとのデータの行を、新しいシートに出しました");
         }
     });
@@ -1396,6 +1403,6 @@ impl App {
         }
         let s = p.table.spot(row, col)?;
         let (f, i) = (s.field?, s.item?);
-        (s.opens && !s.body).then(|| p.table.fields[f].items[i as usize].closed)
+        (s.opens && s.first && !s.body).then(|| p.table.fields[f].items[i as usize].closed)
     }
 }

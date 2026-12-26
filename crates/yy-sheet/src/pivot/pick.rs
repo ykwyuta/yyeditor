@@ -24,6 +24,8 @@ pub struct Spot {
     pub path: Vec<(usize, u32)>,
     /// 中を開く・閉じることができる
     pub opens: bool,
+    /// 項目を初めに出したセルか（開閉のしるしを付ける）
+    pub first: bool,
 }
 
 /// 見出しのボタン（位置と、選べる列）。
@@ -379,10 +381,11 @@ impl Table {
             };
             let Some(level) = level else { return Some(s) };
             self.label(&self.rows, level, &path, &mut s);
+            s.first = l.kind == Kind::Data && level >= l.same as usize;
             return Some(s);
         }
         if c >= self.labels && r > 0 && !self.cols.is_empty() {
-            let Some((_, path)) = line(
+            let Some((l, path)) = line(
                 &self.col_lines,
                 &self.cols,
                 (c - self.labels) as usize,
@@ -393,6 +396,7 @@ impl Table {
             let level = r as usize - 1;
             if level < path.len() {
                 self.label(&self.cols, level, &path, &mut s);
+                s.first = l.kind == Kind::Data && level >= l.same as usize;
             }
             return Some(s);
         }

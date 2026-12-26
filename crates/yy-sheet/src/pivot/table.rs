@@ -625,6 +625,22 @@ fn insert(root: &mut Elem, e: Elem) {
     root.kids.insert(i.unwrap_or(root.kids.len()), e);
 }
 
+/// 値の列だけを並べるとき、「値」の行を出さない印（Excel が作る表には必ずあり、ないと見出しが 1 行増える）。
+fn hide_values_row(root: &mut Elem) {
+    const URI: &str = "{962EF5D1-5CA2-4c93-8EF4-DBF5C05439D2}";
+    const EXT: &str = "<ext uri=\"{962EF5D1-5CA2-4c93-8EF4-DBF5C05439D2}\" xmlns:x14=\"http://schemas.microsoft.com/office/spreadsheetml/2009/9/main\"><x14:pivotTableDefinition hideValuesRow=\"1\"/></ext>";
+    if !root.kids.iter().any(|k| k.name == "extLst") {
+        root.kids.push(Elem::named("extLst"));
+    }
+    let list = root.kids.iter_mut().find(|k| k.name == "extLst");
+    let Some(list) = list else { return };
+    let old = list.kids.iter_mut().find(|k| k.str("uri") == URI);
+    match old.and_then(|e| e.kids.first_mut()) {
+        Some(e) => e.set("hideValuesRow", "1"),
+        None => list.kids.extend(Elem::parse(EXT.as_bytes()).ok()),
+    }
+}
+
 impl Table {
     pub(super) fn new(name: &str, cache: u32, at: Rect) -> Table {
         let mut root = Elem::named("pivotTableDefinition");
@@ -740,6 +756,7 @@ impl Table {
 
     pub(super) fn text(&self) -> String {
         let mut r = self.root.clone();
+        hide_values_row(&mut r);
         r.set("name", &self.name);
         r.set("cacheId", &self.cache.to_string());
         put(&mut r, "rowGrandTotals", self.grand_row, true);
