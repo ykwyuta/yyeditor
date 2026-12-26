@@ -625,6 +625,22 @@ mod tests {
 
     /// 画素（BGRA）に描く。
     fn draw(items: &[Item], w: u32, h: u32) -> Vec<u8> {
+        drawn(w, h, |p, rt, brush| {
+            p.bitmaps.load(rt, items);
+            unsafe {
+                rt.BeginDraw();
+                rt.Clear(Some(&color(0xFF_FFFF, 1.0)));
+            }
+            p.items(rt, brush, (0.0, 0.0), items, 96.0 / 72.0);
+        })
+    }
+
+    /// `f` が描き始めて描いた画素（BGRA）。
+    fn drawn(
+        w: u32,
+        h: u32,
+        f: impl FnOnce(&mut GridPainter, &ID2D1RenderTarget, &ID2D1SolidColorBrush),
+    ) -> Vec<u8> {
         unsafe {
             let _ = windows::Win32::System::Com::CoInitializeEx(
                 None,
@@ -645,10 +661,7 @@ mod tests {
             };
             let rt = p.d2d.CreateWicBitmapRenderTarget(&bmp, &props).unwrap();
             let brush = rt.CreateSolidColorBrush(&color(0, 1.0), None).unwrap();
-            p.bitmaps.load(&rt, items);
-            rt.BeginDraw();
-            rt.Clear(Some(&color(0xFF_FFFF, 1.0)));
-            p.items(&rt, &brush, (0.0, 0.0), items, 96.0 / 72.0);
+            f(&mut p, &rt, &brush);
             rt.EndDraw(None, None).unwrap();
             let mut out = vec![0; (w * h * 4) as usize];
             bmp.CopyPixels(std::ptr::null(), w * 4, &mut out).unwrap();
@@ -683,6 +696,37 @@ mod tests {
             ext: "bmp".into(),
             bytes: b,
         })
+    }
+
+    /// 点の多いグラフの絵は、速く描く間も同じ所を塗る。
+    #[test]
+    fn keeps_a_picture_of_a_chart_with_many_points() {
+        use yy_sheet::chart::layout::Shape;
+        // 高さ 20 と 40 を行き来する面
+        let mut area: Vec<(f32, f32)> = (0..=800)
+            .map(|i| (i as f32 / 8.0, if i % 2 == 0 { 20.0 } else { 40.0 }))
+            .collect();
+        area.extend([(100.0, 80.0), (0.0, 80.0)]);
+        let few = vec![(0.0, 0.0), (9.0, 0.0), (9.0, 9.0)];
+        assert!(!crate::grid::many_points(&[Shape::Polygon(few, 0)]));
+        let shapes = [Shape::Polygon(area, 0x00_8000)];
+        assert!(crate::grid::many_points(&shapes));
+        for rough in [false, true] {
+            let p = drawn(100, 100, |p, rt, brush| unsafe {
+                p.rough = rough;
+                let shot = p.draw_shot(rt, brush, &shapes, (100, 100)).unwrap();
+                rt.BeginDraw();
+                rt.DrawBitmap(
+                    &shot,
+                    None,
+                    1.0,
+                    D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                    None,
+                );
+            });
+            let got = [10, 60, 90].map(|y| at(&p, 100, 50, y));
+            assert_eq!(got, [0xFF_FFFF, 0x00_8000, 0xFF_FFFF], "{rough}");
+        }
     }
 
     #[test]

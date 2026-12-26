@@ -271,6 +271,10 @@ pub struct GridPainter {
     /// グラフの目盛り（左・右・中央）と題名（中央）の文字
     chart_text: Vec<IDWriteTextFormat>,
     bitmaps: objects::Bitmaps,
+    /// 描いておいたグラフの絵（今出しているもの）
+    shots: Vec<Shot>,
+    /// 大きさを変えている途中（点の多いグラフを、縁の滑らかさより速さを優先して描く）
+    pub rough: bool,
     target: Option<(ID2D1HwndRenderTarget, ID2D1SolidColorBrush)>,
 }
 
@@ -302,6 +306,8 @@ impl GridPainter {
                 charts: Vec::new(),
                 chart_text: Vec::new(),
                 bitmaps: Default::default(),
+                shots: Vec::new(),
+                rough: false,
                 target: None,
             };
             p.make_formats()?;
@@ -509,6 +515,7 @@ impl GridPainter {
             let brush = rt.CreateSolidColorBrush(&rgb_f(FG), None)?;
             // 画像は描画先ごとに作る
             self.bitmaps.clear();
+            self.shots.clear();
             self.target = Some((rt, brush));
         }
         Ok(())
@@ -523,6 +530,7 @@ impl GridPainter {
                 }
             }
         }
+        self.shoot();
         let (rt, brush) = self.target.as_ref().expect("target");
         let r = unsafe {
             rt.BeginDraw();
@@ -867,7 +875,102 @@ impl GridPainter {
     }
 }
 
+/// これより点の多いグラフは、描いた絵を取っておく。
+const SHOT_POINTS: usize = 500;
+/// 取っておく絵の大きさの上限（ピクセル）。これより大きいグラフは毎回描く。
+const SHOT_SIDE: u32 = 4096;
+
+/// 描いておいたグラフの絵。動かす・スクロールする間は、これを置くだけにする。
+struct Shot {
+    shapes: Arc<Vec<Shape>>,
+    size: (u32, u32),
+    rough: bool,
+    bitmap: ID2D1Bitmap,
+}
+
+fn many_points(shapes: &[Shape]) -> bool {
+    let mut n = 0;
+    shapes.iter().any(|s| {
+        n += match s {
+            Shape::Line(p, ..) | Shape::Polygon(p, _) => p.len(),
+            _ => 1,
+        };
+        n > SHOT_POINTS
+    })
+}
+
 impl GridPainter {
+    fn shot_size(&self, (l, t, r, b): (f32, f32, f32, f32)) -> (u32, u32) {
+        let px = |v: f32| (v * self.dpi / 96.0).round().max(1.0) as u32;
+        (px(r - l), px(b - t))
+    }
+
+    fn shot(&self, shapes: &Arc<Vec<Shape>>, at: (f32, f32, f32, f32)) -> Option<&ID2D1Bitmap> {
+        let size = self.shot_size(at);
+        self.shots
+            .iter()
+            .find(|s| Arc::ptr_eq(&s.shapes, shapes) && s.size == size && s.rough == self.rough)
+            .map(|s| &s.bitmap)
+    }
+
+    /// 点の多いグラフの絵を用意する（今出していないグラフのものは捨てる）。
+    fn shoot(&mut self) {
+        let Some((rt, brush)) = &self.target else {
+            return;
+        };
+        let mut shots = Vec::new();
+        for c in &self.charts {
+            let Picture::Chart(shapes) = &c.content else {
+                continue;
+            };
+            let size = self.shot_size(c.at);
+            let bitmap = match self.shot(shapes, c.at) {
+                Some(b) => b.clone(),
+                None if size.0.max(size.1) > SHOT_SIDE || !many_points(shapes) => continue,
+                None => match self.draw_shot(rt, brush, shapes, size) {
+                    Ok(b) => b,
+                    // 作れなければ毎回描く
+                    Err(_) => continue,
+                },
+            };
+            shots.push(Shot {
+                shapes: shapes.clone(),
+                size,
+                rough: self.rough,
+                bitmap,
+            });
+        }
+        self.shots = shots;
+    }
+
+    fn draw_shot(
+        &self,
+        rt: &ID2D1RenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        shapes: &[Shape],
+        (width, height): (u32, u32),
+    ) -> Result<ID2D1Bitmap> {
+        let size = D2D_SIZE_F {
+            width: width as f32 * 96.0 / self.dpi,
+            height: height as f32 * 96.0 / self.dpi,
+        };
+        unsafe {
+            let to = rt.CreateCompatibleRenderTarget(
+                Some(&size),
+                Some(&D2D_SIZE_U { width, height }),
+                None,
+                D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE,
+            )?;
+            to.BeginDraw();
+            to.Clear(Some(&rgb_f(BG)));
+            for s in shapes {
+                self.shape(&to, brush, (0.0, 0.0), s);
+            }
+            to.EndDraw(None, None)?;
+            to.GetBitmap()
+        }
+    }
+
     /// 図を描く（見出しの上には出さない）。
     fn draw_charts(&self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, area: D2D_RECT_F) {
         for c in &self.charts {
@@ -876,12 +979,28 @@ impl GridPainter {
             unsafe { rt.PushAxisAlignedClip(&area, D2D1_ANTIALIAS_MODE_ALIASED) };
             let edge = match &c.content {
                 Picture::Chart(shapes) => {
-                    self.fill(rt, brush, frame, BG);
-                    unsafe { rt.PushAxisAlignedClip(&frame, D2D1_ANTIALIAS_MODE_ALIASED) };
-                    for s in shapes.iter() {
-                        self.shape(rt, brush, (l, t), s);
+                    if let Some(shot) = self.shot(shapes, c.at) {
+                        // にじまないよう、画素の境目に置く
+                        let snap = |v: f32| self.to_dip(self.to_px(v));
+                        let (l, t) = (snap(l), snap(t));
+                        unsafe {
+                            let size = shot.GetSize();
+                            rt.DrawBitmap(
+                                shot,
+                                Some(&rect(l, t, l + size.width, t + size.height)),
+                                1.0,
+                                D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                                None,
+                            );
+                        }
+                    } else {
+                        self.fill(rt, brush, frame, BG);
+                        unsafe { rt.PushAxisAlignedClip(&frame, D2D1_ANTIALIAS_MODE_ALIASED) };
+                        for s in shapes.iter() {
+                            self.shape(rt, brush, (l, t), s);
+                        }
+                        unsafe { rt.PopAxisAlignedClip() };
                     }
-                    unsafe { rt.PopAxisAlignedClip() };
                     true
                 }
                 Picture::Shape(items) => {
@@ -977,7 +1096,15 @@ impl GridPainter {
                 if let Ok(g) = self.path(p, (ox, oy), true) {
                     unsafe {
                         brush.SetColor(&rgb_f(color(*c)));
+                        // 点の多い形を滑らかに塗るのは遅い
+                        let rough = self.rough && p.len() > SHOT_POINTS;
+                        if rough {
+                            rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+                        }
                         rt.FillGeometry(&g, brush, None);
+                        if rough {
+                            rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                        }
                     }
                 }
             }

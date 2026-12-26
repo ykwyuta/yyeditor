@@ -23,6 +23,7 @@ Contextがメモリ予算・チャンクキャッシュ・作業用Storeを文�
 使い回します。範囲に値を置く式（スピル・`CBL.MOVE`）が値を置いたら捨てます。式ごとにシート全体を調べる処理を足さないこと。
 共有式と結合は[arealist](../../crates/yy-sheet/src/arealist.rs)の索引で引きます（並びを順に調べないこと）。依存と計算の順は
 ハッシュの並びに左右されないようにします（スピルの取り合いなどで、計算のたびに結果が変わるため）。
+点の多いグラフは[grid](../../crates/yy-ui-win/src/grid.rs)が描いた絵を取っておき、配置が変わるまで使い回します。
 操作ごとの速さは`cargo run --release -p yy-sheet --example opsbench -- 行数`で測ります
 （[測定履歴](../history/benchmarks/yysheet.md)）。
 CSV取り込み・固定長レイアウト・クエリ・数式・`.yys`保存は各モジュールで扱います。

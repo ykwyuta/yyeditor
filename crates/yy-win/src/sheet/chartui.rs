@@ -375,6 +375,8 @@ impl App {
     /// 描く図を格子の描画に渡す（見えるものだけ）。
     pub(super) fn place_charts(&mut self) {
         self.painter.charts.clear();
+        self.painter.rough =
+            matches!(self.drag, Some(Drag::Chart(m)) if m.moved && matches!(m.how, How::Size(_)));
         if let Some(Drag::Chart(m)) = self.drag
             && m.how == How::Draw
             && m.moved
@@ -441,7 +443,9 @@ impl App {
             {
                 continue;
             }
-            let size = (at.2 - at.0, at.3 - at.1);
+            // 動かす間の計算の誤差で作り直さないように、細かい端数を落とす
+            let side = |v: f32| (v * 64.0).round() / 64.0;
+            let size = (side(at.2 - at.0), side(at.3 - at.1));
             let content = match p {
                 Pick::Chart(i) => Picture::Chart(self.chart_shapes(i, &charts[i], size)),
                 Pick::Shape(i) if editing == Some(i) => {
