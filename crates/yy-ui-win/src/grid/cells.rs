@@ -1487,6 +1487,24 @@ impl GridPainter {
             cross(&m.cell, (hw + m.at.0, hh + m.at.1, m.at.2, m.at.3));
         }
         unsafe { rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) };
+        let own = |c: &Cell, at: Place| {
+            if let Some(comment) = c.note {
+                let _ = self.note_mark(rt, at.0 + at.2 - u, at.1, comment);
+            }
+            if let Some(b) = c.drop {
+                self.drop_button(rt, brush, at, b);
+            }
+        };
+        for ri in 0..nr {
+            for ci in 0..nc {
+                if let Some(c) = cell(ri, ci).filter(|c| !c.covered) {
+                    own(c, place(ri, ci));
+                }
+            }
+        }
+        for m in s.spans {
+            own(&m.cell, (hw + m.at.0, hh + m.at.1, m.at.2, m.at.3));
+        }
     }
 }
 

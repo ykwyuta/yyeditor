@@ -207,8 +207,17 @@ fn need(id: u16) -> Need {
         | ID_SHEET_HIDE
         | ID_SHEET_SHOW
         | tabsui::ID_RENAME..=tabsui::ID_RIGHT => Book,
-        ID_CUT | ID_PASTE | ID_PASTE_VALUES | ID_PASTE_TRANSPOSE | ID_DELETE | ID_FILL_DOWN
-        | ID_FILL_RIGHT | ID_AUTO_SUM | ID_TODAY | ID_TIME => Cells,
+        cellui::ID_PICK
+        | ID_CUT
+        | ID_PASTE
+        | ID_PASTE_VALUES
+        | ID_PASTE_TRANSPOSE
+        | ID_DELETE
+        | ID_FILL_DOWN
+        | ID_FILL_RIGHT
+        | ID_AUTO_SUM
+        | ID_TODAY
+        | ID_TIME => Cells,
         ID_PASTE_FORMATS
         | ID_FORMAT_CELLS
         | ID_BOLD
@@ -231,6 +240,10 @@ fn need(id: u16) -> Need {
         ID_DELETE_COLS => Name("deleteColumns"),
         ID_SORT_ASC | ID_SORT_DESC | ID_SORT | ID_COMMIT_SORT => Name("sort"),
         ID_FILTER | ID_STAGES | ID_REAPPLY | ID_CLEAR_VIEW => Name("autoFilter"),
+        cellui::ID_LINK | cellui::ID_LINK_DELETE => Name("insertHyperlinks"),
+        cellui::ID_NOTE | cellui::ID_NOTE_DELETE..=cellui::ID_COMMENT_DONE => Name("objects"),
+        cellui::ID_BY_VALUE..=cellui::ID_BY_ICON => Name("autoFilter"),
+        cellui::ID_CHECK | cellui::ID_CHECK_CLEAR | cellui::ID_AUTOFILTER => Name(""),
         _ if chartui::edits(id) => Name("objects"),
         ID_MERGE
         | ID_MERGE_CENTER

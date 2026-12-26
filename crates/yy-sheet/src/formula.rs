@@ -1181,9 +1181,17 @@ impl<'a> Evaluator<'a> {
     }
 
     /// `(row, col)` のセルにある式としての値（配列なら先頭の値）。
-    pub(crate) fn eval(&self, sheet: usize, (row, col): (u64, u32), e: &Expr) -> Val {
+    pub(crate) fn eval(&self, sheet: usize, at: (u64, u32), e: &Expr) -> Val {
+        match self.eval_all(sheet, at, e) {
+            Val::Array(a) => a.data.first().cloned().unwrap_or_default(),
+            v => v,
+        }
+    }
+
+    /// `(row, col)` のセルにある式としての値。
+    pub(crate) fn eval_all(&self, sheet: usize, (row, col): (u64, u32), e: &Expr) -> Val {
         let grid = BookGrid::still(self.book, self.ctx, &self.hidden);
-        let v = yy_formula::eval(
+        yy_formula::eval(
             e,
             &yy_formula::Context {
                 grid: &grid,
@@ -1197,11 +1205,7 @@ impl<'a> Evaluator<'a> {
                 scope: None,
                 depth: 0,
             },
-        );
-        match v {
-            Val::Array(a) => a.data.first().cloned().unwrap_or_default(),
-            v => v,
-        }
+        )
     }
 
     pub(crate) fn get(&self, sheet: usize, row: u64, col: u32) -> Val {

@@ -393,7 +393,11 @@ impl Sheet {
         if self.formulas.cells.is_empty() && self.formulas.shared.is_empty() {
             return None;
         }
-        let src = self.source_row(row);
+        self.formula_source(self.source_row(row), col)
+    }
+
+    /// 絞り込みをしないときの位置の式。
+    pub fn formula_source(&self, src: u64, col: u32) -> Option<Formula> {
         if let Some(f) = self.formulas.cells.get(&(src, col)) {
             return Some(f.clone());
         }

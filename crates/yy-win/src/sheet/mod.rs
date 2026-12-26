@@ -11,6 +11,7 @@
 mod bar;
 mod bulkui;
 mod catalogui;
+mod cellui;
 mod chartui;
 mod clipui;
 mod condui;
@@ -293,6 +294,8 @@ struct App {
     folds: std::collections::HashSet<(bool, u8, u64)>,
     /// パスワードで開いた範囲の名前
     opened: std::collections::HashSet<String>,
+    /// マウスの下のセル
+    hover: Option<(u64, u32)>,
     header_w: f32,
     size_px: (i32, i32),
     /// 列全体・行全体を選んでいる（列見出し・行番号のクリック、すべて選択）
@@ -554,6 +557,14 @@ fn create_menu() -> Result<HMENU> {
             &HSTRING::from("図形(&P)"),
         )?;
         sep(insert);
+        for (id, t) in cellui::INSERT_MENU {
+            if id == 0 {
+                sep(insert);
+            } else {
+                add(insert, id, t);
+            }
+        }
+        sep(insert);
         add(insert, ID_AUTO_SUM, "合計（オート SUM）(&U)\tAlt+Shift+=");
         add(insert, ID_TODAY, "今日の日付(&T)\tCtrl+;");
         add(insert, ID_TIME, "今の時刻(&M)\tCtrl+:");
@@ -637,6 +648,19 @@ fn create_menu() -> Result<HMENU> {
         add(data, ID_STAGES, "絞り込みの段階(&G)...");
         add(data, ID_REAPPLY, "再適用(&R)\tCtrl+Alt+L");
         add(data, ID_CLEAR_VIEW, "絞り込み・並べ替えを解除(&X)");
+        let more = CreatePopupMenu()?;
+        for (id, t) in cellui::FILTER_MENU {
+            add(more, id, t);
+        }
+        AppendMenuW(
+            data,
+            MF_POPUP,
+            more.0 as usize,
+            &HSTRING::from("オートフィルター(&E)"),
+        )?;
+        sep(data);
+        add(data, cellui::ID_CHECK, "データの入力規則(&L)...");
+        add(data, cellui::ID_CHECK_CLEAR, "入力規則を消す(&Z)");
         sep(data);
         AppendMenuW(
             data,
@@ -928,6 +952,7 @@ fn create(ssh: Option<yy_remote::ConnectorFactory>) -> Result<HWND> {
             gutter: (0.0, 0.0),
             folds: Default::default(),
             opened: Default::default(),
+            hover: None,
             header_w: 40.0,
             size_px: (0, 0),
             whole: (false, false),
@@ -1500,6 +1525,7 @@ impl App {
             })
             .collect();
         let font = self.sheet_font().map(|f| (f.0.to_owned(), f.1));
+        let tips = self.tips();
         let scene = Scene {
             col_types: &col_types,
             row_labels: &row_labels,
@@ -1533,6 +1559,8 @@ impl App {
             outside: &[],
             panes: &drawn,
             split: self.split,
+            pick: self.pick_button(),
+            tips: &tips,
         };
         let (w, h) = self.size_px;
         for h in self.outline {
@@ -2365,6 +2393,9 @@ impl App {
         if self.locked((r, c, r, c)) {
             self.sync_formula();
             return true;
+        }
+        if let Some(done) = self.reject(r, c, text) {
+            return done;
         }
         let sheet = self.sheet;
         let res = if is_formula(text) {
@@ -3790,7 +3821,7 @@ fn command(id: u16) {
     if sheetui::refused(id) {
         return;
     }
-    if bar::command(id) || tabsui::command(id) || sheetui::command(id) {
+    if bar::command(id) || tabsui::command(id) || sheetui::command(id) || cellui::command(id) {
         return;
     }
     if workspace::command(id) || delimui::command(id) || chartui::command(id) || condui::command(id)
@@ -4244,6 +4275,7 @@ fn key_hook(msg: &MSG) -> bool {
         let grid = with(|a| a.grid == msg.hwnd) == Some(true);
         let id = match vk {
             VK_F3 if !ctrl => ID_FIND_NEXT,
+            VK_F2 if grid && shift && !ctrl => cellui::ID_NOTE,
             VK_F5 if !ctrl && !shift => ID_GOTO,
             VK_F11 if shift && !ctrl => ID_ADD_SHEET,
             VK_F12 if !ctrl && !shift => ID_SAVE_AS,
@@ -4325,6 +4357,7 @@ fn shortcut(msg: &MSG, vk: VIRTUAL_KEY, shift: bool) -> bool {
         (VK_9, false) => ID_HIDE_ROWS,
         (VK_9, true) => ID_SHOW_ROWS,
         (VK_E, true) => workspace::ID_SIDEBAR,
+        (VK_K, false) => cellui::ID_LINK,
         // コピー・貼り付けは格子にフォーカスがあるときだけ（数式バーの EDIT では EDIT に任せる）
         (VK_C | VK_X | VK_V, false) => {
             let Some(grid) = with(|a| a.grid) else {
@@ -4402,6 +4435,17 @@ fn cell_menu(whole: (bool, bool)) -> Vec<(u16, &'static str)> {
                 (ID_FILTER, "列の絞り込み(&E)...\tCtrl+Shift+L"),
             ]);
         }
+    }
+    if whole == (false, false) {
+        m.extend([
+            (0, ""),
+            (cellui::ID_NOTE, "メモの挿入・編集(&M)...\tShift+F2"),
+            (cellui::ID_COMMENT, "コメント・返信(&B)..."),
+            (cellui::ID_NOTE_DELETE, "メモ・コメントを削除"),
+            (cellui::ID_LINK, "リンク(&K)...\tCtrl+K"),
+            (cellui::ID_LINK_DELETE, "リンクを外す"),
+            (cellui::ID_PICK, "リストから選ぶ(&Q)\tAlt+↓"),
+        ]);
     }
     m.extend([(0, ""), (ID_FORMAT_CELLS, "セルの書式設定(&F)...\tCtrl+1")]);
     m
@@ -4713,6 +4757,15 @@ extern "system" fn grid_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 }
                 return LRESULT(0);
             }
+            if msg == WM_LBUTTONDOWN
+                && let Some(p) = with(|a| a.pressed(x, y)).flatten()
+            {
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                cellui::press(p);
+                return LRESULT(0);
+            }
             let button = with(|a| a.header_button_at(x, y)).flatten();
             if let Some(c) = button {
                 unsafe {
@@ -4859,6 +4912,7 @@ extern "system" fn grid_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                     a.set_row_lines(&rows, |_, _| lines);
                 }
                 None => {
+                    a.hover_at(x, y);
                     let cursor = if let Some(c) = a.chart_cursor(x, y) {
                         Some(c)
                     } else if a.col_border(x, y).is_some() {
@@ -4867,6 +4921,8 @@ extern "system" fn grid_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                         Some(IDC_SIZENS)
                     } else if a.on_handle(x, y) {
                         Some(IDC_CROSS)
+                    } else if a.on_link(x, y) {
+                        Some(IDC_HAND)
                     } else {
                         None
                     };
@@ -4886,6 +4942,9 @@ extern "system" fn grid_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 let _ = ReleaseCapture();
             }
             let ctrl = wparam.0 & MK_CONTROL != 0;
+            // 動かさずに放したリンクのセルは、リンク先を開く
+            let (x, y) = mouse_pos(lparam);
+            let link = with(|a| a.clicked_link(x, y)).flatten();
             with(|a| {
                 a.chart_drop();
                 if matches!(a.drag, Some(Drag::ColWidth(..) | Drag::RowHeight(..))) {
@@ -4903,6 +4962,13 @@ extern "system" fn grid_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 }
                 a.invalidate();
             });
+            if let Some(at) = link {
+                cellui::open_link(at);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            with(|a| a.hover_end());
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
@@ -4992,6 +5058,13 @@ extern "system" fn grid_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             } else {
                 sheetui::ID_GROUP
             });
+            LRESULT(0)
+        }
+        WM_SYSKEYDOWN
+            if VIRTUAL_KEY(wparam.0 as u16) == VK_DOWN
+                && with(|a| a.picked().is_empty()) == Some(true) =>
+        {
+            command(cellui::ID_PICK);
             LRESULT(0)
         }
         WM_SYSKEYDOWN if with(|a| a.chart_key(VIRTUAL_KEY(wparam.0 as u16))) == Some(true) => {

@@ -2,7 +2,8 @@
 
 use crate::Context;
 use crate::autofill::Range4;
-use crate::formula::{Spot, each_formula};
+use crate::extra::{Check, Extra, Hyper, Sparks};
+use crate::formula::{Formula, Spot, each_formula};
 use crate::sheet::{Sheet, Workbook};
 use crate::style::{Rect, Style};
 use crate::value::Value;
@@ -50,6 +51,163 @@ impl Sheet {
         }
         out
     }
+}
+
+impl Sheet {
+    /// 範囲のメモ・入力規則・リンク・スパークラインを消す。
+    fn drop_extra(&mut self, area: &Rect) {
+        if !self.extra.has_cells() {
+            return;
+        }
+        let x = Arc::make_mut(&mut self.extra);
+        x.clear_cells(area, true);
+        for s in &mut x.sparks {
+            s.list.retain(|l| !area.contains(l.1.0, l.1.1));
+        }
+        x.sparks.retain(|s| !s.list.is_empty());
+    }
+
+    /// `from` の `src` のメモ・入力規則・リンク・スパークラインを、`dst` にくり返して写す。
+    fn put_extra(&mut self, from: &Sheet, src: Range4, dst: Range4) {
+        let area = Rect::new(src.0, src.1, src.2, src.3);
+        let to = Rect::new(dst.0, dst.1, dst.2, dst.3);
+        let f = &from.extra;
+        let any = |x: &Extra, a: &Rect| {
+            x.notes.keys().any(|k| a.contains(k.0, k.1))
+                || x.links
+                    .iter()
+                    .filter_map(|l| l.range)
+                    .any(|r| r.intersects(a))
+                || x.checks
+                    .iter()
+                    .flat_map(|c| &c.ranges)
+                    .any(|r| r.intersects(a))
+                || x.sparks
+                    .iter()
+                    .flat_map(|s| &s.list)
+                    .any(|l| a.contains(l.1.0, l.1.1))
+        };
+        if !any(f, &area) && !any(&self.extra, &to) {
+            return;
+        }
+        self.drop_extra(&to);
+        let x = Arc::make_mut(&mut self.extra);
+        let (h, w) = (src.2 - src.0 + 1, src.3 - src.1 + 1);
+        // 1 行・1 列だけの元は、写す先まで伸ばす（同じ規則を数えきれないほど作らない）
+        let stretch = |r: Rect| -> Option<Rect> {
+            let a = Rect {
+                top: r.top.max(area.top),
+                left: r.left.max(area.left),
+                bottom: r.bottom.min(area.bottom),
+                right: r.right.min(area.right),
+            };
+            (a.top <= a.bottom && a.left <= a.right).then_some(a)
+        };
+        let tiles = |r: Rect| -> Vec<Rect> {
+            let full = (
+                r.top == src.0 && r.bottom == src.2,
+                r.left == src.1 && r.right == src.3,
+            );
+            let rows: Vec<(u64, u64)> = if full.0 {
+                vec![(dst.0, dst.2)]
+            } else {
+                (dst.0..=dst.2)
+                    .step_by(h as usize)
+                    .take(MAX_TILES)
+                    .map(|t| (t + r.top - src.0, (t + r.bottom - src.0).min(dst.2)))
+                    .filter(|x| x.0 <= dst.2)
+                    .collect()
+            };
+            let cols: Vec<(u32, u32)> = if full.1 {
+                vec![(dst.1, dst.3)]
+            } else {
+                (dst.1..=dst.3)
+                    .step_by(w as usize)
+                    .map(|t| (t + r.left - src.1, (t + r.right - src.1).min(dst.3)))
+                    .filter(|x| x.0 <= dst.3)
+                    .collect()
+            };
+            rows.iter()
+                .flat_map(|r| cols.iter().map(|c| Rect::new(r.0, c.0, r.1, c.1)))
+                .take(MAX_TILES)
+                .collect()
+        };
+        for l in &f.links {
+            for r in l.range.and_then(stretch).map(tiles).unwrap_or_default() {
+                x.links.push(Hyper {
+                    range: Some(r),
+                    ..l.clone()
+                });
+            }
+        }
+        for c in &f.checks {
+            let ranges: Vec<Rect> = c.ranges.iter().filter_map(|r| stretch(*r)).collect();
+            let ranges: Vec<Rect> = ranges.into_iter().flat_map(tiles).collect();
+            if ranges.is_empty() {
+                continue;
+            }
+            // 規則の式は、写した先の左上から見たものにする
+            let (a, b) = (c.origin(), crate::cond::origin_of(&ranges));
+            let own = (a.0.max(area.top), a.1.max(area.left));
+            let (dr, dc) = (b.0 as i64 - own.0 as i64, i64::from(b.1) - i64::from(own.1));
+            let moved = |f: &Option<Formula>| {
+                f.as_ref().map(|f| {
+                    let e = crate::cond::shift_wrapped(
+                        &f.expr,
+                        own.0 as i64 - a.0 as i64 + dr,
+                        i64::from(own.1) - i64::from(a.1) + dc,
+                    );
+                    Formula::from_expr(e)
+                })
+            };
+            x.checks.push(Check {
+                ranges,
+                a: moved(&c.a),
+                b: moved(&c.b),
+                ..c.clone()
+            });
+        }
+        let cells = |k: (u64, u32)| tiles_of(k, src, dst, (h, w));
+        for (k, n) in &f.notes {
+            if area.contains(k.0, k.1) {
+                for at in cells(*k) {
+                    x.notes.insert(at, n.clone());
+                }
+            }
+        }
+        for s in &f.sparks {
+            let mut list = Vec::new();
+            for (data, k) in s.list.iter().filter(|l| area.contains(l.1.0, l.1.1)) {
+                for at in cells(*k) {
+                    let data = data.as_ref().map(|f| {
+                        let (dr, dc) = (at.0 as i64 - k.0 as i64, i64::from(at.1) - i64::from(k.1));
+                        Formula::from_expr(yy_formula::shift_by(&f.expr, dr, dc))
+                    });
+                    list.push((data, at));
+                }
+            }
+            if !list.is_empty() {
+                x.sparks.push(Sparks { list, ..s.clone() });
+            }
+        }
+    }
+}
+
+/// 写して増やすメモ・規則の範囲の数の上限。
+const MAX_TILES: usize = 10_000;
+
+/// `src` の中のセル `k` を、`dst` にくり返した位置。
+fn tiles_of(k: (u64, u32), src: Range4, dst: Range4, (h, w): (u64, u32)) -> Vec<(u64, u32)> {
+    let mut out = Vec::new();
+    for t in (dst.0..=dst.2).step_by(h as usize) {
+        for l in (dst.1..=dst.3).step_by(w as usize) {
+            let at = (t + k.0 - src.0, l + k.1 - src.1);
+            if at.0 <= dst.2 && at.1 <= dst.3 && out.len() < MAX_TILES {
+                out.push(at);
+            }
+        }
+    }
+    out
 }
 
 impl Workbook {
@@ -142,6 +300,9 @@ impl Workbook {
         if !all {
             return Ok(());
         }
+        if what == What::All && s.view.rows.is_none() && from.view.rows.is_none() {
+            s.put_extra(from, src, dst);
+        }
         // 書式: 列ごとに同じ書式の続きをまとめ、同じ並びの列もまとめる
         type Runs = Vec<(u64, u64, Style)>;
         let mut cols: Vec<(u32, u32, Runs)> = Vec::new();
@@ -210,7 +371,9 @@ impl Workbook {
         for (a, b) in s.source_runs(src.0, src.2) {
             s.styles.clear(Rect::new(a, src.1, b, src.3));
         }
-        s.unmerge(&Rect::new(src.0, src.1, src.2, src.3));
+        let area = Rect::new(src.0, src.1, src.2, src.3);
+        s.unmerge(&area);
+        s.drop_extra(&area);
         let (dr, dc) = (
             at.0 as i64 - src.0 as i64,
             i64::from(at.1) - i64::from(src.1),
@@ -392,6 +555,44 @@ mod tests {
         assert_eq!(text(&d, 0, 0, 3), "=SUM(Sheet2!A5:B5)");
         let v = d.book.sheets[0].get(&d.ctx, 0, 3).unwrap();
         assert_eq!(v, Value::Number(3.0));
+    }
+
+    #[test]
+    fn notes_checks_and_links_follow_the_cells() {
+        let (_, mut d) = setup();
+        d.edit(|b, _| {
+            let x = Arc::make_mut(&mut b.sheets[0].extra);
+            x.notes.insert((1, 0), Arc::default());
+            x.checks.push(Check {
+                ranges: vec![Rect::new(0, 0, 9, 0)],
+                a: Some(Formula::parse("=B1").unwrap()),
+                ..Check::default()
+            });
+            x.links.push(Hyper {
+                range: Some(Rect::new(1, 0, 1, 0)),
+                target: "https://example.com/".into(),
+                ..Hyper::default()
+            });
+            Ok(())
+        })
+        .unwrap();
+        let from = d.book.sheets[0].clone();
+        d.edit(|b, c| b.paste(c, &from, (1, 0, 2, 0), 0, (4, 3, 7, 3), What::All))
+            .unwrap();
+        let x = &d.book.sheets[0].extra;
+        assert!(x.notes.contains_key(&(4, 3)) && x.notes.contains_key(&(6, 3)));
+        assert_eq!(x.notes.len(), 3);
+        assert!(x.link_at(6, 3).is_some() && x.link_at(5, 3).is_none());
+        let c = x.check_at(7, 3).unwrap();
+        assert_eq!(c.ranges, [Rect::new(4, 3, 7, 3)]);
+        assert_eq!(&*c.a.as_ref().unwrap().text, "=E5");
+        d.edit(|b, c| b.move_cells(c, 0, (1, 0, 1, 0), (false, false), 1, (0, 0)))
+            .unwrap();
+        let x = &d.book.sheets[0].extra;
+        assert!(x.check_at(1, 0).is_none() && x.check_at(2, 0).is_some());
+        assert!(!x.notes.contains_key(&(1, 0)) && x.link_at(1, 0).is_none());
+        let y = &d.book.sheets[1].extra;
+        assert!(y.notes.contains_key(&(0, 0)) && y.link_at(0, 0).is_some());
     }
 
     #[test]

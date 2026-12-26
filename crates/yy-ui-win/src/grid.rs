@@ -103,6 +103,10 @@ pub struct Cell {
     pub stretch: Option<(usize, char)>,
     pub bar: Option<BarOut>,
     pub icon: Option<Icon>,
+    /// メモ（`Some(true)` はコメント）の印
+    pub note: Option<bool>,
+    /// オートフィルターのボタン
+    pub drop: Option<ButtonState>,
 }
 
 impl Cell {
@@ -193,6 +197,24 @@ pub struct Scene<'a> {
     pub panes: &'a [Pane],
     /// 固定した部分の幅・高さ（0 なら固定していない）
     pub split: (f32, f32),
+    /// アクティブなセルの、リストから選ぶボタン（DIP。左・上・右・下）
+    pub pick: Option<(f32, f32, f32, f32)>,
+    /// 手前に出す説明（メモ・入力規則・リンク先）
+    pub tips: &'a [Tip],
+}
+
+/// 手前に出す説明の枠（位置は DIP、格子の左上が原点）。
+#[derive(Clone, Debug, Default)]
+pub struct Tip {
+    pub at: (f32, f32),
+    /// 幅・高さ（なければ中身に合わせる）
+    pub size: Option<(f32, f32)>,
+    /// 引き出し線の始まり
+    pub from: Option<(f32, f32)>,
+    pub text: String,
+    /// 始めから太字にする文字数（UTF-16）
+    pub bold: u32,
+    pub fill: (u8, u8, u8),
 }
 
 /// 範囲（上・左・下・右。含む）。
@@ -901,7 +923,7 @@ impl GridPainter {
             );
             self.fill(rt, brush, rect(cx - d, cy - d, cx + d, cy + d), ACTIVE);
         }
-        if let Some((l, t, r, b)) = s.fill_button {
+        for (l, t, r, b) in s.fill_button.into_iter().chain(s.pick) {
             let br = rect(l, t, r, b);
             self.fill(rt, brush, br, HEAD_BG);
             unsafe {
@@ -918,6 +940,130 @@ impl GridPainter {
             }
         }
         self.draw_charts(rt, brush, rect(hw, hh, w, h));
+        for t in s.tips {
+            let _ = self.tip(rt, brush, t, (w, h));
+        }
+    }
+
+    /// 説明の枠を描く。
+    fn tip(
+        &self,
+        rt: &ID2D1RenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        t: &Tip,
+        (w, h): (f32, f32),
+    ) -> Result<()> {
+        const PAD: f32 = 6.0;
+        /// 中身に合わせるときの幅の上限
+        const WIDE: f32 = 300.0;
+        let text: Vec<u16> = t.text.encode_utf16().collect();
+        unsafe {
+            let width = t.size.map_or(WIDE, |s| s.0) - PAD * 2.0;
+            let l = self
+                .dwrite
+                .CreateTextLayout(&text, &self.formats[0], width.max(1.0), 1.0e5)?;
+            l.SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK)?;
+            l.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
+            let all = DWRITE_TEXT_RANGE {
+                startPosition: 0,
+                length: text.len() as u32,
+            };
+            l.SetFontSize(self.size_pt * 96.0 / 72.0 * 0.9, all)?;
+            l.SetFontWeight(
+                DWRITE_FONT_WEIGHT_BOLD,
+                DWRITE_TEXT_RANGE {
+                    startPosition: 0,
+                    length: t.bold,
+                },
+            )?;
+            let mut m = DWRITE_TEXT_METRICS::default();
+            l.GetMetrics(&mut m)?;
+            let (tw, th) = t.size.unwrap_or((
+                m.widthIncludingTrailingWhitespace.min(width) + PAD * 2.0 + 1.0,
+                m.height + PAD * 2.0,
+            ));
+            // 決めた位置のもの以外は、画面の中に収める
+            let (mut x, mut y) = t.at;
+            if t.size.is_none() {
+                x = x.min(w - tw - 2.0).max(0.0);
+                y = y.min(h - th - 2.0).max(0.0);
+            }
+            if let Some((fx, fy)) = t.from {
+                let to = if fx < x { x } else { x + tw };
+                self.line(rt, brush, (fx, fy, to, y), HEAD_FG);
+            }
+            let r = rect(x, y, x + tw, y + th);
+            brush.SetColor(&D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.15,
+            });
+            rt.FillRectangle(&rect(x + 2.0, y + 2.0, x + tw + 2.0, y + th + 2.0), brush);
+            self.fill(rt, brush, r, t.fill);
+            brush.SetColor(&rgb_f(FREEZE));
+            rt.DrawRectangle(&r, brush, 1.0, None);
+            brush.SetColor(&rgb_f(FG));
+            rt.PushAxisAlignedClip(&r, D2D1_ANTIALIAS_MODE_ALIASED);
+            rt.DrawTextLayout(
+                Vector2 {
+                    X: x + PAD,
+                    Y: y + PAD,
+                },
+                &l,
+                brush,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+            );
+            rt.PopAxisAlignedClip();
+        }
+        Ok(())
+    }
+
+    /// セルの角の、メモの印。
+    fn note_mark(&self, rt: &ID2D1RenderTarget, x: f32, y: f32, comment: bool) -> Result<()> {
+        const SIZE: f32 = 6.0;
+        unsafe {
+            let p = self.d2d.CreatePathGeometry()?;
+            let sink = p.Open()?;
+            sink.BeginFigure(Vector2 { X: x - SIZE, Y: y }, D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLine(Vector2 { X: x, Y: y });
+            sink.AddLine(Vector2 { X: x, Y: y + SIZE });
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close()?;
+            let c = if comment { (112, 48, 160) } else { (255, 0, 0) };
+            let brush = rt.CreateSolidColorBrush(&rgb_f(c), None)?;
+            rt.FillGeometry(&p, &brush, None);
+        }
+        Ok(())
+    }
+
+    /// セルの右下に置く、絞り込みのボタン。
+    fn drop_button(
+        &self,
+        rt: &ID2D1RenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        (x, y, w, h): (f32, f32, f32, f32),
+        b: ButtonState,
+    ) {
+        let bw = self.button_w().min(w);
+        let br = rect(
+            x + w - bw - 1.0,
+            (y + h - bw - 1.0).max(y),
+            x + w - 1.0,
+            y + h - 1.0,
+        );
+        let active = b.filtered || b.sorted.is_some();
+        self.fill(rt, brush, br, if active { BUTTON_ON_BG } else { BUTTON_BG });
+        unsafe {
+            brush.SetColor(&rgb_f(GRID));
+            rt.DrawRectangle(&br, brush, 1.0, None);
+        }
+        let glyph = match (b.filtered, b.sorted) {
+            (_, Some(false)) => "↑",
+            (_, Some(true)) => "↓",
+            _ => "▼",
+        };
+        self.text(rt, brush, glyph, 3, br, if active { BG } else { HEAD_FG });
     }
 }
 

@@ -326,6 +326,16 @@ impl App {
         st
     }
 
+    /// 条件付き書式も含めた書式と、アイコン（絞り込みをしないときの位置）。
+    pub(super) fn shown_style(&self, row: u64, col: u32) -> (Style, Option<yy_sheet::cond::Icon>) {
+        let mut st = self.sheet().styles.at(row, col);
+        let out = self.looks.view.as_ref().and_then(|v| v.1.get(row, col));
+        if let Some(o) = out {
+            st.apply(&o.style);
+        }
+        (st, out.and_then(|o| o.icon))
+    }
+
     /// 描くセルを作る。`width` は幅（DIP）、`tall` は高くした行か（Excel の寸法でないシートで折り返す）。
     fn compose(&self, row: u64, col: u32, width: f32, tall: bool, tables: &Tables<'_>) -> Cell {
         let s = self.sheet();
@@ -366,6 +376,11 @@ impl App {
             icon: out.and_then(|o| o.icon),
             ..Cell::default()
         };
+        let src = s.source_row(row);
+        cell.note = s.extra.notes.get(&(src, col)).map(|n| !n.posts.is_empty());
+        cell.drop = s
+            .filter_button(src, col)
+            .map(|(filtered, sorted)| ButtonState { filtered, sorted });
         for (side, b) in cell.borders.iter_mut().enumerate() {
             *b = st.line(side).map(|l| {
                 let c = if l.color == NO_COLOR { 0 } else { l.color };
