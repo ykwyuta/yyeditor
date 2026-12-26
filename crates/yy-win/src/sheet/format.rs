@@ -148,6 +148,10 @@ fn apply(layers: impl Fn(Rect) -> Vec<(Rect, Style)>) {
 
 /// 選択範囲に同じ書式を付ける。
 pub(super) fn apply_style(style: Style) {
+    // 入力中は、選んでいる文字だけに付ける
+    if with(|a| a.rich_style(&style)) == Some(true) {
+        return;
+    }
     apply(|r| vec![(r, style.clone())]);
 }
 
@@ -197,9 +201,14 @@ fn active_style() -> Option<Active> {
 
 /// 太字・斜体・下線・取り消し線・折り返しを切り替える（アクティブなセルの逆にする）。
 pub(super) fn toggle(id: u16) {
-    let Some((_, st, ..)) = active_style() else {
+    let Some((_, mut st, ..)) = active_style() else {
         return;
     };
+    if id != ID_WRAP
+        && let Some(now) = with(|a| a.rich_now()).flatten()
+    {
+        st = now;
+    }
     let mut style = Style::default();
     let flip = |v: Option<bool>| Some(!v.unwrap_or(false));
     match id {
@@ -399,7 +408,7 @@ const BORDERS: [(Option<BorderPreset>, &str); 8] = [
     (Some(BorderPreset::Right), "右"),
 ];
 
-const LINES: [(LineStyle, &str); 13] = [
+pub(super) const LINES: [(LineStyle, &str); 13] = [
     (LineStyle::Thin, "細線"),
     (LineStyle::Medium, "中線"),
     (LineStyle::Thick, "太線"),

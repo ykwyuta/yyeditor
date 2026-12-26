@@ -96,6 +96,9 @@ pub(super) fn menu() -> Result<HMENU> {
             .map(Set::label);
         sub("アイコンセット(&I)", from(ICON, icons))?;
         let _ = AppendMenuW(top, MF_SEPARATOR, 0, None);
+        add(top, ruleui::ID_RULE_NEW, "新しい規則(&N)...");
+        add(top, ruleui::ID_RULES, "規則の管理・編集(&R)...");
+        let _ = AppendMenuW(top, MF_SEPARATOR, 0, None);
         add(top, ID_CLEAR, "選択範囲の規則を消す(&C)");
         add(top, ID_CLEAR_ALL, "シートの規則をすべて消す(&A)");
         Ok(top)
@@ -103,7 +106,7 @@ pub(super) fn menu() -> Result<HMENU> {
 }
 
 /// Excel の既定の書式（濃い赤の文字、明るい赤の背景）。
-fn red() -> Style {
+pub(super) fn red() -> Style {
     Style {
         fill: Some(0xFFC7CE),
         color: Some(0x9C0006),
@@ -132,7 +135,7 @@ pub(super) fn command(id: u16) -> bool {
 }
 
 /// 尋ねた値の式。数値・日付でなければ文字列とみなす。
-fn value_formula(text: &str, sys: DateSystem) -> std::result::Result<Formula, String> {
+pub(super) fn value_formula(text: &str, sys: DateSystem) -> std::result::Result<Formula, String> {
     if is_formula(text) {
         return Formula::parse(text);
     }
@@ -253,7 +256,7 @@ fn kind(id: u16) -> Option<std::result::Result<Kind, String>> {
 }
 
 /// Excel の既定のデータバー（グラデーションと枠）。
-fn bar(color: Rgb) -> Bar {
+pub(super) fn bar(color: Rgb) -> Bar {
     Bar {
         min: Limit::new(LimitKind::AutoMin, None),
         max: Limit::new(LimitKind::AutoMax, None),

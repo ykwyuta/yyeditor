@@ -229,7 +229,10 @@ fn need(id: u16) -> Need {
         | ID_FONT_COLOR
         | ID_CLEAR_FORMAT
         | ID_BORDER_BASE..=89
-        | condui::BASE..=condui::ID_LAST => Name("formatCells"),
+        | condui::BASE..=condui::ID_LAST
+        | styleui::ID_SUPER..=styleui::ID_DIAGONAL
+        | ruleui::ID_RULES
+        | ruleui::ID_RULE_NEW => Name("formatCells"),
         ID_ROW_HEIGHT | ID_ROW_AUTOFIT | ID_ROW_HEIGHT_RESET | ID_HIDE_ROWS | ID_SHOW_ROWS => {
             Name("formatRows")
         }

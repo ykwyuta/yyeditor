@@ -3,10 +3,19 @@
 //! 項目は上から順に、左に名前・右に入力の欄を置く。縦に入りきらなければ列を分ける。値が正しくなければ
 //! 知らせて、開いたままにする。
 
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::Controls::{BST_CHECKED, CheckDlgButton, EM_SETSEL, IsDlgButtonChecked};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    COLOR_GRAYTEXT, COLOR_WINDOW, CreateSolidBrush, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
+    DeleteObject, DrawFocusRect, DrawTextW, FillRect, FrameRect, GetSysColorBrush, HGDIOBJ,
+    InvalidateRect, SetBkMode, TRANSPARENT,
+};
+use windows::Win32::UI::Controls::{
+    BST_CHECKED, CheckDlgButton, DRAWITEMSTRUCT, EM_SETSEL, IsDlgButtonChecked, ODS_FOCUS,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::HSTRING;
+
+use yy_sheet::style::Rgb;
 
 use super::filter::{add_string, message, run, send, state};
 use crate::goto::{CLASS_BUTTON, CLASS_EDIT, CLASS_STATIC, Template};
@@ -36,6 +45,8 @@ enum Kind {
     Choice(Vec<String>, usize),
     /// 選ぶことも書くこともできる欄
     Combo(Vec<String>, String),
+    /// 色（`None` の名前があれば、色なしも選べる）
+    Color(Option<Rgb>, Option<String>),
     /// 一覧（選んだもの・行の数・複数選べる）
     List(Vec<(String, bool)>, i16, bool),
 }
@@ -57,6 +68,7 @@ enum Value {
     Text(String),
     On(bool),
     Pick(Vec<usize>),
+    Color(Option<Rgb>),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -90,6 +102,13 @@ impl Answers {
         }
     }
 
+    pub(super) fn color(&self, i: usize) -> Option<Rgb> {
+        match self.values[i] {
+            Value::Color(c) => c,
+            _ => None,
+        }
+    }
+
     /// 数（書かれていなければ `None`、数でなければエラー）。
     pub(super) fn number(&self, i: usize, name: &str) -> Result<Option<f64>, String> {
         let t = self.text(i).trim();
@@ -108,6 +127,8 @@ type Check<'a> = &'a dyn Fn(&Answers) -> Result<(), String>;
 struct State<'a> {
     form: &'a Form,
     check: Check<'a>,
+    /// 項目ごとの、選んでいる色
+    colors: Vec<Option<Rgb>>,
     result: Option<Answers>,
 }
 
@@ -158,6 +179,11 @@ impl Form {
         self.add(name, Kind::Combo(all, now.to_owned()))
     }
 
+    /// 色を選ぶ欄。`none` は、色なしの名前（選べなければ `None`）。
+    pub(super) fn color(&mut self, name: &str, now: Option<Rgb>, none: Option<&str>) -> usize {
+        self.add(name, Kind::Color(now, none.map(str::to_owned)))
+    }
+
     /// 1 つを選ぶ一覧。
     pub(super) fn list<T: AsRef<str>>(
         &mut self,
@@ -197,6 +223,14 @@ impl Form {
         let mut st = State {
             form: self,
             check,
+            colors: self
+                .items
+                .iter()
+                .map(|(_, k)| match k {
+                    Kind::Color(c, _) => *c,
+                    _ => None,
+                })
+                .collect(),
             result: None,
         };
         run(&self.template(), owner, &mut st, Some(form_proc));
@@ -226,7 +260,8 @@ impl Form {
         let need = extra.iter().map(|w| w + 4).sum::<i16>() + 2 * 58 + 14;
         let width = ((col + 1) * COL_W + 4).max(need);
         let mut t = Template::dialog(&self.title, width, bottom + 24);
-        let full = COL_W - 10;
+        // ボタンが多くて広いときは、1 列の欄も広げる
+        let full = if col == 0 { width - 14 } else { COL_W - 10 };
         let border = (WS_BORDER | WS_TABSTOP).0;
         for (i, ((name, k), (x, y))) in self.items.iter().zip(at).enumerate() {
             let id = FIRST + i as u16;
@@ -255,6 +290,11 @@ impl Form {
                     };
                     let style = border | (ES_AUTOHSCROLL | secret) as u32;
                     t.item(style, cx, y, cw, 13, id, CLASS_EDIT, "");
+                }
+                Kind::Color(..) => {
+                    label(x, y + 2, NAME_W - 3, 10);
+                    let style = WS_TABSTOP.0 | BS_OWNERDRAW as u32;
+                    t.item(style, cx, y, cw.min(110), 13, id, CLASS_BUTTON, name);
                 }
                 Kind::Lines(..) => {
                     label(x, y + 2, NAME_W - 3, 20);
@@ -313,7 +353,7 @@ impl Form {
                 let _ = SetDlgItemTextW(hwnd, i32::from(id), &HSTRING::from(t));
             };
             match k {
-                Kind::Note(_) | Kind::Secret => {}
+                Kind::Note(_) | Kind::Secret | Kind::Color(..) => {}
                 Kind::Text(t) | Kind::Lines(t, _) => set(t),
                 Kind::Check(on) => {
                     if *on {
@@ -349,11 +389,12 @@ impl Form {
         }
     }
 
-    fn read(&self, hwnd: HWND) -> Vec<Value> {
+    fn read(&self, hwnd: HWND, colors: &[Option<Rgb>]) -> Vec<Value> {
         let one = |(i, (_, k)): (usize, &(String, Kind))| {
             let id = FIRST + i as u16;
             match k {
                 Kind::Note(_) => Value::None,
+                Kind::Color(..) => Value::Color(colors[i]),
                 Kind::Text(_) | Kind::Secret | Kind::Lines(..) | Kind::Combo(..) => {
                     let h = unsafe { GetDlgItem(Some(hwnd), i32::from(id)) };
                     Value::Text(h.map_or(String::new(), super::entry_text))
@@ -409,11 +450,20 @@ extern "system" fn form_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 let list = item.and_then(|i| st.form.items.get(i));
                 let twice =
                     note == LBN_DBLCLK && matches!(list, Some((_, Kind::List(_, _, false))));
+                if let (Some((_, Kind::Color(_, none))), Some(i)) = (list, item) {
+                    if let Some(c) = choose(hwnd, id, st.colors[i], none.as_deref()) {
+                        st.colors[i] = c;
+                        if let Ok(h) = GetDlgItem(Some(hwnd), i32::from(id)) {
+                            let _ = InvalidateRect(Some(h), None, true);
+                        }
+                    }
+                    return 1;
+                }
                 let button = id.checked_sub(BUTTON).map(usize::from);
                 let button = button.filter(|b| *b < st.form.buttons.len());
                 if id == IDOK_ || twice || button.is_some() {
                     let a = Answers {
-                        values: st.form.read(hwnd),
+                        values: st.form.read(hwnd, &st.colors),
                         button,
                     };
                     if button.is_none()
@@ -432,7 +482,117 @@ extern "system" fn form_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 }
                 0
             }
+            WM_DRAWITEM if GetWindowLongPtrW(hwnd, GWLP_USERDATA) != 0 => {
+                let d = &*(lparam.0 as *const DRAWITEMSTRUCT);
+                let st = state::<State<'_>>(hwnd);
+                let i = (d.CtlID as usize).wrapping_sub(usize::from(FIRST));
+                if let Some((_, Kind::Color(_, none))) = st.form.items.get(i) {
+                    draw_color(d, st.colors[i], none.as_deref().unwrap_or(""));
+                    return 1;
+                }
+                0
+            }
             _ => 0,
         }
+    }
+}
+
+/// よく使う色。
+const COLORS: [(&str, Rgb); 14] = [
+    ("黒", 0),
+    ("白", 0xFF_FFFF),
+    ("灰色", 0x80_8080),
+    ("薄い灰色", 0xD9_D9D9),
+    ("濃い赤", 0xC0_0000),
+    ("赤", 0xFF_0000),
+    ("オレンジ", 0xFF_C000),
+    ("黄", 0xFF_FF00),
+    ("黄緑", 0x92_D050),
+    ("緑", 0x00_B050),
+    ("水色", 0x00_B0F0),
+    ("青", 0x00_70C0),
+    ("紺", 0x00_2060),
+    ("紫", 0x70_30A0),
+];
+
+/// 色をメニューから選ぶ（やめたら `None`）。
+fn choose(hwnd: HWND, id: u16, now: Option<Rgb>, none: Option<&str>) -> Option<Option<Rgb>> {
+    unsafe {
+        let m = CreatePopupMenu().ok()?;
+        let add = |i: usize, t: &str, on: bool| {
+            let flag = if on {
+                MF_STRING | MF_CHECKED
+            } else {
+                MF_STRING
+            };
+            let _ = AppendMenuW(m, flag, i, &HSTRING::from(t));
+        };
+        if let Some(t) = none {
+            add(1, t, now.is_none());
+        }
+        for (i, (t, c)) in COLORS.iter().enumerate() {
+            add(i + 10, t, now == Some(*c));
+        }
+        add(2, "その他の色...", false);
+        let mut r = RECT::default();
+        if let Ok(h) = GetDlgItem(Some(hwnd), i32::from(id)) {
+            let _ = GetWindowRect(h, &mut r);
+        }
+        let n = TrackPopupMenu(m, TPM_RETURNCMD, r.left, r.bottom, Some(0), hwnd, None);
+        let _ = DestroyMenu(m);
+        match n.0 {
+            0 => None,
+            1 => Some(None),
+            2 => super::format::pick_color(hwnd, now.unwrap_or(0)).map(Some),
+            i => COLORS.get(i as usize - 10).map(|c| Some(c.1)),
+        }
+    }
+}
+
+/// 色の欄（色の見本と、名前か番号）を描く。
+fn draw_color(d: &DRAWITEMSTRUCT, c: Option<Rgb>, none: &str) {
+    unsafe {
+        let mut r = d.rcItem;
+        FillRect(d.hDC, &r, GetSysColorBrush(COLOR_WINDOW));
+        FrameRect(d.hDC, &r, GetSysColorBrush(COLOR_GRAYTEXT));
+        if d.itemState.0 & ODS_FOCUS.0 != 0 {
+            let f = RECT {
+                left: r.left + 2,
+                top: r.top + 2,
+                right: r.right - 2,
+                bottom: r.bottom - 2,
+            };
+            let _ = DrawFocusRect(d.hDC, &f);
+        }
+        let h = r.bottom - r.top;
+        if let Some(c) = c {
+            let b = CreateSolidBrush(super::format::colorref(c));
+            let s = RECT {
+                left: r.left + 5,
+                top: r.top + 5,
+                right: r.left + 5 + h * 2,
+                bottom: r.bottom - 5,
+            };
+            FillRect(d.hDC, &s, b);
+            FrameRect(d.hDC, &s, GetSysColorBrush(COLOR_GRAYTEXT));
+            let _ = DeleteObject(HGDIOBJ(b.0));
+            r.left += h * 2 + 5;
+        }
+        let t = match c {
+            None => none.to_owned(),
+            Some(c) => match COLORS.iter().find(|x| x.1 == c) {
+                Some(x) => x.0.to_owned(),
+                None => format!("#{c:06X}"),
+            },
+        };
+        r.left += 6;
+        SetBkMode(d.hDC, TRANSPARENT);
+        let mut w: Vec<u16> = t.encode_utf16().collect();
+        DrawTextW(
+            d.hDC,
+            &mut w,
+            &mut r,
+            DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+        );
     }
 }

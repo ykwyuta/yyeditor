@@ -29,8 +29,11 @@ mod nav;
 mod paint;
 mod palette;
 mod remotefile;
+mod richui;
+mod ruleui;
 mod shapeui;
 mod sheetui;
+mod styleui;
 mod tableui;
 mod tabsui;
 mod view;
@@ -217,6 +220,8 @@ struct Editor {
     cell: (u64, u32),
     /// 文字の入力で始めた（矢印で確定して移動する）
     enter_mode: bool,
+    /// 文字ごとの書式を入れられる欄なら、セルの書式
+    rich: Option<Box<yy_sheet::style::Style>>,
 }
 
 /// 見ている所と選択範囲。
@@ -604,6 +609,10 @@ fn create_menu() -> Result<HMENU> {
         add(fmt, ID_FONT_COLOR, "文字の色(&C)...");
         add(fmt, ID_UNDERLINE, "下線(&U)\tCtrl+U");
         add(fmt, ID_STRIKE, "取り消し線(&K)\tCtrl+5");
+        add(fmt, styleui::ID_SUPER, "上付き文字(&P)");
+        add(fmt, styleui::ID_SUB, "下付き文字(&Q)");
+        add(fmt, styleui::ID_EFFECT, "網かけ・グラデーション(&S)...");
+        add(fmt, styleui::ID_DIAGONAL, "斜めの罫線(&X)...");
         add(fmt, ID_WRAP, "折り返して全体を表示(&W)");
         sep(fmt);
         add(fmt, ID_MERGE_CENTER, "セルを結合して中央揃え(&M)");
@@ -2261,7 +2270,11 @@ impl App {
                 font,
                 cell: (r, c),
                 enter_mode,
+                rich: None,
             });
+        }
+        if initial.is_none() {
+            self.rich_open();
         }
         self.fit_editor();
         self.invalidate();
@@ -2361,11 +2374,17 @@ impl App {
     fn end_edit(&mut self, commit: bool) -> bool {
         self.shape_text_end();
         let cell = self.editor.as_ref().map(|e| e.cell);
+        let base = |e: &Editor| Some(richui::read_runs(e.hwnd, e.rich.as_deref()?));
+        let runs = self.editor.as_ref().filter(|_| commit).and_then(base);
         let Some(text) = self.close_editor() else {
             return true;
         };
         if commit && let Some((r, c)) = cell {
-            self.set_cell(r, c, &text)
+            let ok = self.set_cell(r, c, &text);
+            if let Some(runs) = runs.filter(|_| ok) {
+                self.rich_commit((r, c), runs);
+            }
+            ok
         } else {
             // 数式バーに映していた入力を戻す
             self.sync_formula();
@@ -2415,6 +2434,8 @@ impl App {
         if let Some(done) = self.reject(r, c, text) {
             return done;
         }
+        let at = (self.sheet().source_row(r), c);
+        let runs = self.sheet().rich.get(&at).cloned();
         let sheet = self.sheet;
         let res = if is_formula(text) {
             let mut bad = None;
@@ -2501,6 +2522,10 @@ impl App {
                 self.doc.join_last();
             }
             self.set_row_lines(&[r], |a, r| a.fit_lines(r).max(a.sheet().row_lines(r)));
+        }
+        // 文字を直しても、変えていない所の書式は残す（Excel と同じ）
+        if ok && let Some(x) = runs.and_then(|x| richui::follow(&x, text)) {
+            self.rich_commit((r, c), x.runs);
         }
         if ok && !text.is_empty() {
             let src = self.sheet().source_row(r);
@@ -3849,6 +3874,8 @@ fn command(id: u16) {
         || sheetui::command(id)
         || cellui::command(id)
         || tableui::command(id)
+        || styleui::command(id)
+        || ruleui::command(id)
     {
         return;
     }
@@ -4218,6 +4245,7 @@ fn key_hook(msg: &MSG) -> bool {
             VK_DOWN if enter_mode => mv(1, 0),
             VK_LEFT if enter_mode => mv(0, -1),
             VK_RIGHT if enter_mode => mv(0, 1),
+            _ if richui::key(h, vk, shift, ctrl) => {}
             _ => return ctrl && now_key(vk, shift),
         }
         return true;
