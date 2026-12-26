@@ -258,6 +258,7 @@ fn need(id: u16) -> Need {
         | ID_AUTO_LAYOUT
         | ID_CATALOG_APPLY
         | ID_GROUP..=ID_CLEAR_OUTLINE
+        | tableui::ID_TABLE..=tableui::ID_TABLE_DROP
         | ID_OUTLINE_SIDE => Name(""),
         _ => Free,
     }

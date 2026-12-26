@@ -189,6 +189,10 @@ impl App {
         self.select((dst.0, dst.1), (dst.2, dst.3));
         self.whole = whole;
         self.after_edit();
+        if self.sheet().view.rows.is_none() && what != What::Formats && whole == (false, false) {
+            let area = yy_sheet::style::Rect::new(dst.0, dst.1, dst.2, dst.3);
+            self.table_follow(area, false);
+        }
         set_status(match (moves, what) {
             (true, _) => "移しました",
             (_, What::Values) => "値だけを貼り付けました",

@@ -636,7 +636,7 @@ impl Sheet {
     }
 
     /// 絞り込みをしないときの格子の位置に式を入れる。
-    fn set_formula_source(
+    pub(crate) fn set_formula_source(
         &mut self,
         ctx: &Context,
         row: u64,

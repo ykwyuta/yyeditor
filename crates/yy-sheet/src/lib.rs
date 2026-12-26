@@ -48,6 +48,7 @@ pub mod sheets;
 pub mod store;
 pub mod style;
 pub mod table_look;
+pub mod tableedit;
 pub mod tables;
 pub mod value;
 pub mod xlsx;

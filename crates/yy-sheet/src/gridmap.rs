@@ -203,6 +203,12 @@ impl<K: Pos, V: Clone> GridMap<K, V> {
         });
     }
 
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (&K, &mut V)> {
+        self.blocks
+            .values_mut()
+            .flat_map(|b| Arc::make_mut(b).map.iter_mut())
+    }
+
     pub fn values_mut(&mut self) -> impl Iterator<Item = &mut V> {
         self.blocks
             .values_mut()

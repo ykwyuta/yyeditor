@@ -31,6 +31,7 @@ mod palette;
 mod remotefile;
 mod shapeui;
 mod sheetui;
+mod tableui;
 mod tabsui;
 mod view;
 mod workspace;
@@ -667,6 +668,20 @@ fn create_menu() -> Result<HMENU> {
             MF_POPUP,
             sheetui::outline_menu()?.0 as usize,
             &HSTRING::from("グループ化・アウトライン(&O)"),
+        )?;
+        let table = CreatePopupMenu()?;
+        for (id, t) in tableui::MENU {
+            if id == 0 {
+                sep(table);
+            } else {
+                add(table, id, t);
+            }
+        }
+        AppendMenuW(
+            data,
+            MF_POPUP,
+            table.0 as usize,
+            &HSTRING::from("テーブルと名前(&B)"),
         )?;
         add(data, ID_DEDUP, "重複の削除(&U)...");
         add(data, ID_FIXED_LAYOUT, "固定長のレイアウト(&Y)...");
@@ -1990,6 +2005,9 @@ impl App {
     /// Enter・Tab での移動。範囲を選んでいれば、その中を回る（Excel と同じ）。
     fn advance(&mut self, dr: i64, dc: i64) {
         if self.one_cell() {
+            if (dr, dc) == (0, 1) && self.table_tab() {
+                return;
+            }
             let tab = self.tab_from;
             let keep = (dc != 0).then(|| tab.unwrap_or(self.cur.1));
             let (r, c) = self.step(dr, dc);
@@ -2483,6 +2501,11 @@ impl App {
                 self.doc.join_last();
             }
             self.set_row_lines(&[r], |a, r| a.fit_lines(r).max(a.sheet().row_lines(r)));
+        }
+        if ok && !text.is_empty() {
+            let src = self.sheet().source_row(r);
+            let at = yy_sheet::style::Rect::new(src, c, src, c);
+            self.table_follow(at, is_formula(text));
         }
         self.after_edit();
         ok
@@ -3821,7 +3844,12 @@ fn command(id: u16) {
     if sheetui::refused(id) {
         return;
     }
-    if bar::command(id) || tabsui::command(id) || sheetui::command(id) || cellui::command(id) {
+    if bar::command(id)
+        || tabsui::command(id)
+        || sheetui::command(id)
+        || cellui::command(id)
+        || tableui::command(id)
+    {
         return;
     }
     if workspace::command(id) || delimui::command(id) || chartui::command(id) || condui::command(id)
@@ -4275,6 +4303,8 @@ fn key_hook(msg: &MSG) -> bool {
         let grid = with(|a| a.grid == msg.hwnd) == Some(true);
         let id = match vk {
             VK_F3 if !ctrl => ID_FIND_NEXT,
+            VK_F3 if shift => tableui::ID_NAMES_FROM,
+            VK_F3 => tableui::ID_NAMES,
             VK_F2 if grid && shift && !ctrl => cellui::ID_NOTE,
             VK_F5 if !ctrl && !shift => ID_GOTO,
             VK_F11 if shift && !ctrl => ID_ADD_SHEET,
@@ -4358,6 +4388,8 @@ fn shortcut(msg: &MSG, vk: VIRTUAL_KEY, shift: bool) -> bool {
         (VK_9, true) => ID_SHOW_ROWS,
         (VK_E, true) => workspace::ID_SIDEBAR,
         (VK_K, false) => cellui::ID_LINK,
+        (VK_T, false) => tableui::ID_TABLE,
+        (VK_T, true) => tableui::ID_TABLE_TOTALS,
         // コピー・貼り付けは格子にフォーカスがあるときだけ（数式バーの EDIT では EDIT に任せる）
         (VK_C | VK_X | VK_V, false) => {
             let Some(grid) = with(|a| a.grid) else {
