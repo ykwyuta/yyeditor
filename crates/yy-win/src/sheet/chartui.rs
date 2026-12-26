@@ -107,6 +107,9 @@ pub(super) struct Live {
     pub(super) now: Frame,
 }
 
+/// 左・上・右・下。
+type Box4 = (f32, f32, f32, f32);
+
 /// 図形を作ったときの大きさ（変わったら作り直す）。
 type ShapeKey = (u32, u32, u32);
 
@@ -240,19 +243,55 @@ impl App {
 
     /// 角の位置（DIP）。
     pub(super) fn chart_corner(&self, c: &Corner) -> (f32, f32) {
+        self.corner_in(c, self.side_of(c))
+    }
+
+    /// 角が、固定した枠の中（行・列）にあるか。
+    pub(super) fn side_of(&self, c: &Corner) -> (bool, bool) {
+        let (r, k) = self.frozen();
+        (c.row < r, c.col < k)
+    }
+
+    /// 固定した側（`side`）か、動く側の並びでの、角の位置（DIP）。
+    fn corner_in(&self, c: &Corner, side: (bool, bool)) -> (f32, f32) {
         (
-            self.header_w + self.cols_width(self.left, c.col) + self.col_dip(c.col) * c.x.min(1.0),
-            self.painter.row_h
-                + self.rows_height(self.top, c.row)
-                + self.row_dip(c.row) * c.y.min(1.0),
+            self.header_w + self.col_x(c.col, side.1) + self.col_dip(c.col) * c.x.min(1.0),
+            self.painter.row_h + self.row_y(c.row, side.0) + self.row_dip(c.row) * c.y.min(1.0),
+        )
+    }
+
+    /// 位置（DIP）が、固定した枠の中（行・列）か。
+    fn side_at(&self, x: f32, y: f32) -> (bool, bool) {
+        let (w, h) = self.frozen_size();
+        let (r, c) = self.frozen();
+        (
+            r > 0 && y - self.painter.row_h < h,
+            c > 0 && x - self.header_w < w,
         )
     }
 
     /// 位置（DIP）の角。表の外（左・上）は端にする。
     pub(super) fn corner_at(&self, x: f32, y: f32) -> Corner {
+        self.corner_from(x, y, self.side_at(x, y))
+    }
+
+    /// 図の枠の左上・右下の角（右下は、左上と同じ側の並びで測る）。
+    pub(super) fn corners_at(&self, b: (f32, f32, f32, f32)) -> (Corner, Corner) {
+        let side = self.side_at(b.0, b.1);
+        (
+            self.corner_from(b.0, b.1, side),
+            self.corner_from(b.2, b.3, side),
+        )
+    }
+
+    fn corner_from(&self, x: f32, y: f32, side: (bool, bool)) -> Corner {
         let mut out = Corner::default();
         let mut x = x - self.header_w;
-        let mut col = self.left;
+        let mut col = 0;
+        if !side.1 {
+            col = self.left;
+            x -= self.frozen_size().0;
+        }
         while x < 0.0 && col > 0 {
             col -= 1;
             x += self.col_dip(col);
@@ -269,7 +308,11 @@ impl App {
             col += 1;
         }
         let mut y = y - self.painter.row_h;
-        let mut row = self.top;
+        let mut row = 0;
+        if !side.0 {
+            row = self.top;
+            y -= self.frozen_size().1;
+        }
         while y < 0.0 && row > 0 {
             row = self.prev_row(row - 1).unwrap_or(0);
             y += self.row_dip(row);
@@ -293,6 +336,12 @@ impl App {
         if let Some(l) = self.charts.live.iter().find(|l| l.pick == p) {
             return l.now;
         }
+        if self.chart_sheet() {
+            // グラフだけのシートでは、窓いっぱいに出す
+            let (w, h) = self.size_px;
+            let all = (0.0, 0.0, self.painter.to_dip(w), self.painter.to_dip(h));
+            return Frame::of(all, 0.0, (false, false));
+        }
         // 図形は、幅か高さのないもの（まっすぐな線）もある
         let (from, to, min, turn) = match p {
             Pick::Chart(i) => {
@@ -305,7 +354,7 @@ impl App {
             }
         };
         let (l, t) = self.chart_corner(from);
-        let (r, b) = self.chart_corner(to);
+        let (r, b) = self.corner_in(to, self.side_of(from));
         let b = (l, t, r.max(l + min), b.max(t + min));
         Frame::of(b, turn.angle, (turn.flip_h, turn.flip_v))
     }
@@ -398,6 +447,7 @@ impl App {
             self.place_all();
             self.painter.charts.push(ChartBox {
                 at,
+                clip: None,
                 content,
                 marks: None,
             });
@@ -445,11 +495,8 @@ impl App {
                 Pick::Chart(_) => 0.0,
                 Pick::Shape(_) => (at.2 - at.0).max(at.3 - at.1) + 40.0,
             };
-            if at.0 - out > w
-                || at.1 - out > h
-                || at.2 + out < self.header_w
-                || at.3 + out < self.painter.row_h
-            {
+            let panes = self.panes_of(p, at, out, (w, h));
+            if panes.is_empty() {
                 continue;
             }
             // 動かす間の計算の誤差で作り直さないように、細かい端数を落とす
@@ -477,8 +524,95 @@ impl App {
             };
             let marked = old.is_none() && editing.is_none() && self.charts.selected.contains(&p);
             let marks = marked.then(|| self.marks_of(p, &f));
-            self.painter.charts.push(ChartBox { at, content, marks });
+            let picture = match &content {
+                Picture::Chart(s) => (Some(s.clone()), None),
+                Picture::Shape(s) => (None, Some(s.clone())),
+            };
+            // 固定した枠にまたがる図は、部分ごとに分けて描く
+            for (k, (dx, dy, clip)) in panes.into_iter().enumerate() {
+                let content = match &picture {
+                    (Some(s), _) => Picture::Chart(s.clone()),
+                    (_, Some(s)) => Picture::Shape(s.clone()),
+                    _ => continue,
+                };
+                self.painter.charts.push(ChartBox {
+                    at: (at.0 + dx, at.1 + dy, at.2 + dx, at.3 + dy),
+                    clip,
+                    content,
+                    marks: marks.clone().filter(|_| k == 0),
+                });
+            }
         }
+    }
+
+    /// 図を出す部分（枠からのずれと、出してよい範囲）。`frame_of` の位置のある部分を先にする。
+    fn panes_of(
+        &self,
+        p: Pick,
+        at: Box4,
+        out: f32,
+        (w, h): (f32, f32),
+    ) -> Vec<(f32, f32, Option<Box4>)> {
+        let hits = |b: Box4, a: Box4| {
+            b.0 - out <= a.2 && b.1 - out <= a.3 && b.2 + out >= a.0 && b.3 + out >= a.1
+        };
+        let (hw, hh) = (self.header_w, self.painter.row_h);
+        if self.chart_sheet() {
+            return if p == Pick::Chart(0) {
+                vec![(0.0, 0.0, Some((0.0, 0.0, w, h)))]
+            } else {
+                Vec::new()
+            };
+        }
+        let (fr, fc) = self.frozen();
+        if (fr, fc) == (0, 0) {
+            let a = (hw, hh, w, h);
+            return if hits(at, a) {
+                vec![(0.0, 0.0, None)]
+            } else {
+                Vec::new()
+            };
+        }
+        let from = match p {
+            Pick::Chart(i) => self.sheet().charts[i].from,
+            Pick::Shape(i) => self.sheet().shapes[i].from,
+        };
+        let live = self.charts.live.iter().any(|l| l.pick == p);
+        let base = if live {
+            self.side_at(at.0, at.1)
+        } else {
+            self.side_of(&from)
+        };
+        // 固定した側の並びから見た、動く側の並びのずれ
+        let (fw, fh) = self.frozen_size();
+        let shift = (
+            fw - self.cols_width(0, self.left),
+            fh - self.rows_height(0, self.top),
+        );
+        let mut list = Vec::new();
+        for y in [base.0, !base.0] {
+            for x in [base.1, !base.1] {
+                if (y && fr == 0) || (x && fc == 0) {
+                    continue;
+                }
+                let d = |fixed: bool, base: bool, s: f32| match (base, fixed) {
+                    (true, false) => s,
+                    (false, true) => -s,
+                    _ => 0.0,
+                };
+                let (dx, dy) = (d(x, base.1, shift.0), d(y, base.0, shift.1));
+                let area = (
+                    if x { hw } else { hw + fw },
+                    if y { hh } else { hh + fh },
+                    if x { hw + fw } else { w },
+                    if y { hh + fh } else { h },
+                );
+                if hits((at.0 + dx, at.1 + dy, at.2 + dx, at.3 + dy), area) {
+                    list.push((dx, dy, Some(area)));
+                }
+            }
+        }
+        list
     }
 
     fn shape_items(&mut self, i: usize, o: &Object, size: (f32, f32)) -> Arc<Vec<Item>> {
@@ -555,6 +689,9 @@ impl App {
         if self.sheet().charts.is_empty() && self.sheet().shapes.is_empty() {
             return None;
         }
+        if self.chart_sheet() {
+            return Some((Pick::Chart(0), How::Move));
+        }
         for p in self.picked().into_iter().rev() {
             let m = self.marks_of(p, &self.frame_of(p));
             let find = |list: &[(f32, f32)]| list.iter().position(|q| near(*q, at));
@@ -619,6 +756,13 @@ impl App {
         {
             self.charts.selected = vec![pick];
             self.shape_text_begin(i, "");
+            return true;
+        }
+        if self.chart_sheet() || (how != How::Draw && self.denied("objects")) {
+            // 選ぶだけ（動かさない）
+            self.charts.selected = vec![pick];
+            self.sync_formula();
+            self.invalidate();
             return true;
         }
         let more = held(VK_SHIFT) || held(VK_CONTROL);
@@ -928,8 +1072,7 @@ impl App {
         // 前のグラフとぴったり重ならないようにずらす
         let shift = (self.sheet().charts.len() % 8) as f32 * 16.0;
         let (l, t) = (l + shift, t + shift);
-        c.from = self.corner_at(l, t);
-        c.to = self.corner_at(l + SIZE.0, t + SIZE.1);
+        (c.from, c.to) = self.corners_at((l, t, l + SIZE.0, t + SIZE.1));
         let sheet = self.sheet;
         self.doc
             .edit(|b, _| {
@@ -1546,6 +1689,11 @@ fn ask_text(title: &str, prompt: &str, get: impl FnOnce(&Chart) -> String) -> Op
 }
 
 /// メニュー・ショートカット。グラフのものなら `true`。
+/// 図を変える命令か（保護したシートで断る）。
+pub(super) fn edits(id: u16) -> bool {
+    (310..=399).contains(&id) || (470..=599).contains(&id) || (ID_INSERT..1200).contains(&id)
+}
+
 pub(super) fn command(id: u16) -> bool {
     let nth = |base: u16, n: usize| id.checked_sub(base).map(usize::from).filter(|i| *i < n);
     if let Some(i) = nth(ID_INSERT, ChartKind::ALL.len()) {

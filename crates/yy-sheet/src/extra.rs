@@ -706,6 +706,13 @@ fn shift_point(p: &mut (u64, u32), edit: Edit) -> bool {
 }
 
 impl Extra {
+    /// 写したシートのものにする（ブックで 1 つのもの・ほかの部品が指すものは写さない）。
+    pub(crate) fn copied(&mut self) {
+        self.id = 0;
+        self.state = State::Shown;
+        self.exts.clear();
+    }
+
     /// グラフだけのシートとして扱うか（グラフを消すと、ふつうのシートになる）。
     pub fn is_chart_sheet(&self, s: &crate::Sheet) -> bool {
         self.chart_sheet && !s.charts.is_empty()

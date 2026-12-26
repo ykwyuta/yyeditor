@@ -12,10 +12,10 @@ use yy_sheet::style::{Rgb, Style};
 
 use super::*;
 
-const BASE: u16 = 420;
+pub(super) const BASE: u16 = 420;
 const ID_CLEAR: u16 = BASE + 40;
 const ID_CLEAR_ALL: u16 = BASE + 41;
-const ID_LAST: u16 = ID_CLEAR_ALL;
+pub(super) const ID_LAST: u16 = ID_CLEAR_ALL;
 
 const VALUE_RULES: [&str; 10] = [
     "指定の値より大きい...",

@@ -44,6 +44,8 @@ const TABLE_HEAD_BG: (u8, u8, u8) = (231, 238, 233);
 /// 絞り込み・並べ替えの表示中の行番号
 const VIEW_ROW_FG: (u8, u8, u8) = (0, 84, 166);
 const BUTTON_BG: (u8, u8, u8) = (252, 252, 252);
+/// 固定した枠の境目
+const FREEZE: (u8, u8, u8) = (128, 128, 128);
 const CHART_EDGE: (u8, u8, u8) = (191, 191, 191);
 const BUTTON_ON_BG: (u8, u8, u8) = (0, 84, 166);
 
@@ -131,8 +133,18 @@ impl Span {
     }
 }
 
+/// 固定した枠で分けた、格子の 1 つの部分。
+pub struct Pane {
+    /// `Scene::rows`・`Scene::cols` の中の範囲
+    pub rows: std::ops::Range<usize>,
+    pub cols: std::ops::Range<usize>,
+    pub cells: Vec<Vec<Cell>>,
+    pub spans: Vec<Span>,
+    pub outside: Vec<(usize, f32, f32, Cell)>,
+}
+
 /// 描く内容（位置はすべて DIP、格子の左上が原点）。
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub struct Scene<'a> {
     /// 見える列（列番号・左端・幅）
     pub cols: &'a [(u32, f32, f32)],
@@ -172,9 +184,15 @@ pub struct Scene<'a> {
     pub indent: f32,
     /// 格子の線を出さない
     pub no_grid: bool,
+    /// 格子・見出しを描かず、図だけを出す（グラフだけのシート）
+    pub only_pictures: bool,
     pub spans: &'a [Span],
     /// 左の外から文字の続くセル（`rows` の番号・左端・幅・セル）
     pub outside: &'a [(usize, f32, f32, Cell)],
+    /// 部分ごとの中身（空なら `cells`・`spans`・`outside` が全体）
+    pub panes: &'a [Pane],
+    /// 固定した部分の幅・高さ（0 なら固定していない）
+    pub split: (f32, f32),
 }
 
 /// 範囲（上・左・下・右。含む）。
@@ -203,6 +221,8 @@ pub enum Picture {
 pub struct ChartBox {
     /// 左・上・右・下（DIP。ウィンドウの左上が原点）
     pub at: (f32, f32, f32, f32),
+    /// 出してよい範囲（固定した枠の中など。`None` なら格子の全体）
+    pub clip: Option<(f32, f32, f32, f32)>,
     pub content: Picture,
     /// 選んでいる図の、枠とつまみ
     pub marks: Option<Marks>,
@@ -676,6 +696,10 @@ impl GridPainter {
         w: f32,
         h: f32,
     ) {
+        if s.only_pictures {
+            self.draw_charts(rt, brush, rect(0.0, 0.0, w, h));
+            return;
+        }
         let hh = self.row_h;
         let hw = s.header_w;
         let (top, left, bottom, right) = s.sel;
@@ -690,15 +714,14 @@ impl GridPainter {
         };
         let clip = |r: Range4| shown(r);
         // アクティブなセル（結合していればその全体）
-        let active = s
-            .spans
-            .iter()
+        let mut spans = s.panes.iter().flat_map(|p| &p.spans).chain(s.spans);
+        let active = spans
             .find(|m| m.contains(s.active.0, s.active.1))
             .map_or((s.active.0, s.active.1, s.active.0, s.active.1), |m| {
                 m.range
             });
         // 選択範囲の色は、塗りつぶしが透けて見えるように重ねる
-        let tint = || {
+        let tint = &|| {
             let Some(all) = shown(s.sel) else { return };
             let hole = shown(active).unwrap_or(rect(all.left, all.top, all.left, all.top));
             let (l, r) = (hole.left.max(all.left), hole.right.min(all.right));
@@ -720,7 +743,33 @@ impl GridPainter {
                 }
             }
         };
-        self.cells(rt, brush, s, (hw, hh), tint);
+        if s.panes.is_empty() {
+            self.cells(rt, brush, s, (hw, hh), tint);
+        }
+        for p in s.panes {
+            let (rows, cols) = (&s.rows[p.rows.clone()], &s.cols[p.cols.clone()]);
+            let (Some(top), Some(left)) = (rows.first(), cols.first()) else {
+                continue;
+            };
+            let (r, b) = (rows[rows.len() - 1], cols[cols.len() - 1]);
+            let area = rect(
+                hw + left.1,
+                hh + top.1,
+                hw + b.1 + b.2 + 1.0,
+                hh + r.1 + r.2 + 1.0,
+            );
+            let one = Scene {
+                rows,
+                cols,
+                cells: &p.cells,
+                spans: &p.spans,
+                outside: &p.outside,
+                ..*s
+            };
+            unsafe { rt.PushAxisAlignedClip(&area, D2D1_ANTIALIAS_MODE_ALIASED) };
+            self.cells(rt, brush, &one, (hw, hh), tint);
+            unsafe { rt.PopAxisAlignedClip() };
+        }
         // 見出し
         self.fill(rt, brush, rect(0.0, 0.0, w, hh), HEAD_BG);
         self.fill(rt, brush, rect(0.0, 0.0, hw, h), HEAD_BG);
@@ -803,6 +852,15 @@ impl GridPainter {
         }
         self.line(rt, brush, (0.0, hh - 0.5, w, hh - 0.5), GRID);
         self.line(rt, brush, (hw - 0.5, 0.0, hw - 0.5, h), GRID);
+        // 固定した枠の境目
+        if s.split.0 > 0.0 {
+            let x = hw + s.split.0 - 0.5;
+            self.line(rt, brush, (x, 0.0, x, h), FREEZE);
+        }
+        if s.split.1 > 0.0 {
+            let y = hh + s.split.1 - 0.5;
+            self.line(rt, brush, (0.0, y, w, y), FREEZE);
+        }
         // 選択範囲とアクティブなセルの枠
         // 式の参照の枠
         for &(range, color) in s.marks {
@@ -964,7 +1022,8 @@ impl GridPainter {
         for c in &self.charts {
             let (l, t, r, b) = c.at;
             let frame = rect(l, t, r, b);
-            unsafe { rt.PushAxisAlignedClip(&area, D2D1_ANTIALIAS_MODE_ALIASED) };
+            let own = c.clip.map_or(area, |(l, t, r, b)| rect(l, t, r, b));
+            unsafe { rt.PushAxisAlignedClip(&own, D2D1_ANTIALIAS_MODE_ALIASED) };
             let edge = match &c.content {
                 Picture::Chart(shapes) => {
                     if let Some(shot) = self.shot(shapes, c.at) {

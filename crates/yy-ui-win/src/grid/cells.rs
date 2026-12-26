@@ -1616,6 +1616,7 @@ mod tests {
             no_grid: false,
             spans,
             outside: &[],
+            ..Scene::default()
         };
         let mut out = vec![0; (W * 80 * 4) as usize];
         unsafe {
@@ -1791,6 +1792,7 @@ mod tests {
             no_grid: false,
             spans: &[],
             outside: &[],
+            ..Scene::default()
         };
         let mut c = text("one two three four five six");
         let (w, one) = p.cell_size(&s, &c, None);

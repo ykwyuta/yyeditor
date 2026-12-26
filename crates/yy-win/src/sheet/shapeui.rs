@@ -87,8 +87,7 @@ impl App {
     }
 
     fn corners(&self, f: &Frame) -> (Corner, Corner) {
-        let b = f.bounds();
-        (self.corner_at(b.0, b.1), self.corner_at(b.2, b.3))
+        self.corners_at(f.bounds())
     }
 
     /// 表の左・上へはみ出した図を、大きさを変えずに端へ寄せる量。

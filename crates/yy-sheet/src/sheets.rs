@@ -121,6 +121,7 @@ impl Workbook {
         let (old, new) = (s.name.clone(), Arc::<str>::from(self.free_name(&s.name)));
         s.name = new.clone();
         s.formulas.moves = Arc::default();
+        Arc::make_mut(&mut s.extra).copied();
         // テーブルの名前はブックで 1 つなので、写しに新しい名前を付ける
         let mut tables: Vec<(Arc<str>, Arc<str>)> = Vec::new();
         for t in Arc::make_mut(&mut s.tables) {

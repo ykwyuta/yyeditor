@@ -2,6 +2,8 @@
 
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 
+use yy_sheet::extra::State;
+
 use super::*;
 
 pub(super) const ID_RENAME: u16 = 413;
@@ -15,7 +17,7 @@ pub(super) const ID_PREV: u16 = 419;
 /// 「シートを追加」の見出し。
 pub(super) const PLUS: &str = "＋";
 
-const MENU: [(u16, &str); 10] = [
+const MENU: [(u16, &str); 16] = [
     (ID_ADD_SHEET, "シートを追加(&I)\tShift+F11"),
     (ID_REMOVE, "シートを削除(&D)"),
     (ID_RENAME, "シートの名前を変更(&R)..."),
@@ -26,6 +28,12 @@ const MENU: [(u16, &str); 10] = [
     (0, ""),
     (ID_TAB_COLOR, "見出しの色(&T)..."),
     (ID_TAB_COLOR_NONE, "見出しの色をなしにする(&N)"),
+    (0, ""),
+    (sheetui::ID_SHEET_HIDE, "シートを表示しない(&H)"),
+    (sheetui::ID_SHEET_SHOW, "シートの再表示(&U)..."),
+    (0, ""),
+    (sheetui::ID_PROTECT, "シートの保護・解除(&P)..."),
+    (sheetui::ID_PROTECT_BOOK, "ブックの保護・解除(&B)..."),
 ];
 
 pub(super) fn menu() -> Result<HMENU> {
@@ -60,7 +68,12 @@ fn tab_at(h: HWND, lp: LPARAM) -> Option<usize> {
             Some(LPARAM(&mut info as *mut _ as isize)),
         )
     };
-    usize::try_from(i.0).ok()
+    let i = usize::try_from(i.0).ok()?;
+    // 非表示のシートの分だけ、番号がずれる
+    with(|a| {
+        let shown = a.shown_sheets();
+        shown.get(i).copied().unwrap_or(a.doc.book.sheets.len())
+    })
 }
 
 thread_local! {
@@ -166,8 +179,30 @@ unsafe extern "system" fn proc(
 impl App {
     pub(super) fn show_tab(&self) {
         unsafe {
-            SendMessageW(self.tabs, TCM_SETCURSEL, Some(WPARAM(self.sheet)), None);
+            let shown = self.shown_sheets();
+            let at = shown.iter().position(|n| *n == self.sheet).unwrap_or(0);
+            SendMessageW(self.tabs, TCM_SETCURSEL, Some(WPARAM(at)), None);
         }
+    }
+
+    /// 表示しているシートの番号（1 つもなければ、先頭のシート）。
+    pub(super) fn shown_sheets(&self) -> Vec<usize> {
+        let all = self.doc.book.sheets.iter().enumerate();
+        let mut v: Vec<usize> = all
+            .filter(|(_, s)| s.extra.state == State::Shown)
+            .map(|x| x.0)
+            .collect();
+        if v.is_empty() {
+            v.push(0);
+        }
+        v
+    }
+
+    /// `i` に一番近い、表示しているシート。
+    fn near_shown(&self, i: usize) -> usize {
+        let shown = self.shown_sheets();
+        let near = shown.iter().find(|n| **n >= i).or(shown.last());
+        near.copied().unwrap_or(0)
     }
 
     /// シートの並びを変える操作。`map` は、前の番号の新しい番号。
@@ -201,7 +236,7 @@ impl App {
         self.chart_deselect();
         self.charts.forget();
         self.forget_looks();
-        self.sheet = i.min(self.doc.book.sheets.len() - 1);
+        self.sheet = self.near_shown(i.min(self.doc.book.sheets.len() - 1));
         let place = self.places.get(&self.sheet().name).copied();
         self.go_place(place.unwrap_or_default());
         self.refresh_tabs();
@@ -284,7 +319,7 @@ pub(super) fn command(id: u16) -> bool {
     match id {
         ID_RENAME => rename(),
         ID_REMOVE => {
-            if count == 1 {
+            if with(|a| a.shown_sheets().len()) == Some(1) {
                 if let Some(f) = with(|a| a.frame) {
                     info_box(f, "シートが 1 つだけのときは削除できません。");
                 }
@@ -319,17 +354,18 @@ pub(super) fn command(id: u16) -> bool {
         }
         ID_LEFT | ID_RIGHT => {}
         ID_NEXT | ID_PREV => {
-            let to = if id == ID_NEXT {
-                sheet + 1
-            } else {
-                sheet.wrapping_sub(1)
-            };
-            if to < count {
-                with(|a| {
+            with(|a| {
+                let shown = a.shown_sheets();
+                let to = if id == ID_NEXT {
+                    shown.iter().find(|n| **n > sheet)
+                } else {
+                    shown.iter().rfind(|n| **n < sheet)
+                };
+                if let Some(&to) = to {
                     a.switch_sheet(to);
                     a.show_tab();
-                });
-            }
+                }
+            });
         }
         _ => return false,
     }

@@ -10,7 +10,7 @@ use yy_sheet::table_look::TableLook;
 use yy_sheet::tables::TableDef;
 use yy_sheet::xlsx::Theme;
 
-use super::paint::{Cell, Range4, Scene, Span};
+use super::paint::{Cell, Pane, Range4, Scene, Span};
 use super::*;
 
 /// 描くときに条件付き書式の範囲を読んで待たせてよい、セルの数。
@@ -40,13 +40,6 @@ pub(super) struct Looks {
 
 /// 描くテーブル。
 type Tables<'a> = Vec<(&'a TableDef, Arc<TableLook>)>;
-
-/// 描くための準備（見えている行・列ごとのセルなど）。
-pub(super) struct Drawn {
-    pub cells: Vec<Vec<Cell>>,
-    pub spans: Vec<Span>,
-    pub outside: Vec<(usize, f32, f32, Cell)>,
-}
 
 impl App {
     // ---- 寸法 ------------------------------------------------------------------------
@@ -417,31 +410,40 @@ impl App {
     }
 
     /// 結合の見えている位置（格子の左上から）。
-    fn span_place(&self, m: &Rect) -> (f32, f32, f32, f32) {
-        let x = self.cols_width(self.left, m.left);
-        let y = self.rows_height(self.top, m.top);
+    fn span_place(&self, m: &Rect, frozen: (bool, bool)) -> (f32, f32, f32, f32) {
         (
-            x,
-            y,
+            self.col_x(m.left, frozen.1),
+            self.row_y(m.top, frozen.0),
             self.cols_width(m.left, m.right.saturating_add(1)),
             self.rows_height(m.top, m.bottom.saturating_add(1)),
         )
     }
 
     /// 見えているセルの見え方を作る。
-    pub(super) fn draw_cells(&mut self) -> Drawn {
-        let (Some(first), Some(last)) = (self.rows.first(), self.rows.last()) else {
-            return Drawn {
-                cells: Vec::new(),
-                spans: Vec::new(),
-                outside: Vec::new(),
-            };
-        };
-        let (l, r) = (
-            self.cols.first().map_or(0, |c| c.0),
-            self.cols.last().map_or(0, |c| c.0),
-        );
-        let area = Rect::new(first.0, l, last.0, r);
+    pub(super) fn draw_cells(&mut self) -> Vec<Pane> {
+        let (nr, nc) = self.fixed;
+        let mut out = Vec::new();
+        for (rows, top) in [(0..nr, true), (nr..self.rows.len(), false)] {
+            for (cols, left) in [(0..nc, true), (nc..self.cols.len(), false)] {
+                if !rows.is_empty() && !cols.is_empty() {
+                    out.push(self.draw_pane(rows.clone(), cols, (top, left)));
+                }
+            }
+        }
+        out
+    }
+
+    /// 固定した枠で分けた 1 つの部分（`frozen` は、行・列が固定した側か）。
+    fn draw_pane(
+        &mut self,
+        at_rows: std::ops::Range<usize>,
+        at_cols: std::ops::Range<usize>,
+        frozen: (bool, bool),
+    ) -> Pane {
+        let rows = self.rows[at_rows.clone()].to_vec();
+        let cols = self.cols[at_cols.clone()].to_vec();
+        let (l, r) = (cols[0].0, cols[cols.len() - 1].0);
+        let area = Rect::new(rows[0].0, l, rows[rows.len() - 1].0, r);
         let s = self.sheet();
         let merges: Vec<Rect> = if s.view.rows.is_some() {
             Vec::new()
@@ -454,9 +456,9 @@ impl App {
         };
         if !s.conds.is_empty() {
             let mut at: Vec<(u64, u32)> = Vec::new();
-            for &(row, ..) in &self.rows {
+            for &(row, ..) in &rows {
                 let src = s.source_row(row);
-                at.extend(self.cols.iter().map(|c| (src, c.0)));
+                at.extend(cols.iter().map(|c| (src, c.0)));
             }
             at.extend(merges.iter().map(|m| (m.top, m.left)));
             self.refresh_conds(&at);
@@ -466,11 +468,10 @@ impl App {
         self.table_looks(&area);
         let tables = self.tables_in(&area);
         let tall = |h: f32| h > self.painter.row_h * 1.2;
-        let mut cells = Vec::with_capacity(self.rows.len());
+        let mut cells = Vec::with_capacity(rows.len());
         let mut outside = Vec::new();
-        for (ri, &(row, _, rh)) in self.rows.iter().enumerate() {
-            let line: Vec<Cell> = self
-                .cols
+        for (ri, &(row, _, rh)) in rows.iter().enumerate() {
+            let line: Vec<Cell> = cols
                 .iter()
                 .map(|&(col, _, cw)| {
                     let mut c = self.compose(row, col, cw, tall(rh), &tables);
@@ -485,9 +486,9 @@ impl App {
                 })
                 .collect();
             // 左の外の文字が、空のセルへ続いているか
-            if line.first().is_some_and(|c| !c.used && !c.covered) && self.left > 0 {
-                let stop = self.left.saturating_sub(OUTSIDE_COLS);
-                for col in (stop..self.left).rev() {
+            if line.first().is_some_and(|c| !c.used && !c.covered) && !frozen.1 && l > 0 {
+                let stop = l.saturating_sub(OUTSIDE_COLS);
+                for col in (stop..l).rev() {
                     if self.merged(row, col).is_some() {
                         break;
                     }
@@ -497,7 +498,7 @@ impl App {
                             let w = self.col_dip(col);
                             let c = self.compose(row, col, w, tall(rh), &tables);
                             if !c.wrap {
-                                outside.push((ri, -self.cols_width(col, self.left), w, c));
+                                outside.push((ri, cols[0].1 - self.cols_width(col, l), w, c));
                             }
                         }
                         _ => {}
@@ -510,7 +511,7 @@ impl App {
         let spans = merges
             .iter()
             .filter_map(|m| {
-                let at = self.span_place(m);
+                let at = self.span_place(m, frozen);
                 (at.2 > 0.0 && at.3 > 0.0).then(|| Span {
                     range: (m.top, m.left, m.bottom, m.right),
                     at,
@@ -518,7 +519,9 @@ impl App {
                 })
             })
             .collect();
-        Drawn {
+        Pane {
+            rows: at_rows,
+            cols: at_cols,
             cells,
             spans,
             outside,
@@ -550,6 +553,7 @@ impl App {
             no_grid: false,
             spans: &[],
             outside: &[],
+            ..Scene::default()
         }
     }
 
@@ -862,7 +866,9 @@ pub(super) fn draw_tab(a: &App, d: &DRAWITEMSTRUCT) {
         SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
     };
     // 最後の見出しは「シートを追加」
-    let sheet = a.doc.book.sheets.get(d.itemID as usize);
+    let shown = a.shown_sheets();
+    let sheet = shown.get(d.itemID as usize);
+    let sheet = sheet.map(|n| &a.doc.book.sheets[*n]);
     let (tab, name) = sheet.map_or((None, tabsui::PLUS), |s| (s.tab, &*s.name));
     let selected = d.itemState.0 & ODS_SELECTED.0 != 0;
     let gdi = |c: u32| COLORREF((c & 0xFF) << 16 | c & 0xFF00 | c >> 16 & 0xFF);
