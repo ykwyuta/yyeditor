@@ -3,15 +3,21 @@
 //! `.xlsx` の図形は元の XML をそのまま持ち、位置だけを付け替えて書き戻す（表示しない設定も残る）。
 //! 画面には、XML から読み取った [`View`] を [`layout`] で並べて描く。
 
+mod compose;
 mod edit;
 mod geometry;
 mod handles;
 pub mod layout;
 mod node;
+mod sites;
 mod view;
 
 use std::sync::Arc;
 
+pub use compose::{
+    MAX_IMAGE, Member, Spot, can_group, group, image_type, is_group, join_sites, leaves_upright,
+    picture, route, ungroup,
+};
 pub use edit::{Edit, Joins, KINDS, Kind, create, edit, joins, keeps_aspect, look, renumber, text};
 pub use layout::{handle_drag, handle_points, hit, is_line, layout, sideways, text_box};
 pub use view::Look;
@@ -199,6 +205,26 @@ impl View {
             && let Geometry::Preset(_, a) = &mut p.geometry
         {
             *a = list;
+        }
+    }
+
+    /// 形の種類を変える（表示用）。
+    pub fn set_preset(&mut self, name: &str) {
+        if let [p] = &mut self.parts[..] {
+            p.geometry = Geometry::Preset(name.into(), Vec::new());
+        }
+    }
+
+    /// 1 つだけの組み込みの形の名前。
+    pub fn preset(&self) -> Option<&str> {
+        match &self.parts[..] {
+            [
+                Part {
+                    geometry: Geometry::Preset(n, _),
+                    ..
+                },
+            ] => Some(n),
+            _ => None,
         }
     }
 }

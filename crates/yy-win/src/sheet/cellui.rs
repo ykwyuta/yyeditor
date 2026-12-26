@@ -370,6 +370,25 @@ pub(super) fn press(p: Pressed) {
 
 // ---- 入力規則 ----------------------------------------------------------------------------
 
+/// 一覧をメニューで出し、選んだ番号を返す。
+pub(super) fn menu_of(grid: HWND, at: POINT, list: &[String], now: Option<usize>) -> Option<usize> {
+    unsafe {
+        let m = CreatePopupMenu().ok()?;
+        for (i, t) in list.iter().enumerate() {
+            let flag = if Some(i) == now {
+                MF_STRING | MF_CHECKED
+            } else {
+                MF_STRING
+            };
+            let t = t.replace('&', "&&").replace('\t', " ");
+            let _ = AppendMenuW(m, flag, i + 1, &HSTRING::from(t));
+        }
+        let id = TrackPopupMenu(m, TPM_RETURNCMD, at.x, at.y, Some(0), grid, None);
+        let _ = DestroyMenu(m);
+        (id.0 > 0).then(|| id.0 as usize - 1)
+    }
+}
+
 /// リストから選ぶ。
 fn pick() {
     let Some((grid, at, list, now)) = with(|a| {
@@ -405,21 +424,7 @@ fn pick() {
         let k = f.list("", &list, at, 20);
         f.show(frame, &|_| Ok(())).map(|a| a.pick(k))
     } else {
-        unsafe {
-            let Ok(m) = CreatePopupMenu() else { return };
-            for (i, t) in list.iter().enumerate() {
-                let flag = if *t == now {
-                    MF_STRING | MF_CHECKED
-                } else {
-                    MF_STRING
-                };
-                let t = t.replace('&', "&&").replace('\t', " ");
-                let _ = AppendMenuW(m, flag, i + 1, &HSTRING::from(t));
-            }
-            let id = TrackPopupMenu(m, TPM_RETURNCMD, at.x, at.y, Some(0), grid, None);
-            let _ = DestroyMenu(m);
-            (id.0 > 0).then(|| id.0 as usize - 1)
-        }
+        menu_of(grid, at, &list, list.iter().position(|t| *t == now))
     };
     if let Some(i) = chosen {
         with(|a| {

@@ -334,6 +334,23 @@ impl GridPainter {
                     brush.SetColor(&color(*c, *alpha));
                     rt.DrawGeometry(&g, brush, *width, style);
                 }
+                Item::Chart {
+                    at: p,
+                    size,
+                    shapes,
+                    ..
+                } => {
+                    let (l, t) = (at.0 + p.0, at.1 + p.1);
+                    let frame = rect(l, t, l + size.0, t + size.1);
+                    self.fill(rt, brush, frame, super::BG);
+                    rt.PushAxisAlignedClip(&frame, D2D1_ANTIALIAS_MODE_ALIASED);
+                    for s in shapes.iter() {
+                        self.shape(rt, brush, (l, t), s);
+                    }
+                    rt.PopAxisAlignedClip();
+                    brush.SetColor(&super::rgb_f(super::CHART_EDGE));
+                    rt.DrawRectangle(&frame, brush, 1.0, None);
+                }
                 Item::Image {
                     media,
                     crop,

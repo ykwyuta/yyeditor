@@ -34,6 +34,10 @@ pub enum Edit {
     Underline(bool),
     /// つないだ図形との関係を外す（線の始め・終わり）
     Loose(bool, bool),
+    /// 線の始め（0）・終わり（1）を、図形の番号と、つなぐ場所の番号へ
+    Join(usize, u32, usize),
+    /// 組み込みの形の種類（調整値は初めの値に戻す）
+    Preset(&'static str),
 }
 
 /// 新しく作れる図形。
@@ -50,6 +54,13 @@ pub struct Kind {
     pub line: bool,
     /// テキスト ボックス
     pub text: bool,
+}
+
+impl Kind {
+    /// 組み込みの形の種類。
+    pub fn preset(&self) -> &'static str {
+        self.preset
+    }
 }
 
 const fn shape(group: &'static str, name: &'static str, preset: &'static str) -> Kind {
@@ -244,35 +255,35 @@ pub fn create(k: &Kind, look: &Look, (from, to): (Corner, Corner), size: (f64, f
 // ---- 木 --------------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
-enum Kid {
+pub(super) enum Kid {
     El(El),
     /// 文字・コメントなど（書かれていたまま）
     Raw(String),
 }
 
 #[derive(Clone, Debug)]
-struct El {
+pub(super) struct El {
     /// タグの中身（接頭辞の付いた名前と属性）
-    head: String,
-    kids: Vec<Kid>,
+    pub(super) head: String,
+    pub(super) kids: Vec<Kid>,
 }
 
 impl El {
-    fn new(head: impl Into<String>) -> El {
+    pub(super) fn new(head: impl Into<String>) -> El {
         El {
             head: head.into(),
             kids: Vec::new(),
         }
     }
 
-    fn of(head: impl Into<String>, kids: Vec<El>) -> El {
+    pub(super) fn of(head: impl Into<String>, kids: Vec<El>) -> El {
         El {
             head: head.into(),
             kids: kids.into_iter().map(Kid::El).collect(),
         }
     }
 
-    fn parse(xml: &str) -> Option<El> {
+    pub(super) fn parse(xml: &str) -> Option<El> {
         let tags = spans(xml);
         let mut open: Vec<El> = Vec::new();
         let mut at = 0;
@@ -300,7 +311,7 @@ impl El {
         None
     }
 
-    fn write(&self, o: &mut String) {
+    pub(super) fn write(&self, o: &mut String) {
         let _ = write!(o, "<{}", self.head);
         if self.kids.is_empty() {
             o.push_str("/>");
@@ -324,18 +335,18 @@ impl El {
             .unwrap_or("")
     }
 
-    fn name(&self) -> &str {
+    pub(super) fn name(&self) -> &str {
         self.tag().split_once(':').map_or(self.tag(), |x| x.1)
     }
 
-    fn attr(&self, name: &str) -> Option<Cow<'_, str>> {
+    pub(super) fn attr(&self, name: &str) -> Option<Cow<'_, str>> {
         attrs_of(&self.head)
             .find(|a| a.0 == name)
             .map(|a| unescape(a.1))
     }
 
     /// 属性を変える（`None` なら消す）。
-    fn set(&mut self, name: &str, value: Option<&str>) {
+    pub(super) fn set(&mut self, name: &str, value: Option<&str>) {
         let mut head = self.tag().to_owned();
         let mut left = value;
         for (k, v) in attrs_of(&self.head) {
@@ -355,35 +366,35 @@ impl El {
         self.head = head;
     }
 
-    fn els(&self) -> impl Iterator<Item = &El> {
+    pub(super) fn els(&self) -> impl Iterator<Item = &El> {
         self.kids.iter().filter_map(|k| match k {
             Kid::El(e) => Some(e),
             Kid::Raw(_) => None,
         })
     }
 
-    fn els_mut(&mut self) -> impl Iterator<Item = &mut El> {
+    pub(super) fn els_mut(&mut self) -> impl Iterator<Item = &mut El> {
         self.kids.iter_mut().filter_map(|k| match k {
             Kid::El(e) => Some(e),
             Kid::Raw(_) => None,
         })
     }
 
-    fn kid(&self, name: &str) -> Option<&El> {
+    pub(super) fn kid(&self, name: &str) -> Option<&El> {
         self.els().find(|e| e.name() == name)
     }
 
-    fn kid_mut(&mut self, name: &str) -> Option<&mut El> {
+    pub(super) fn kid_mut(&mut self, name: &str) -> Option<&mut El> {
         self.els_mut().find(|e| e.name() == name)
     }
 
-    fn drop_kids(&mut self, names: &[&str]) {
+    pub(super) fn drop_kids(&mut self, names: &[&str]) {
         self.kids
             .retain(|k| !matches!(k, Kid::El(e) if names.contains(&e.name())));
     }
 
     /// `before` の要素の後（なければ先頭）に置く。
-    fn insert(&mut self, new: El, before: &[&str]) {
+    pub(super) fn insert(&mut self, new: El, before: &[&str]) {
         let at = self
             .kids
             .iter()
@@ -414,7 +425,7 @@ impl El {
     }
 
     /// 自分と、中のすべての要素。
-    fn each(&mut self, f: &mut dyn FnMut(&mut El)) {
+    pub(super) fn each(&mut self, f: &mut dyn FnMut(&mut El)) {
         f(self);
         for k in self.els_mut() {
             k.each(f);
@@ -819,6 +830,32 @@ pub fn edit(o: &mut Object, look: &Look, what: &Edit) -> bool {
             r.set("u", on.then_some("sng"));
             done = true;
         }),
+        Edit::Join(end, id, site) => {
+            let c = root
+                .kid_mut("nvCxnSpPr")
+                .and_then(|n| n.kid_mut("cNvCxnSpPr"));
+            if let Some(c) = c {
+                let n = ["stCxn", "endCxn"][(*end).min(1)];
+                c.drop_kids(&[n]);
+                let before: &[&str] = if n == "stCxn" {
+                    &["cxnSpLocks"]
+                } else {
+                    &["cxnSpLocks", "stCxn"]
+                };
+                c.insert(
+                    El::new(format!("{a}{n} id=\"{id}\" idx=\"{site}\"")),
+                    before,
+                );
+                done = true;
+            }
+        }
+        Edit::Preset(name) => {
+            if let Some(g) = root.kid_mut("spPr").and_then(|p| p.kid_mut("prstGeom")) {
+                g.set("prst", Some(name));
+                g.kids = vec![Kid::El(El::new(format!("{a}avLst")))];
+                done = true;
+            }
+        }
         Edit::Loose(from, to) => {
             let c = root
                 .kid_mut("nvCxnSpPr")
@@ -853,6 +890,8 @@ pub struct Joins {
     pub ids: Vec<u32>,
     /// 線の始め・終わりの相手
     pub ends: [Option<u32>; 2],
+    /// 相手の、つなぐ場所の番号
+    pub sites: [usize; 2],
 }
 
 pub fn joins(o: &Object) -> Joins {
@@ -865,8 +904,11 @@ pub fn joins(o: &Object) -> Joins {
         let id = || e.attr("id").and_then(|i| i.parse().ok());
         match e.name() {
             "cNvPr" => out.ids.extend(id()),
-            "stCxn" if line => out.ends[0] = id(),
-            "endCxn" if line => out.ends[1] = id(),
+            n @ ("stCxn" | "endCxn") if line => {
+                let k = usize::from(n == "endCxn");
+                out.ends[k] = id();
+                out.sites[k] = e.attr("idx").and_then(|i| i.parse().ok()).unwrap_or(0);
+            }
             _ => {}
         }
     });
@@ -879,7 +921,7 @@ pub fn keeps_aspect(o: &Object) -> bool {
 }
 
 /// 図形の番号の、一番大きいもの。
-fn top_id(list: &[Object]) -> u64 {
+pub(super) fn top_id(list: &[Object]) -> u64 {
     let ids = list.iter().filter_map(|o| El::parse(&o.xml)).map(|mut r| {
         let mut top = 1;
         r.each(&mut |e| {

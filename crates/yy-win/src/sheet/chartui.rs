@@ -62,6 +62,8 @@ pub(super) enum How {
     Adjust(usize),
     /// 新しい図形の大きさを決めている
     Draw,
+    /// スクロール バーのつまみ
+    Thumb,
 }
 
 /// 動かさずに離したときにすること。
@@ -88,8 +90,12 @@ pub(super) struct Moving {
 
 impl Moving {
     pub(super) fn draw(at: (f32, f32)) -> Moving {
+        Moving::of(How::Draw, at)
+    }
+
+    pub(super) fn of(how: How, at: (f32, f32)) -> Moving {
         Moving {
-            how: How::Draw,
+            how,
             lead: Pick::Shape(usize::MAX),
             start: at,
             now: at,
@@ -120,6 +126,15 @@ pub(super) struct Charts {
     /// 動かしている途中の図と、調整している値
     pub(super) live: Vec<Live>,
     adjust: Option<Vec<(String, f64)>>,
+    /// 動かしている線の端が吸い付いた所と、それに合わせた線の形・傾き
+    pub(super) joint: Option<super::picui::Joint>,
+    pub(super) route: Option<(&'static str, f32)>,
+    /// つまみを動かしているスクロール バー（図形の番号・始めの値・今の値）
+    pub(super) thumb: Option<(usize, i64, i64)>,
+    /// 一覧を開くコントロール（図形の番号）
+    pub(super) open: Option<usize>,
+    /// 見せている、つなげる場所（DIP）
+    pub(super) sites: Vec<(f32, f32)>,
     /// 作ろうとしている図形（種類の番号）
     pub(super) draft: Option<usize>,
     /// 文字の編集
@@ -132,7 +147,7 @@ pub(super) struct Charts {
     seen: (u64, usize),
     points: HashMap<usize, Arc<Vec<Points>>>,
     shapes: HashMap<usize, (ShapeKey, Arc<Vec<Shape>>)>,
-    items: HashMap<usize, (ShapeKey, Arc<Vec<Item>>)>,
+    pub(super) items: HashMap<usize, (ShapeKey, Arc<Vec<Item>>)>,
 }
 
 impl Charts {
@@ -368,7 +383,15 @@ impl App {
             .adjust
             .as_ref()
             .filter(|_| self.charts.live.iter().any(|l| l.pick == Pick::Shape(i)));
-        if adjust.is_none() && t.angle == f.angle && (t.flip_h, t.flip_v) == f.flip {
+        let route = self
+            .charts
+            .route
+            .filter(|_| self.charts.live.iter().any(|l| l.pick == Pick::Shape(i)));
+        if adjust.is_none()
+            && route.is_none()
+            && t.angle == f.angle
+            && (t.flip_h, t.flip_v) == f.flip
+        {
             return None;
         }
         let mut o = o.clone();
@@ -376,6 +399,11 @@ impl App {
         v.set_turn(f.angle, f.flip.0, f.flip.1);
         if let Some(a) = adjust {
             v.set_adjust(a.clone());
+        }
+        if let Some((p, _)) = route
+            && v.preset() != Some(p)
+        {
+            v.set_preset(p);
         }
         Some(o)
     }
@@ -409,6 +437,7 @@ impl App {
             grips: grips(),
             turn: Some(f.turn_handle()),
             adjust,
+            ..Marks::default()
         }
     }
 
@@ -435,10 +464,25 @@ impl App {
         self.painter.charts.clear();
         self.painter.rough =
             matches!(self.drag, Some(Drag::Chart(m)) if m.moved && matches!(m.how, How::Size(_)));
+        self.place_drawn();
+        if !self.charts.sites.is_empty() {
+            self.painter.charts.push(ChartBox {
+                at: (0.0, 0.0, 0.0, 0.0),
+                clip: None,
+                content: Picture::Shape(Arc::default()),
+                marks: Some(Marks {
+                    sites: self.charts.sites.clone(),
+                    ..Marks::default()
+                }),
+            });
+        }
+    }
+
+    fn place_drawn(&mut self) {
         if let Some(Drag::Chart(m)) = self.drag
             && m.how == How::Draw
             && m.moved
-            && let Some((o, f)) = self.drafted(&m)
+            && let Some((o, f, _)) = self.drafted(&m)
         {
             let at = f.bounds();
             let items = shape::layout(&o, (at.2 - at.0, at.3 - at.1), self.painter.point());
@@ -509,14 +553,14 @@ impl App {
                     if let [part] = &mut Arc::make_mut(&mut o.view).parts[..] {
                         part.text = None;
                     }
-                    let items = shape::layout(&o, size, self.painter.point());
+                    let items = self.shape_layout(&o, size);
                     Picture::Shape(Arc::new(items))
                 }
                 Pick::Shape(i) => match self.shape_now(i, &f) {
                     Some(o) => {
                         let linked = shape::linked(&o, &self.doc.book, &self.ctx, self.sheet);
                         let o = linked.as_ref().unwrap_or(&o);
-                        let items = shape::layout(o, size, self.painter.point());
+                        let items = self.shape_layout(o, size);
                         Picture::Shape(Arc::new(items))
                     }
                     None => Picture::Shape(self.shape_items(i, &shapes[i], size)),
@@ -629,9 +673,79 @@ impl App {
         // セルの値を出す図形は、今の値にする
         let linked = shape::linked(o, &self.doc.book, &self.ctx, self.sheet);
         let o = linked.as_ref().unwrap_or(o);
-        let s = Arc::new(shape::layout(o, size, self.painter.point()));
+        let s = Arc::new(self.shape_layout(o, size));
         self.charts.items.insert(i, (key, s.clone()));
         s
+    }
+
+    /// 図形を並べ、中のグラフに値を入れる。
+    fn shape_layout(&self, o: &Object, size: (f32, f32)) -> Vec<Item> {
+        let zoom = self.painter.point();
+        if let shape::Sort::Control(_) = o.sort() {
+            let moved = self.charts.thumb.and_then(|(i, _, v)| {
+                Arc::ptr_eq(&self.sheet().shapes.get(i)?.xml, &o.xml).then_some(v)
+            });
+            let book = &self.doc.book;
+            let items = book.control_items(&self.ctx, self.sheet, o, size, zoom, moved);
+            if let Some(items) = items {
+                return items;
+            }
+        }
+        let mut items = shape::layout(o, size, zoom);
+        if o.charts.is_empty() {
+            return items;
+        }
+        let (_, _, w, h) = self.sheet().object_box(&o.from, &o.to);
+        let k = |emu: f64, dip: f32| if dip > 0.0 { emu / f64::from(dip) } else { 0.0 };
+        let (kx, ky) = (k(w, size.0), k(h, size.1));
+        for i in &mut items {
+            if let Item::Chart {
+                index,
+                size,
+                shapes,
+                ..
+            } = i
+                && let Some(c) = o.charts.get(*index)
+            {
+                let real = (f64::from(size.0) * kx, f64::from(size.1) * ky);
+                *shapes = Arc::new(self.chart_draw(c, &self.chart_points(c), *size, real));
+            }
+        }
+        items
+    }
+
+    fn chart_points(&self, c: &Chart) -> Vec<Points> {
+        c.series
+            .iter()
+            .map(|s| chart::points(&self.doc.book, &self.ctx, self.sheet, s))
+            .collect()
+    }
+
+    /// グラフを並べる（`real` は Excel での大きさ。EMU）。
+    fn chart_draw(
+        &self,
+        c: &Chart,
+        points: &[Points],
+        size: (f32, f32),
+        real: (f64, f64),
+    ) -> Vec<Shape> {
+        let (text, line) = self.painter.chart_line();
+        // 目盛りの数は、Excel での大きさで決める
+        let point = |dip: f32, emu: f64| {
+            let pt = (emu / yy_sheet::geom::PT) as f32;
+            if pt > 1.0 {
+                dip / pt
+            } else {
+                self.painter.point()
+            }
+        };
+        let m = Metrics {
+            line,
+            point: (point(size.0, real.0), point(size.1, real.1)),
+            width: &|t| self.painter.text_width(t) * text,
+            dates: self.sys(),
+        };
+        layout(c, points, size, &m)
     }
 
     fn chart_shapes(&mut self, i: usize, c: &Chart, size: (f32, f32)) -> Arc<Vec<Shape>> {
@@ -648,34 +762,13 @@ impl App {
         let points = match self.charts.points.get(&i) {
             Some(p) => p.clone(),
             None => {
-                let p: Vec<Points> = c
-                    .series
-                    .iter()
-                    .map(|s| chart::points(&self.doc.book, &self.ctx, self.sheet, s))
-                    .collect();
-                let p = Arc::new(p);
+                let p = Arc::new(self.chart_points(c));
                 self.charts.points.insert(i, p.clone());
                 p
             }
         };
-        let (text, line) = self.painter.chart_line();
-        // 目盛りの数は、Excel での大きさで決める
         let (_, _, w, h) = self.sheet().object_box(&c.from, &c.to);
-        let point = |dip: f32, emu: f64| {
-            let pt = (emu / yy_sheet::geom::PT) as f32;
-            if pt > 1.0 {
-                dip / pt
-            } else {
-                self.painter.point()
-            }
-        };
-        let m = Metrics {
-            line,
-            point: (point(size.0, w), point(size.1, h)),
-            width: &|t| self.painter.text_width(t) * text,
-            dates: self.sys(),
-        };
-        let s = Arc::new(layout(c, &points, size, &m));
+        let s = Arc::new(self.chart_draw(c, &points, size, (w, h)));
         self.charts.shapes.insert(i, (key, s.clone()));
         s
     }
@@ -750,6 +843,14 @@ impl App {
             return false;
         };
         self.end_edit(true);
+        if how == How::Move
+            && !held(VK_CONTROL)
+            && !self.charts.selected.contains(&pick)
+            && let Pick::Shape(i) = pick
+            && self.control_press(i, start)
+        {
+            return true;
+        }
         if twice
             && how == How::Move
             && let Pick::Shape(i) = pick
@@ -838,13 +939,21 @@ impl App {
         m.moved = true;
         self.drag = Some(Drag::Chart(m));
         self.invalidate();
+        if m.how == How::Thumb {
+            self.thumb_drag(d);
+            return;
+        }
         let (shift, ctrl) = (held(VK_SHIFT), held(VK_CONTROL));
         let Some(lead) = self.charts.live.iter().find(|l| l.pick == m.lead).copied() else {
             return;
         };
         let f = lead.from;
         match m.how {
-            How::Draw => {}
+            How::Thumb => {}
+            How::Draw => {
+                let line = self.charts.draft.is_some_and(|k| shape::KINDS[k].line);
+                self.show_sites(line.then_some(m.now), None);
+            }
             How::Move => {
                 // Shift: 縦か横だけに動かす
                 let d = match (shift, d.0.abs() >= d.1.abs()) {
@@ -875,13 +984,30 @@ impl App {
             How::End(n) => {
                 let mut ends = f.ends();
                 let to = (ends[n].0 + d.0, ends[n].1 + d.1);
-                ends[n] = if shift {
-                    snapped(ends[1 - n], to, 15.0)
-                } else {
-                    to
+                // コネクタは、図形の決まった場所につながる
+                let own = match m.lead {
+                    Pick::Shape(i) if self.sheet().shapes[i].xml.contains("cxnSp") => Some(i),
+                    _ => None,
                 };
+                let joint = own
+                    .filter(|_| !shift)
+                    .and_then(|i| self.joint_at(m.now, Some(i)));
+                self.show_sites(own.map(|_| m.now), own);
+                ends[n] = match joint {
+                    Some(j) => j.at,
+                    None if shift => snapped(ends[1 - n], to, 15.0),
+                    None => to,
+                };
+                self.charts.joint = joint;
+                self.charts.route = own.and_then(|i| {
+                    let mut at = [joint; 2];
+                    at[1 - n] = self.joint_of(i, 1 - n);
+                    let name = self.sheet().shapes[i].view.preset()?.to_owned();
+                    self.route(&name, at)
+                });
+                let angle = self.charts.route.map_or(f.angle, |r| r.1);
                 if let [l] = &mut self.charts.live[..] {
-                    l.now = Frame::of_ends(ends, f.angle);
+                    l.now = Frame::of_ends(ends, angle);
                 }
             }
             How::Turn => {
@@ -915,6 +1041,10 @@ impl App {
         self.drag = None;
         self.charts.live.clear();
         self.charts.adjust = None;
+        self.charts.sites.clear();
+        self.charts.thumb = None;
+        self.charts.items.clear();
+        (self.charts.joint, self.charts.route) = (None, None);
         self.invalidate();
     }
 
@@ -925,6 +1055,11 @@ impl App {
         };
         let live = std::mem::take(&mut self.charts.live);
         let adjust = self.charts.adjust.take();
+        self.charts.sites.clear();
+        if m.how == How::Thumb {
+            self.thumb_drop();
+            return;
+        }
         if m.how == How::Draw {
             self.shape_draw(&m);
             return;
@@ -942,6 +1077,7 @@ impl App {
             return;
         }
         self.settle(live, m.how, adjust);
+        (self.charts.joint, self.charts.route) = (None, None);
     }
 
     /// グラフを変える（1 回の操作として元に戻せる）。
@@ -1091,11 +1227,19 @@ impl App {
             return Some(IDC_CROSS);
         }
         let (p, how) = self.chart_at(x, y)?;
+        if how == How::Move
+            && let Pick::Shape(i) = p
+            && !self.charts.selected.contains(&p)
+            && self.is_control(i)
+        {
+            return Some(IDC_HAND);
+        }
         Some(match how {
             How::Move => IDC_SIZEALL,
             How::Turn => IDC_HAND,
             How::Adjust(_) => IDC_ARROW,
             How::End(_) | How::Draw => IDC_CROSS,
+            How::Thumb => IDC_ARROW,
             // 回した図形では、つまみの向きも回る
             How::Size(g) => {
                 let a = f32::from(g.1).atan2(f32::from(g.0)).to_degrees();
@@ -1231,11 +1375,11 @@ pub(super) fn insert_menu() -> Result<HMENU> {
 
 /// 選んでいる図のメニューを出す（図を選んでいなければ `false`）。
 pub(super) fn context_menu(hwnd: HWND, x: i32, y: i32) -> bool {
-    let Some(Some((c, shapes, at))) = with(|a| {
+    let Some(Some((c, shapes, at, groups))) = with(|a| {
         let b = a.frame_of(*a.picked().first()?).bounds();
         let at = (a.painter.to_px(b.0) + 10, a.painter.to_px(b.1) + 10);
         let c = a.chart_selected().map(|i| a.sheet().charts[i].clone());
-        Some((c, a.shape_kinds(), at))
+        Some((c, a.shape_kinds(), at, a.can_group()))
     }) else {
         return false;
     };
@@ -1298,7 +1442,7 @@ pub(super) fn context_menu(hwnd: HWND, x: i32, y: i32) -> bool {
                 item(id, t)?;
             }
             AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
-            super::shapeui::append_menu(menu, &shapes)?;
+            super::shapeui::append_menu(menu, &shapes, groups)?;
             item(
                 ID_REMOVE,
                 if c.is_some() {

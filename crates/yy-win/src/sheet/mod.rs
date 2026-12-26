@@ -15,6 +15,7 @@ mod cellui;
 mod chartui;
 mod clipui;
 mod condui;
+mod ctlui;
 mod delimui;
 mod entry;
 mod fillhandle;
@@ -28,6 +29,7 @@ mod multiui;
 mod nav;
 mod paint;
 mod palette;
+mod picui;
 mod remotefile;
 mod richui;
 mod ruleui;
@@ -562,6 +564,9 @@ fn create_menu() -> Result<HMENU> {
             shapeui::insert_menu()?.0 as usize,
             &HSTRING::from("図形(&P)"),
         )?;
+        add(insert, picui::ID_PICTURE, "画像(&I)...");
+        add(insert, picui::ID_GROUP, "図をグループ化(&B)");
+        add(insert, picui::ID_UNGROUP, "図のグループ解除(&N)");
         sep(insert);
         for (id, t) in cellui::INSERT_MENU {
             if id == 0 {
@@ -4656,6 +4661,10 @@ extern "system" fn frame_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
             if n > 0 && p.is_dir() {
                 // フォルダはワークスペースに加える
                 workspace::add_local_folder(&p);
+            } else if n > 0 && picui::is_image(&p) {
+                if with(|a| a.denied("objects")) == Some(false) {
+                    picui::insert_files(&[p]);
+                }
             } else if n > 0 && confirm_discard() {
                 open_path(&p);
             }
@@ -4806,6 +4815,12 @@ extern "system" fn grid_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 SetCapture(hwnd);
             }
             if with(|a| a.chart_down(x, y, msg == WM_LBUTTONDBLCLK)) == Some(true) {
+                if with(|a| a.charts.open.is_some()) == Some(true) {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                    ctlui::open_list();
+                }
                 return LRESULT(0);
             }
             // フィルハンドル
@@ -4922,6 +4937,14 @@ extern "system" fn grid_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             with(|a| match a.drag {
                 Some(Drag::Point) => a.point_drag(x, y),
                 Some(Drag::Chart(_)) => a.chart_drag(x, y),
+                None if a
+                    .charts
+                    .draft
+                    .is_some_and(|k| yy_sheet::shape::KINDS[k].line) =>
+                {
+                    let at = (a.painter.to_dip(x), a.painter.to_dip(y));
+                    a.show_sites(Some(at), None);
+                }
                 Some(Drag::Fill(..)) => {
                     unsafe {
                         if let Ok(c) = LoadCursorW(None, IDC_CROSS) {

@@ -502,7 +502,7 @@ pub struct Points {
 }
 
 /// 参照の値（シートの番号・式のあるシート `here`）。1 つのセル・範囲・定義された名前。
-fn read(
+pub(crate) fn read(
     book: &Workbook,
     ctx: &Context,
     here: usize,
@@ -551,7 +551,7 @@ fn read(
 }
 
 /// 値の表示（表示形式を当てる）。
-fn shown(v: &Value, fmt: Option<&str>, book: &Workbook) -> String {
+pub(crate) fn shown(v: &Value, fmt: Option<&str>, book: &Workbook) -> String {
     match (v, fmt) {
         (Value::Number(n), Some(f)) => yy_numfmt::format_number(f, *n, book.date_system),
         (v, _) => v.general_text(),

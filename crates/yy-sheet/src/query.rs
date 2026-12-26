@@ -160,7 +160,7 @@ impl Key {
 }
 
 /// 列の条件。
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Cond {
     /// 値の一覧（チェックボックス）。`blanks` なら空のセルも
     Values {

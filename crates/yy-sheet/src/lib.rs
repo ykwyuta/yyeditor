@@ -27,6 +27,7 @@ mod check;
 pub mod chunk;
 pub mod column;
 pub mod cond;
+pub mod controls;
 pub mod csv;
 pub mod extra;
 pub mod fixed;

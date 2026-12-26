@@ -36,7 +36,7 @@ const SIZE: f32 = 72.0;
 const STEP: f32 = 12.0;
 
 #[derive(Clone)]
-enum Item {
+pub(super) enum Item {
     Chart(Box<Chart>),
     Shape(Box<Object>),
 }
@@ -82,11 +82,11 @@ fn colorref(c: u32) -> windows::Win32::Foundation::COLORREF {
 }
 
 impl App {
-    fn look(&self) -> Look {
+    pub(super) fn look(&self) -> Look {
         shape::look(&self.doc.book)
     }
 
-    fn corners(&self, f: &Frame) -> (Corner, Corner) {
+    pub(super) fn corners(&self, f: &Frame) -> (Corner, Corner) {
         self.corners_at(f.bounds())
     }
 
@@ -101,7 +101,7 @@ impl App {
     }
 
     /// 図の変更を 1 回の操作として残す。
-    fn objects_edit(&mut self, what: &str, f: impl FnOnce(&mut yy_sheet::Sheet)) {
+    pub(super) fn objects_edit(&mut self, what: &str, f: impl FnOnce(&mut yy_sheet::Sheet)) {
         let sheet = self.sheet;
         let r = self.doc.edit(|b, _| {
             f(&mut b.sheets[sheet]);
@@ -120,10 +120,10 @@ impl App {
         how: How,
         adjust: Option<Vec<(String, f64)>>,
     ) {
-        if live.iter().all(|l| l.now == l.from) && adjust.is_none() {
+        if live.iter().all(|l| l.now == l.from) && adjust.is_none() && self.charts.joint.is_none() {
             return;
         }
-        if how == How::Move {
+        if matches!(how, How::Move | How::Turn) {
             let d = self.inside(&live.iter().map(|l| l.now).collect::<Vec<_>>());
             live.iter_mut().for_each(|l| l.now = l.now.shifted(d));
         }
@@ -139,6 +139,8 @@ impl App {
         ) = (adjust, &live[..])
         {
             edits.push((*i, Edit::Adjust(a)));
+        } else if let (How::End(_), Some(Pick::Shape(i))) = (how, live.first().map(|l| l.pick)) {
+            edits.extend(self.end_edits(i, how).into_iter().map(|e| (i, e)));
         } else {
             self.follow(&mut live, how, &mut edits);
         }
@@ -225,7 +227,7 @@ impl App {
     // ---- 作る ----------------------------------------------------------------------
 
     /// 引いている大きさの、新しい図形。
-    pub(super) fn drafted(&self, m: &Moving) -> Option<(Object, Frame)> {
+    pub(super) fn drafted(&self, m: &Moving) -> Option<(Object, Frame, Vec<Edit>)> {
         let k = KINDS.get(self.charts.draft?)?;
         let point = self.painter.point();
         let (a, mut b) = (m.start, m.now);
@@ -233,8 +235,27 @@ impl App {
             b = (a.0 + SIZE * point, a.1 + SIZE * point);
         }
         let shift = held(VK_SHIFT) && m.moved;
+        let mut after = Vec::new();
+        let mut route = None;
         let f = if k.line {
-            Frame::of_ends([a, if shift { snapped(a, b, 15.0) } else { b }], 0.0)
+            // 図形の決まった場所の近くなら、つなぐ
+            let joints = [
+                self.joint_at(a, None),
+                (m.moved && !shift)
+                    .then(|| self.joint_at(b, None))
+                    .flatten(),
+            ];
+            for (n, j) in joints.iter().enumerate() {
+                after.extend(j.map(|j| Edit::Join(n, j.id, j.site)));
+            }
+            route = self.route(k.preset(), joints);
+            let a = joints[0].map_or(a, |j| j.at);
+            let b = match joints[1] {
+                Some(j) => j.at,
+                None if shift => snapped(a, b, 15.0),
+                None => b,
+            };
+            Frame::of_ends([a, b], route.map_or(0.0, |r| r.1))
         } else {
             let (mut w, mut h) = (b.0 - a.0, b.1 - a.1);
             if shift {
@@ -251,18 +272,23 @@ impl App {
         let look = self.look();
         let emu = |v: f32| f64::from(v / point) * PT;
         let mut o = shape::create(k, &look, Default::default(), (emu(f.w), emu(f.h)));
-        if f.flip != (false, false) {
-            shape::edit(&mut o, &look, &Edit::Turn(0.0, f.flip.0, f.flip.1));
+        if let Some((p, _)) = route
+            && p != k.preset()
+        {
+            shape::edit(&mut o, &look, &Edit::Preset(p));
         }
-        Some((o, f))
+        if f.flip != (false, false) || f.angle != 0.0 {
+            shape::edit(&mut o, &look, &Edit::Turn(f.angle, f.flip.0, f.flip.1));
+        }
+        Some((o, f, after))
     }
 
     /// 新しい図形を置く。
     pub(super) fn shape_draw(&mut self, m: &Moving) {
         let made = self.drafted(m);
         let kind = self.charts.draft.take();
-        let Some((o, f)) = made else { return };
-        if !self.add_items(vec![(Item::Shape(Box::new(o)), f)], "図形を作れ") {
+        let Some((o, f, after)) = made else { return };
+        if !self.add_items(vec![(Item::Shape(Box::new(o)), f)], "図形を作れ", &after) {
             return;
         }
         set_status("図形を作りました（文字を入れるには、そのまま入力してください）");
@@ -275,7 +301,12 @@ impl App {
     }
 
     /// 図を一番手前に足して選ぶ。
-    fn add_items(&mut self, items: Vec<(Item, Frame)>, what: &str) -> bool {
+    pub(super) fn add_items(
+        &mut self,
+        items: Vec<(Item, Frame)>,
+        what: &str,
+        after: &[Edit],
+    ) -> bool {
         let shapes = items
             .iter()
             .filter(|i| matches!(i.0, Item::Shape(_)))
@@ -309,7 +340,13 @@ impl App {
             }
             z = z.saturating_add(1);
         }
-        shape::renumber(&mut new, &s.shapes, &self.look());
+        let look = self.look();
+        shape::renumber(&mut new, &s.shapes, &look);
+        for e in after {
+            for o in &mut new {
+                shape::edit(o, &look, e);
+            }
+        }
         self.charts.selected = (nc..nc + charts.len())
             .map(Pick::Chart)
             .chain((ns..ns + new.len()).map(Pick::Shape))
@@ -352,14 +389,14 @@ impl App {
             .filter_map(|p| live.iter().find(|l| l.pick == *p))
             .map(|l| (self.item(l.pick), l.now))
             .collect();
-        self.add_items(list, "写せ");
+        self.add_items(list, "写せ", &[]);
     }
 
     fn duplicate(&mut self) {
         let d = STEP * self.painter.point();
         let mut list = self.taken();
         list.iter_mut().for_each(|x| x.1 = x.1.shifted((d, d)));
-        self.add_items(list, "写せ");
+        self.add_items(list, "写せ", &[]);
     }
 
     /// 選んでいる図をクリップボードへ。
@@ -477,7 +514,7 @@ impl App {
                 "グラフは、別の文書へは貼り付けられません（元のデータを参照できないため）。",
             );
         }
-        if !list.is_empty() && self.add_items(list, "貼り付けられ") {
+        if !list.is_empty() && self.add_items(list, "貼り付けられ", &[]) {
             set_status("図を貼り付けました");
         }
         true
@@ -739,8 +776,13 @@ impl App {
 
     fn turn_picked(&mut self, by: f32, h: bool, v: bool) {
         let mut live = self.live_of(&self.picked());
+        let shapes = self.sheet().shapes.clone();
         for l in &mut live {
             if let Pick::Shape(_) = l.pick {
+                // SmartArt・スライサー・部品などは回せない
+                if matches!(l.pick, Pick::Shape(i) if !shape::can_group(&shapes[i])) {
+                    continue;
+                }
                 // 傾いた図形を裏返すと、傾きも裏返る
                 let a = if h != v { -l.from.angle } else { l.from.angle };
                 l.now.angle = (a + by).rem_euclid(360.0);
@@ -846,7 +888,7 @@ pub(super) fn insert_menu() -> Result<HMENU> {
 }
 
 /// 図形のメニューの項目を足す。
-pub(super) fn append_menu(menu: HMENU, k: &Kinds) -> Result<()> {
+pub(super) fn append_menu(menu: HMENU, k: &Kinds, groups: (bool, bool)) -> Result<()> {
     unsafe {
         let item = |m: HMENU, flag, id: u16, t: &str| {
             AppendMenuW(m, MF_STRING | flag, usize::from(id), &HSTRING::from(t))
@@ -875,6 +917,12 @@ pub(super) fn append_menu(menu: HMENU, k: &Kinds) -> Result<()> {
             }
             AppendMenuW(menu, MF_POPUP, m.0 as usize, &HSTRING::from("回転(&O)"))?;
         }
+        if groups.0 {
+            add(super::picui::ID_GROUP, "グループ化(&G)")?;
+        }
+        if groups.1 {
+            add(super::picui::ID_UNGROUP, "グループ解除(&U)")?;
+        }
         add(ID_FRONT, "最前面へ移動(&T)")?;
         add(ID_BACK, "最背面へ移動(&B)")?;
         sep()
@@ -899,7 +947,10 @@ pub(super) fn command(id: u16) -> bool {
         with(|a| a.shape_text_end());
     }
     if id == ID_PASTE {
-        return with(|a| a.objects_paste()) == Some(true);
+        return with(|a| a.objects_paste()) == Some(true) || super::picui::paste();
+    }
+    if super::picui::command(id) {
+        return true;
     }
     if let Some(i) = id.checked_sub(ID_KIND).map(usize::from)
         && i < KINDS.len()

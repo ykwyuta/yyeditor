@@ -261,6 +261,8 @@ pub struct Marks {
     pub turn: Option<[(f32, f32); 2]>,
     /// 形を調整するつまみ
     pub adjust: Vec<(f32, f32)>,
+    /// コネクタをつなげる場所
+    pub sites: Vec<(f32, f32)>,
 }
 
 /// 図のつまみの大きさ（DIP）。
@@ -1246,6 +1248,7 @@ impl GridPainter {
         }
         m.grips.iter().for_each(|p| dot(*p, BG));
         m.adjust.iter().for_each(|p| dot(*p, (255, 192, 0)));
+        m.sites.iter().for_each(|p| dot(*p, (128, 128, 128)));
     }
 
     fn shape(

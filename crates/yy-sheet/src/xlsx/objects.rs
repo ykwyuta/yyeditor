@@ -568,7 +568,7 @@ pub(super) struct Drawing<'a> {
 }
 
 /// グラフの枠。
-fn chart_frame(c: &Chart, id: u64, name: &str, rel: usize) -> String {
+pub(crate) fn chart_frame(c: &Chart, id: u64, name: &str, rel: usize) -> String {
     let ex = c.kind.is_ex() || c.ex_other;
     let (uri, p) = if ex {
         (super::chartex::CX, "cx")

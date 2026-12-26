@@ -42,6 +42,13 @@ pub enum Item {
         size: (f32, f32),
         matrix: Matrix,
     },
+    /// グループの中のグラフ（番号・左上・大きさ。中身は、値を読める側で入れる）
+    Chart {
+        index: usize,
+        at: P,
+        size: P,
+        shapes: Arc<Vec<crate::chart::layout::Shape>>,
+    },
 }
 
 /// 座標の変換（`x' = a·x + c·y + e`、`y' = b·x + d·y + f`）。
@@ -373,6 +380,16 @@ pub fn layout(o: &Object, (w, h): (f32, f32), zoom: f32) -> Vec<Item> {
             continue;
         }
         let half = (size.0 / 2.0, size.1 / 2.0);
+        if let Some(index) = p.chart {
+            // グラフは傾かない
+            out.push(Item::Chart {
+                index,
+                at: (m.e - half.0, m.f - half.1),
+                size,
+                shapes: Arc::default(),
+            });
+            continue;
+        }
         let outlines = match &p.geometry {
             Geometry::Preset(n, adj) => {
                 preset(n, adj, f64::from(size.0 / zoom), f64::from(size.1 / zoom))
@@ -546,6 +563,9 @@ pub fn hit(items: &[Item], p: P, near: f32) -> bool {
             };
             points.windows(2).any(|w| on(w[0], w[1]))
                 || (*closed && points.len() > 2 && on(points[points.len() - 1], points[0]))
+        }
+        Item::Chart { at, size, .. } => {
+            (at.0..=at.0 + size.0).contains(&p.0) && (at.1..=at.1 + size.1).contains(&p.1)
         }
         Item::Image { size, matrix, .. } | Item::Text { size, matrix, .. } => inside(matrix, *size),
     })
