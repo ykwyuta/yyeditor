@@ -28,6 +28,7 @@ pub mod csv;
 pub mod fixed;
 pub mod formula;
 pub mod geom;
+pub mod gridmap;
 pub mod links;
 pub mod paste;
 pub mod query;

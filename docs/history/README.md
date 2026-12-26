@@ -6,6 +6,7 @@
 - [提案書・要求・ロードマップ](proposals/README.md): 旧提案を保存。将来計画と実装途中の説明を含みます。
 - [レビュー](reviews/): セキュリティ・UI比較の指摘、画像、調査用コードとログ。調査用コードは製品のビルド対象ではありません。
 - [検証記録](verification/): DB別・アプリ別の動作確認、未検証範囲。
+- [yysheetの操作の速さ](benchmarks/yysheet.md): 式・書式の多いブックでの改善前後の実測。
 - [描画性能の測定](benchmarks/yydraw.md): 日付・条件付きの実測と改善経緯。
 - [CI失敗の分析](ci-failure-analysis.md): 過去の原因と対策の根拠。継続的な作業ルールは[AGENTS.md](../../AGENTS.md)。
 - [yydbmanagerの検討中の項目](yydbmanager-roadmap.md)。

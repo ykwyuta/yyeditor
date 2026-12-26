@@ -19,6 +19,7 @@ use crate::chunk::{self, Builder, CellRef, Chunk, Data};
 use crate::column::{Column, Piece};
 use crate::formula::{Formula, Kept, find_name, refs};
 use crate::geom::{Base, BaseFont, digit_px};
+use crate::gridmap::GridMap;
 use crate::ranges::Ranges;
 use crate::rich::{Rich, Riches};
 use crate::ruby::{Rubies, Ruby};
@@ -135,7 +136,7 @@ impl ColBuild {
 /// シートの値。
 struct Cells<'a> {
     ctx: &'a Context,
-    free: BTreeMap<(u64, u32), Value>,
+    free: GridMap<(u64, u32), Value>,
     /// 表（見出しの行を除く）。始めるまでは `None`
     cols: Option<Vec<ColBuild>>,
     header: Option<Vec<Arc<str>>>,
@@ -298,8 +299,8 @@ struct Runs<'a> {
     book: &'a Workbook,
     index: usize,
     open: HashMap<u32, Run>,
-    cells: BTreeMap<(u64, u32), Formula>,
-    results: BTreeMap<(u32, u64), Value>,
+    cells: GridMap<(u64, u32), Formula>,
+    results: GridMap<(u32, u64), Value>,
     spills: BTreeMap<(u64, u32), (u64, u32)>,
     shared: Vec<Shared>,
     kept: u64,
@@ -980,7 +981,7 @@ pub(super) fn read(input: Input<'_>, r: EntryReader, meter: &mut Meter<'_>) -> i
     let mut rd = Reader {
         cells: Cells {
             ctx,
-            free: BTreeMap::new(),
+            free: GridMap::new(),
             cols: None,
             header: None,
             limit: 0,
@@ -993,8 +994,8 @@ pub(super) fn read(input: Input<'_>, r: EntryReader, meter: &mut Meter<'_>) -> i
             book,
             index,
             open: HashMap::new(),
-            cells: BTreeMap::new(),
-            results: BTreeMap::new(),
+            cells: GridMap::new(),
+            results: GridMap::new(),
             spills: BTreeMap::new(),
             shared: Vec::new(),
             kept: 0,

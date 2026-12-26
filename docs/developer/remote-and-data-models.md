@@ -17,6 +17,12 @@ VERSIONが異なるエージェントは配置し直します。上限・チャ�
 
 [yy-sheet](../../crates/yy-sheet/src/lib.rs)は値、型別の列チャンク、列の編集差分、シートとUndoを分離します。
 Contextがメモリ予算・チャンクキャッシュ・作業用Storeを文書間で共有します。
+編集のたびにUndo用の写しを残すので、自由なセル・式・式の結果は[gridmap](../../crates/yy-sheet/src/gridmap.rs)で行の
+まとまりごとに共有し、変えたまとまりだけを写します。使っている範囲（`extent`）もまとまりごとに覚えます。
+再計算は、大きな範囲への依存を式のまとまりの節でつなぎ、計算の済んだ範囲の検索の索引・`SUMIFS`の集計を同じ回の中で
+使い回します。範囲に値を置く式（スピル・`CBL.MOVE`）が値を置いたら捨てます。式ごとにシート全体を調べる処理を足さないこと。
+操作ごとの速さは`cargo run --release -p yy-sheet --example opsbench -- 行数`で測ります
+（[測定履歴](../history/benchmarks/yysheet.md)）。
 CSV取り込み・固定長レイアウト・クエリ・数式・`.yys`保存は各モジュールで扱います。
 [xlsx](../../crates/yy-sheet/src/xlsx/mod.rs)はZIPとXMLの読み取りも自前で持ち、シートのXMLを逐次に読み書きします
 （外部クレートはflate2とcrc32fastだけ）。大きな表は列チャンクへ、少ないセルは自由なセルへ入れます。

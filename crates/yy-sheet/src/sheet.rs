@@ -15,6 +15,7 @@ use yy_numfmt::DateSystem;
 use crate::Context;
 use crate::column::Column;
 use crate::formula::{Formula, Formulas};
+use crate::gridmap::GridMap;
 use crate::query::{ColFilter, SortKey};
 use crate::ranges::Ranges;
 use crate::store::Store;
@@ -106,7 +107,7 @@ pub struct Sheet {
     pub name: Arc<str>,
     pub table: Table,
     /// 表の外のセル（格子の行・列 → 値）
-    pub cells: Arc<BTreeMap<(u64, u32), Value>>,
+    pub cells: Arc<GridMap<(u64, u32), Value>>,
     /// 列幅（文字数。書いていない列は既定）
     pub col_widths: Arc<BTreeMap<u32, f32>>,
     /// 行の高さ（既定の行の高さの何倍か。キーは絞り込み・並べ替えをしないときの格子の行。書いていない
@@ -306,17 +307,10 @@ impl Sheet {
     pub fn source_extent(&self) -> (u64, u32) {
         let mut rows = self.table.grid_rows();
         let mut cols = self.table.cols();
-        for &(r, c) in self.cells.keys() {
-            rows = rows.max(r + 1);
-            cols = cols.max(c + 1);
-        }
-        for &(r, c) in self.formulas.cells.keys() {
-            rows = rows.max(r + 1);
-            cols = cols.max(c + 1);
-        }
-        for &(c, r) in self.formulas.results.keys() {
-            rows = rows.max(r + 1);
-            cols = cols.max(c + 1);
+        let f = &self.formulas;
+        for (r, c) in [self.cells.extent(), f.cells.extent(), f.results.extent()] {
+            rows = rows.max(r);
+            cols = cols.max(c);
         }
         for sh in self.formulas.shared.iter() {
             rows = rows.max(sh.r1 + 1);
@@ -493,7 +487,7 @@ impl Sheet {
         let mut tot = crate::bulk::Totals::default();
         let tb = &self.table;
         let head = tb.header as u64;
-        for c in l..=r {
+        for c in l..=r.min(self.source_extent().1.max(1) - 1) {
             // 共有式の範囲は結果の列から
             let shared: Vec<&crate::shared::Shared> = self
                 .formulas
@@ -545,15 +539,15 @@ impl Sheet {
                     tot.sum += x.sum;
                 }
             }
-            // 表の外の自由なセル
-            for (&(row, cc), v) in self.cells.range((t, 0)..=(b, u32::MAX)) {
-                if cc == c
-                    && !is_result(row)
-                    && !in_shared(row)
-                    && self.place_source(row, c) == Place::Free
-                {
-                    tot.add_value(v);
-                }
+        }
+        // 表の外の自由なセル
+        for (&(row, c), v) in self.cells.range((t, 0)..=(b, u32::MAX)) {
+            if (l..=r).contains(&c)
+                && !self.formulas.results.contains_key(&(c, row))
+                && self.formulas.shared_at(row, c).is_none()
+                && self.place_source(row, c) == Place::Free
+            {
+                tot.add_value(v);
             }
         }
         Ok(Some(tot))
@@ -714,6 +708,9 @@ impl Sheet {
 
     /// 使っている範囲（格子の行数・列数。絞り込み中なら見えている範囲）。
     pub fn extent(&self) -> (u64, u32) {
+        if self.view.rows.is_none() {
+            return self.source_extent();
+        }
         let mut rows = self.table_grid_rows();
         let mut cols = self.table.cols();
         let keys = self
@@ -1144,7 +1141,15 @@ impl Sheet {
                 .collect();
             *all = Arc::new(moved);
         }
-        go(&mut self.cells, &map, &keep);
+        if !self.cells.is_empty() {
+            let cells = std::mem::take(&mut self.cells);
+            let moved = cells
+                .iter()
+                .filter(|((r, c), _)| keep(*r, *c))
+                .map(|(&(r, c), v)| (map(r, c), v.clone()))
+                .collect();
+            self.cells = Arc::new(moved);
+        }
         go(&mut self.rubies, &map, &keep);
         go(&mut self.rich, &map, &keep);
     }
