@@ -210,9 +210,12 @@ fn rich_element(r: &Rich, cell: &Style, base: &BaseFont) -> String {
             continue;
         }
         o.push_str("<r>");
-        if let Some(s) = style {
+        // 途中の区切りは、セルの書式のままでも書く（書かないと標準の書式になる）
+        if style.is_some() || w[0] > 0 {
             let mut full = cell.clone();
-            full.apply(s);
+            if let Some(s) = style {
+                full.apply(s);
+            }
             let _ = write!(
                 o,
                 "<rPr>{}</rPr>",

@@ -171,29 +171,27 @@ impl App {
     }
 
     /// 行 `a` から行 `b` まで（`b` を含まない）の高さ（DIP。`b < a` なら負）。
-    fn rows_height(&self, a: u64, b: u64) -> f32 {
+    pub(super) fn rows_height(&self, a: u64, b: u64) -> f32 {
         if b < a {
             return -self.rows_height(b, a);
         }
         let s = self.sheet();
-        let rh = self.painter.row_h;
-        if s.row_heights.is_empty() {
-            return (b - a) as f32 * rh;
-        }
+        let plain = self.row_px(1.0);
         if s.view.rows.is_none() {
             let extra: f32 = s
                 .row_heights
                 .range(a..b)
-                .map(|(_, lines)| (rh * lines).round() - rh)
+                .filter(|(r, _)| !s.row_hidden(**r))
+                .map(|(_, lines)| self.row_px(*lines) - plain)
                 .sum();
-            return (b - a) as f32 * rh + extra;
+            return (b - a - s.rows_away(a, b)) as f32 * plain + extra;
         }
         // 絞り込み・並べ替えの表示中は行ごとに調べる（離れすぎた所は既定の高さとみなす）
         let near = b.min(a + 50_000);
-        (a..near).map(|r| self.row_dip(r)).sum::<f32>() + (b - near) as f32 * rh
+        (a..near).map(|r| self.row_dip(r)).sum::<f32>() + (b - near) as f32 * plain
     }
 
-    fn cols_width(&self, a: u32, b: u32) -> f32 {
+    pub(super) fn cols_width(&self, a: u32, b: u32) -> f32 {
         if b < a {
             return -self.cols_width(b, a);
         }
@@ -203,16 +201,18 @@ impl App {
         }
         let s = self.sheet();
         // 幅を決めていない列はどれも同じ
-        let plain = self.painter.col_px(match &s.base {
+        let plain = self.chars_px(match &s.base {
             Some(b) => b.col,
             None => self.config.sheet.column_width,
         });
         let extra: f32 = s
             .col_widths
             .range(a..b)
+            .filter(|(c, _)| !s.col_hidden(**c))
             .map(|(c, _)| self.col_dip(*c) - plain)
             .sum();
-        (b - a) as f32 * plain + extra
+        let away = s.hidden_cols.count(u64::from(a), u64::from(b)) as u32;
+        (b - a - away) as f32 * plain + extra
     }
 
     /// 角の位置（DIP）。
@@ -235,6 +235,7 @@ impl App {
             x += self.col_dip(col);
         }
         loop {
+            col = self.next_col(col).unwrap_or(16_383);
             let w = self.col_dip(col).max(1.0);
             if x < w || col >= 16_383 {
                 out.col = col;
@@ -247,10 +248,11 @@ impl App {
         let mut y = y - self.painter.row_h;
         let mut row = self.top;
         while y < 0.0 && row > 0 {
-            row -= 1;
+            row = self.prev_row(row - 1).unwrap_or(0);
             y += self.row_dip(row);
         }
         loop {
+            row = self.next_row(row);
             let h = self.row_dip(row).max(1.0);
             if y < h {
                 out.row = row;

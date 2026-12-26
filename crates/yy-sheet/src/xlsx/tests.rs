@@ -501,7 +501,9 @@ fn keeps_every_format() {
          <sheetData><row r=\"1\"><c r=\"A1\" s=\"1\" t=\"inlineStr\"><is><r><rPr><b/><sz val=\"14.5\"/><rFont val=\"メイリオ\"/></rPr><t>太字</t></r><r><t>ふつう</t></r></is></c><c r=\"B1\" s=\"2\"/><c r=\"C1\" s=\"3\"/></row>\
          <row r=\"3\" hidden=\"1\"/><row r=\"4\" hidden=\"1\"/><row r=\"9\" hidden=\"1\"/></sheetData><autoFilter ref=\"A7:B9\"/>\
          <mergeCells><mergeCell ref=\"A6:B7\"/><mergeCell ref=\"B7:C8\"/></mergeCells>\
-         <conditionalFormatting sqref=\"A1:A9 C2\"><cfRule type=\"expression\" dxfId=\"0\" priority=\"2\"><formula>A1&gt;1</formula></cfRule><cfRule type=\"duplicateValues\" dxfId=\"0\" priority=\"1\" stopIfTrue=\"1\"/></conditionalFormatting>",
+         <conditionalFormatting sqref=\"A1:A9 C2\"><cfRule type=\"expression\" dxfId=\"0\" priority=\"2\"><formula>A1&gt;1</formula></cfRule><cfRule type=\"duplicateValues\" dxfId=\"0\" priority=\"1\" stopIfTrue=\"1\"/></conditionalFormatting>\
+         <conditionalFormatting sqref=\"D1:D9\"><cfRule type=\"dataBar\" priority=\"3\"><dataBar showValue=\"0\"><cfvo type=\"min\"/><cfvo type=\"max\"/><color rgb=\"FF638EC6\"/></dataBar><extLst><ext uri=\"{B025F937-C7B1-47D3-B67F-A62EFF666E3E}\" xmlns:x14=\"http://schemas.microsoft.com/office/spreadsheetml/2009/9/main\"><x14:id>{A}</x14:id></ext></extLst></cfRule></conditionalFormatting>\
+         <extLst><ext uri=\"{78C0D931-6437-407d-A8EE-F0AAD7539E65}\" xmlns:x14=\"http://schemas.microsoft.com/office/spreadsheetml/2009/9/main\"><x14:conditionalFormattings><x14:conditionalFormatting xmlns:xm=\"http://schemas.microsoft.com/office/excel/2006/main\"><x14:cfRule type=\"dataBar\" id=\"{A}\"><x14:dataBar minLength=\"0\" maxLength=\"100\" gradient=\"0\"><x14:cfvo type=\"autoMin\"/><x14:cfvo type=\"autoMax\"/></x14:dataBar></x14:cfRule><xm:sqref>D1:D9</xm:sqref></x14:conditionalFormatting></x14:conditionalFormattings></ext></extLst>",
     );
     b.linked("styles", "styles.xml", &styles);
     let (ctx, l) = b.open();
@@ -536,9 +538,14 @@ fn keeps_every_format() {
     // 重なる結合は先のものだけ
     assert_eq!(s.merges.len(), 1);
     assert!(s.hidden_rows.contains(2) && s.filtered_rows.contains(8));
-    assert_eq!(s.conds.len(), 2);
+    assert_eq!(s.conds.len(), 3);
+    // 値を隠す設定は、拡張の側になくても残る
+    assert!(matches!(&s.conds[2].kind, crate::cond::Kind::Bar(b) if !b.show_value && !b.gradient));
     assert!(matches!(s.conds[0].kind, crate::cond::Kind::Duplicate));
     assert_eq!(s.conds[0].style.fill, Some(0xFFC7CE));
+    // 途中の、書式のない文字は標準の大きさとフォントになる
+    let plain = s.rich[&(0, 0)].runs[1].1.as_ref().unwrap();
+    assert!(plain.more.size.is_some() && plain.more.font.is_some());
     let run = s.rich[&(0, 0)].runs[0].1.as_ref().unwrap();
     // セルの書式と同じ大きさ・フォントは持たない
     assert_eq!((run.more.size, run.more.font.is_none()), (None, true));

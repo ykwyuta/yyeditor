@@ -11,12 +11,14 @@
 mod bulkui;
 mod catalogui;
 mod chartui;
+mod condui;
 mod delimui;
 mod entry;
 mod fillhandle;
 mod filter;
 mod fixedui;
 mod format;
+mod look;
 mod multiui;
 mod paint;
 mod remotefile;
@@ -53,7 +55,7 @@ use yy_sheet::{Context as SheetCtx, Document, Value, Workbook, yys};
 
 use crate::util::{Context, error_box, info_box, wide};
 use crate::{default_proc, hiword, loword};
-use paint::{Align, ButtonState, Cell, GridPainter, Scene};
+use paint::{ButtonState, GridPainter, Scene};
 use yy_sheet::style::HAlign;
 
 /// 0xRRGGBB → (r, g, b)。
@@ -134,6 +136,19 @@ const ID_ADD_MULTI: u16 = 47;
 const ID_CATALOG_APPLY: u16 = 48;
 const ID_CATALOG_SAVE: u16 = 49;
 const ID_CATALOG_FOLDER: u16 = 29;
+const ID_HIDE_ROWS: u16 = 400;
+const ID_SHOW_ROWS: u16 = 401;
+const ID_HIDE_COLS: u16 = 402;
+const ID_SHOW_COLS: u16 = 403;
+const ID_MERGE_CENTER: u16 = 404;
+const ID_MERGE: u16 = 405;
+const ID_UNMERGE: u16 = 406;
+const ID_UNDERLINE: u16 = 407;
+const ID_STRIKE: u16 = 408;
+const ID_WRAP: u16 = 409;
+const ID_GRIDLINES: u16 = 410;
+const ID_TAB_COLOR: u16 = 411;
+const ID_TAB_COLOR_NONE: u16 = 412;
 
 /// STATIC の文字を上下の中央に置く
 const SS_CENTERIMAGE: u32 = 0x200;
@@ -147,6 +162,8 @@ const WM_APP_RECALC: u32 = WM_APP + 40;
 const WM_APP_ENTRY: u32 = WM_APP + 41;
 /// 使わなくなった、接続先から取り寄せたファイルの写しを消す
 const WM_APP_FORGET: u32 = WM_APP + 43;
+/// 条件付き書式の範囲を、別のスレッドで調べ終わった
+const WM_APP_CONDS: u32 = WM_APP + 44;
 
 const IDC_FORMULA: u16 = 100;
 const IDC_TABS: u16 = 101;
@@ -215,6 +232,9 @@ struct App {
     left: u32,
     cur: (u64, u32),
     anchor: (u64, u32),
+    /// `cur` に入ってきたときの行・列（結合したセルを通り抜けるときに使う）
+    lane: (u64, u32),
+    looks: look::Looks,
     painter: GridPainter,
     editor: Option<Editor>,
     drag: Option<Drag>,
@@ -437,6 +457,10 @@ fn create_menu() -> Result<HMENU> {
         add(view, ID_ZOOM_IN, "拡大(&I)\tCtrl++（ホイール）");
         add(view, ID_ZOOM_OUT, "縮小(&O)\tCtrl+-（ホイール）");
         add(view, ID_ZOOM_RESET, "100%(&R)\tCtrl+0");
+        sep(view);
+        add(view, ID_GRIDLINES, "枠線の表示・非表示(&G)");
+        add(view, ID_TAB_COLOR, "シート見出しの色(&T)...");
+        add(view, ID_TAB_COLOR_NONE, "シート見出しの色をなしにする(&N)");
         let fmt = CreatePopupMenu()?;
         add(fmt, ID_FORMAT_CELLS, "セルの書式設定(&E)...\tCtrl+1");
         sep(fmt);
@@ -458,12 +482,36 @@ fn create_menu() -> Result<HMENU> {
         add(fmt, ID_ITALIC, "斜体(&I)\tCtrl+I");
         add(fmt, ID_FILL, "塗りつぶしの色(&F)...");
         add(fmt, ID_FONT_COLOR, "文字の色(&C)...");
+        add(fmt, ID_UNDERLINE, "下線(&U)\tCtrl+U");
+        add(fmt, ID_STRIKE, "取り消し線(&K)\tCtrl+5");
+        add(fmt, ID_WRAP, "折り返して全体を表示(&W)");
+        sep(fmt);
+        add(fmt, ID_MERGE_CENTER, "セルを結合して中央揃え(&M)");
+        add(fmt, ID_MERGE, "セルを結合(&G)");
+        add(fmt, ID_UNMERGE, "セルの結合を解く(&J)");
+        AppendMenuW(
+            fmt,
+            MF_POPUP,
+            condui::menu()?.0 as usize,
+            &HSTRING::from("条件付き書式(&O)"),
+        )?;
         sep(fmt);
         add(fmt, ID_ROW_HEIGHT, "行の高さ(&H)...");
         add(fmt, ID_ROW_AUTOFIT, "行の高さを自動調整(&A)");
         add(fmt, ID_ROW_HEIGHT_RESET, "行の高さを既定に戻す(&D)");
         add(fmt, ID_COL_AUTOFIT, "列の幅を自動調整(&W)");
-        add(fmt, ID_COL_WIDTH_RESET, "列の幅を既定に戻す(&R)");
+        add(fmt, ID_COL_WIDTH_RESET, "列の幅を既定に戻す(&T)");
+        let hide = CreatePopupMenu()?;
+        add(hide, ID_HIDE_ROWS, "行を表示しない(&R)\tCtrl+9");
+        add(hide, ID_HIDE_COLS, "列を表示しない(&C)");
+        add(hide, ID_SHOW_ROWS, "行を再表示(&O)\tCtrl+Shift+9");
+        add(hide, ID_SHOW_COLS, "列を再表示(&L)");
+        AppendMenuW(
+            fmt,
+            MF_POPUP,
+            hide.0 as usize,
+            &HSTRING::from("非表示・再表示(&V)"),
+        )?;
         let border = CreatePopupMenu()?;
         for (i, name) in [
             "罫線なし(&N)",
@@ -715,6 +763,8 @@ fn create(ssh: Option<yy_remote::ConnectorFactory>) -> Result<HWND> {
             left: 0,
             cur: (0, 0),
             anchor: (0, 0),
+            lane: (0, 0),
+            looks: Default::default(),
             painter,
             editor: None,
             drag: None,
@@ -773,52 +823,77 @@ fn now() -> yy_numfmt::DateTime {
 
 // ---- 表示 ----------------------------------------------------------------------------
 
-/// セルの表示（表示形式・寄せ方・色）。
+/// 表示形式を当てた値。
+#[derive(Debug, Default)]
+struct Shown {
+    text: String,
+    align: HAlign,
+    color: Option<(u8, u8, u8)>,
+    /// 表示形式の `*` の位置（UTF-16）と、繰り返す文字
+    stretch: Option<(usize, char)>,
+}
+
+/// セルの表示（表示形式・寄せ方・色）。`exact` なら、入るかどうかは描くときに測る。
 fn display(
     v: &Value,
     format: Option<&str>,
     width_chars: f32,
     sys: DateSystem,
-) -> (String, Align, Option<(u8, u8, u8)>) {
+    exact: bool,
+) -> Shown {
+    let plain = |text: String, align| Shown {
+        text,
+        align,
+        ..Shown::default()
+    };
     match v {
-        Value::Empty => (String::new(), Align::Left, None),
+        Value::Empty => Shown::default(),
         // CBL.LOW-VALUE()・CBL.HIGH-VALUE()（固定長の項目のすべてのバイト）
-        Value::Text(s) if yy_sheet::value::figurative_label(s).is_some() => (
-            yy_sheet::value::figurative_label(s)
-                .unwrap_or_default()
-                .into(),
-            Align::Center,
-            Some((31, 111, 208)),
-        ),
+        Value::Text(s) if yy_sheet::value::figurative_label(s).is_some() => Shown {
+            color: Some((31, 111, 208)),
+            ..plain(
+                yy_sheet::value::figurative_label(s)
+                    .unwrap_or_default()
+                    .into(),
+                HAlign::Center,
+            )
+        },
         Value::Text(s) => match format {
             Some(f) => {
                 let r = yy_numfmt::format::parsed(f).format(FmtValue::Text(s), sys);
-                (r.text, Align::Left, r.color.map(|c| c.rgb()))
+                Shown {
+                    color: r.color.map(|c| c.rgb()),
+                    ..plain(r.text, HAlign::Left)
+                }
             }
-            None => (s.to_string(), Align::Left, None),
+            None => plain(s.to_string(), HAlign::Left),
         },
-        Value::Bool(b) => (
-            (if *b { "TRUE" } else { "FALSE" }).into(),
-            Align::Center,
-            None,
-        ),
-        Value::Error(e) => (e.text().into(), Align::Center, None),
+        Value::Bool(b) => plain((if *b { "TRUE" } else { "FALSE" }).into(), HAlign::Center),
+        Value::Error(e) => plain(e.text().into(), HAlign::Center),
         Value::Number(n) => {
             let width = width_chars.floor().max(1.0) as usize;
             match format {
                 Some(f) if !yy_numfmt::format::parsed(f).is_general() => {
                     let r = yy_numfmt::format::parsed(f).format(FmtValue::Number(*n), sys);
-                    let text = if r.overflow || r.text.chars().count() > width + 2 {
-                        "#".repeat(width)
-                    } else {
-                        r.text
-                    };
-                    (text, Align::Right, r.color.map(|c| c.rgb()))
+                    let long = !exact && r.text.chars().count() > width + 2;
+                    Shown {
+                        color: r.color.map(|c| c.rgb()),
+                        stretch: r.fill.filter(|_| !r.overflow && !long).and_then(|(at, c)| {
+                            Some((r.text.get(..at)?.encode_utf16().count(), c))
+                        }),
+                        ..plain(
+                            if r.overflow || long {
+                                "#".repeat(width)
+                            } else {
+                                r.text
+                            },
+                            HAlign::Right,
+                        )
+                    }
                 }
-                _ => (
+                _ => plain(
                     yy_numfmt::general_fit(*n, width).unwrap_or_else(|| "#".repeat(width)),
-                    Align::Right,
-                    None,
+                    HAlign::Right,
                 ),
             }
         }
@@ -924,16 +999,16 @@ impl App {
     }
 
     fn col_dip(&self, col: u32) -> f32 {
-        self.painter.col_px(self.col_chars(col))
+        if self.sheet().col_hidden(col) {
+            return 0.0;
+        }
+        self.chars_px(self.col_chars(col))
     }
 
     /// 格子の行の高さ（DIP）。高さは絞り込み・並べ替えをしないときの行に付いている。
     fn row_dip(&self, row: u64) -> f32 {
         let s = self.sheet();
-        if s.row_heights.is_empty() {
-            return self.painter.row_h;
-        }
-        (self.painter.row_h * s.row_lines(s.source_row(row))).round()
+        self.row_px(s.row_lines(s.source_row(row)))
     }
 
     /// 行の高さを変える（格子の行。既定の何倍か）。
@@ -946,6 +1021,9 @@ impl App {
         let pins = self.pins();
         let s = &mut self.doc.book.sheets[sheet];
         for (src, l) in values {
+            if s.row_hidden(src) {
+                s.hide_rows(src, src, false);
+            }
             s.set_row_lines(src, l);
         }
         s.unpin_objects(&pins);
@@ -954,45 +1032,20 @@ impl App {
         self.invalidate();
     }
 
-    /// 行の中身が入る高さ（既定の何倍か）: 各セルを列の幅で折り返したときの行数の最大。
-    fn fit_lines(&self, row: u64) -> f32 {
-        let sys = self.sys();
-        let cols = self.sheet().extent().1.min(512);
-        let mut lines = 1u32;
-        for col in 0..cols {
-            let Ok(v) = self.sheet().get(&self.ctx, row, col) else {
-                continue;
-            };
-            if matches!(v, Value::Empty) {
-                continue;
-            }
-            let st = self.sheet().style_at(row, col);
-            let fmt = st.num_fmt.clone().or_else(|| self.format_of(row, col));
-            let (text, _, _) = display(&v, fmt.as_deref(), self.col_chars(col), sys);
-            lines = lines.max(self.painter.line_count(&text, self.col_dip(col)));
-        }
-        (lines as f32).min(yy_sheet::sheet::ROW_LINES_MAX)
-    }
-
     /// 列の中身が入る幅（文字数）。見出しと、先頭から [`FIT_ROWS`] 行・見えている行の値を 1 行で出したときの
     /// 一番広いもの。何もなければ `None`（既定の幅）。
     fn fit_col_chars(&self, col: u32) -> Option<f32> {
         const FIT_ROWS: u64 = 10_000;
-        let sys = self.sys();
         let rows = self.sheet().extent().0;
         let mut widest: f32 = 0.0;
         let mut measure = |row: u64| {
             let Ok(v) = self.sheet().get(&self.ctx, row, col) else {
                 return;
             };
-            if matches!(v, Value::Empty) {
+            if matches!(v, Value::Empty) || self.merged(row, col).is_some() {
                 return;
             }
-            let st = self.sheet().style_at(row, col);
-            let fmt = st.num_fmt.clone().or_else(|| self.format_of(row, col));
-            // 幅に合わせて丸めない（広い列として表示した文字で測る）
-            let (text, _, _) = display(&v, fmt.as_deref(), 255.0, sys);
-            widest = widest.max(self.painter.text_width(&text));
+            widest = widest.max(self.natural_width(row, col));
         };
         for row in 0..rows.min(FIT_ROWS) {
             measure(row);
@@ -1008,11 +1061,7 @@ impl App {
         } else {
             0.0
         };
-        (widest > 0.0).then(|| {
-            self.painter
-                .col_chars(widest + 8.0 + button)
-                .clamp(1.0, 255.0)
-        })
+        (widest > 0.0).then(|| self.px_chars(widest + 8.0 + button).clamp(1.0, 255.0))
     }
 
     /// 列の幅を変える（`None` なら既定に戻す）。
@@ -1021,6 +1070,9 @@ impl App {
         let sheet = self.sheet;
         let pins = self.pins();
         let s = &mut self.doc.book.sheets[sheet];
+        for (c, _) in &values {
+            s.hide_cols(*c, *c, false);
+        }
         let map = std::sync::Arc::make_mut(&mut s.col_widths);
         for (c, w) in values {
             match w {
@@ -1054,18 +1106,26 @@ impl App {
     fn ask_row_height(&mut self) {
         let rows = self.selected_rows();
         let cur = self.sheet().row_lines(self.sheet().source_row(self.cur.0));
+        // Excel のファイルのシートは、Excel と同じくポイントで決める
+        let unit = self.sheet().base.as_ref().map(|b| b.row_pt);
+        let label = match unit {
+            Some(pt) => format!("行の高さ（ポイント。既定は {pt}）"),
+            None => "行の高さ（既定の行の何倍か。例: 3 で 3 行分。1 で既定）".into(),
+        };
+        let unit = unit.unwrap_or(1.0);
         let Some(text) = crate::goto::prompt_text(
             self.frame,
             "行の高さ",
-            "行の高さ（既定の行の何倍か。例: 3 で 3 行分。1 で既定）",
-            &format!("{}", (cur * 100.0).round() / 100.0),
+            &label,
+            &format!("{}", (cur * unit * 100.0).round() / 100.0),
         ) else {
             return;
         };
         let Ok(lines) = text.trim().parse::<f32>() else {
-            crate::util::error_box(self.frame, "数を入れてください（例: 3）");
+            crate::util::error_box(self.frame, "数を入れてください（例: 30）");
             return;
         };
+        let lines = lines / unit;
         self.set_row_lines(&rows, |_, _| lines);
     }
     /// セルの表示形式（セルの書式、なければ表の列の既定の形式）。
@@ -1080,25 +1140,31 @@ impl App {
         let h = self.painter.to_dip(hpx);
         let mut rows = Vec::new();
         let mut y = 0.0;
-        let mut r = self.top;
+        let mut r = self.next_row(self.top);
         while y < h - self.painter.row_h || rows.is_empty() {
             let rh = self.row_dip(r);
             rows.push((r, y, rh));
             y += rh;
-            r += 1;
+            let next = self.next_row(r + 1);
+            // 残りの行がすべて非表示なら、そこで終わる
+            if next > r + 1 && next == 1_048_576 {
+                r = next;
+                break;
+            }
+            r = next;
         }
-        let last_row = r;
-        let digits = (last_row + 1).to_string().len().max(3) as f32;
+        let digits = r.min(rows.last().map_or(r, |x| x.0 + 1)) + 1;
+        let digits = digits.to_string().len().max(3) as f32;
         self.header_w = (digits * self.painter.char_w + 14.0).round();
         self.rows = rows;
         let mut cols = Vec::new();
         let mut x = 0.0;
-        let mut c = self.left;
-        while x < w - self.header_w && c < 16_384 {
-            let cw = self.col_dip(c);
-            cols.push((c, x, cw));
+        let mut c = self.next_col(self.left);
+        while let Some(col) = c.filter(|_| x < w - self.header_w) {
+            let cw = self.col_dip(col);
+            cols.push((col, x, cw));
             x += cw;
-            c += 1;
+            c = self.next_col(col + 1);
         }
         self.cols = cols;
     }
@@ -1111,19 +1177,18 @@ impl App {
     /// `top` から下へ、全体が見える行の数（少なくとも 1）。
     fn rows_fitting_from(&self, top: u64) -> u64 {
         let avail = self.painter.to_dip(self.size_px.1) - self.painter.row_h;
-        if self.sheet().row_heights.is_empty() {
-            return (avail / self.painter.row_h).floor().max(1.0) as u64;
-        }
-        let (mut y, mut n) = (0.0, 0u64);
-        while n < 10_000 {
-            let rh = self.row_dip(top + n);
+        let (mut y, mut r) = (0.0, self.next_row(top));
+        let mut last = top;
+        for _ in 0..10_000 {
+            let rh = self.row_dip(r);
             if y + rh > avail {
                 break;
             }
             y += rh;
-            n += 1;
+            last = r;
+            r = self.next_row(r + 1);
         }
-        n.max(1)
+        last - top + 1
     }
 
     fn visible_cols(&self) -> u32 {
@@ -1143,74 +1208,38 @@ impl App {
         self.sync_grid_size();
         self.compute_layout();
         self.place_charts();
-        let sys = self.sys();
         // マルチレイアウト: レイアウト未確定の行（背景を赤く、レイアウトの列にエラーを出す）
         let multi_lc = yy_sheet::fixed::layout_column(self.sheet());
-        let head = self.sheet().table.header as u64;
-        // 固定長の範囲の外の列だけに何かある行は、レコードでない
-        let last_row = multi_lc.map_or(0, |_| self.sheet().record_rows());
-        let mut cells = Vec::with_capacity(self.rows.len());
-        for &(row, _, _) in &self.rows {
-            let undetermined = match multi_lc {
-                Some(_) if row >= head && self.sheet().source_row(row) < last_row => {
-                    match yy_sheet::fixed::row_layout(
-                        &self.ctx,
-                        self.sheet(),
-                        self.sheet().source_row(row),
-                    ) {
-                        yy_sheet::fixed::RowLayout::Undetermined(n) => Some(n),
-                        _ => None,
-                    }
+        let mut drawn = self.draw_cells();
+        if let Some(lc) = multi_lc {
+            let head = self.sheet().table.header as u64;
+            // 固定長の範囲の外の列だけに何かある行は、レコードでない
+            let last_row = self.sheet().record_rows();
+            for (line, &(row, _, _)) in drawn.cells.iter_mut().zip(&self.rows) {
+                let src = self.sheet().source_row(row);
+                if row < head || src >= last_row {
+                    continue;
                 }
-                _ => None,
-            };
-            let mut line = Vec::with_capacity(self.cols.len());
-            for &(col, _, _) in &self.cols {
-                let v = self
-                    .sheet()
-                    .get(&self.ctx, row, col)
-                    .unwrap_or(Value::Error(yy_sheet::CellError::Value));
-                let st = self.sheet().style_at(row, col);
-                let fmt = st.num_fmt.clone().or_else(|| self.format_of(row, col));
-                let chars = self.col_chars(col);
-                let (text, align, color) = display(&v, fmt.as_deref(), chars, sys);
-                let table_head = matches!(self.sheet().place(row, col), yy_sheet::Place::Header(_));
-                let align = match st.align {
-                    Some(HAlign::Left) => Align::Left,
-                    Some(HAlign::Center) => Align::Center,
-                    Some(HAlign::Right) => Align::Right,
-                    _ => align,
+                let yy_sheet::fixed::RowLayout::Undetermined(name) =
+                    yy_sheet::fixed::row_layout(&self.ctx, self.sheet(), src)
+                else {
+                    continue;
                 };
-                let mut borders = [None; 4];
-                for (side, b) in borders.iter_mut().enumerate() {
-                    *b = st.line(side).map(|l| (l.style, rgb(l.color)));
-                }
-                let mut cell = Cell {
-                    text,
-                    align,
-                    // 表示形式の色（[赤] など）が書式の文字の色より優先（Excel と同じ）
-                    color: color.or(st.color_rgb().map(rgb)),
-                    table_head,
-                    fill: st.fill_rgb().map(rgb),
-                    bold: st.bold.unwrap_or(false),
-                    italic: st.italic.unwrap_or(false),
-                    borders,
-                };
-                if let Some(name) = &undetermined {
+                for (cell, &(col, _, _)) in line.iter_mut().zip(&self.cols) {
                     cell.fill = Some(UNDETERMINED_FILL);
-                    if Some(col) == multi_lc {
-                        cell.text = match name {
+                    if col == lc {
+                        cell.text = match &name {
                             Some(n) => format!("#レイアウト未確定（{n}）"),
                             None => "#レイアウト未確定".into(),
                         };
                         cell.color = Some(UNDETERMINED_FG);
-                        cell.align = Align::Left;
+                        cell.align = HAlign::Left;
                         cell.bold = true;
+                        cell.used = true;
+                        cell.spill = true;
                     }
                 }
-                line.push(cell);
             }
-            cells.push(line);
         }
         let (t, l, b, r) = self.selection();
         let sh = self.sheet();
@@ -1239,6 +1268,7 @@ impl App {
                 }
             })
             .collect();
+        let font = self.sheet_font().map(|f| (f.0.to_owned(), f.1));
         let scene = Scene {
             col_types: &col_types,
             row_labels: &row_labels,
@@ -1246,7 +1276,7 @@ impl App {
             cols: &self.cols,
             rows: &self.rows,
             header_w: self.header_w,
-            cells: &cells,
+            cells: &drawn.cells,
             sel: (t, l, b, r),
             active: self.cur,
             editing: self.editor.is_some() && self.home.is_none(),
@@ -1262,6 +1292,12 @@ impl App {
             },
             handle: self.handle_shown(),
             fill_button: self.fill_button_dip(),
+            excel: self.sheet().base.is_some(),
+            font: font.as_ref().map(|f| (f.0.as_str(), f.1)),
+            indent: self.indent_px(),
+            no_grid: self.sheet().no_grid,
+            spans: &drawn.spans,
+            outside: &drawn.outside,
         };
         let (w, h) = self.size_px;
         if let Err(e) = self.painter.paint(self.grid, w as u32, h as u32, &scene) {
@@ -1273,12 +1309,16 @@ impl App {
     }
 
     fn selection(&self) -> (u64, u32, u64, u32) {
-        (
+        let r = (
             self.cur.0.min(self.anchor.0),
             self.cur.1.min(self.anchor.1),
             self.cur.0.max(self.anchor.0),
             self.cur.1.max(self.anchor.1),
-        )
+        );
+        if self.whole != (false, false) {
+            return r;
+        }
+        self.covering(r)
     }
 
     fn invalidate(&self) {
@@ -1356,7 +1396,8 @@ impl App {
     fn sync_formula(&self) {
         let (r, c) = self.cur;
         let (t, l, b, rr) = self.selection();
-        let name = if (t, l) == (b, rr) {
+        let one = self.covering((r, c, r, c)) == (t, l, b, rr);
+        let name = if one {
             format!(
                 "{}{}",
                 yy_sheet::col_name(c),
@@ -1374,7 +1415,7 @@ impl App {
         }
         // 選択範囲の集計（Excel と同じ: 個数・数値の合計・平均）
         let cells = (b - t + 1) * (rr - l + 1) as u64;
-        if cells > 1 {
+        if cells > 1 && !one {
             let msg = if cells <= STATS_LIMIT {
                 let (mut count, mut n, mut sum) = (0u64, 0u64, 0.0f64);
                 for row in t..=b {
@@ -1486,6 +1527,15 @@ impl App {
 
     fn refresh_tabs(&self) {
         unsafe {
+            // 見出しに色のあるシートがあれば、自分で描く
+            let colored = self.doc.book.sheets.iter().any(|s| s.tab.is_some());
+            let style = GetWindowLongPtrW(self.tabs, GWL_STYLE);
+            let draw = TCS_OWNERDRAWFIXED as isize;
+            let new = if colored { style | draw } else { style & !draw };
+            if new != style {
+                SetWindowLongPtrW(self.tabs, GWL_STYLE, new);
+                let _ = InvalidateRect(Some(self.tabs), None, true);
+            }
             SendMessageW(self.tabs, TCM_DELETEALLITEMS, None, None);
             for (i, s) in self.doc.book.sheets.iter().enumerate() {
                 let mut text = wide(&s.name);
@@ -1599,7 +1649,8 @@ impl App {
     }
 
     fn move_to(&mut self, r: u64, c: u32, extend: bool) {
-        self.cur = (r, c.min(16_383));
+        self.lane = (r, c.min(16_383));
+        self.cur = self.anchor_of(self.lane);
         if !extend {
             self.anchor = self.cur;
             self.whole = (false, false);
@@ -1654,17 +1705,31 @@ impl App {
         if budget == 0 && dc > 0 {
             c = max_c;
         }
-        (
+        let (r, c) = (
             r.clamp(0, max_r.max(self.cur.0 as i64)) as u64,
             c.clamp(0, 16_383) as u32,
+        );
+        // 隠れている行・列には止まらない
+        let s = self.sheet();
+        (
+            if s.row_hidden(s.source_row(r)) {
+                self.prev_row(r).unwrap_or_else(|| self.next_row(r))
+            } else {
+                r
+            },
+            self.prev_col(c).or_else(|| self.next_col(c)).unwrap_or(c),
         )
     }
 
     // ---- 編集 ----------------------------------------------------------------------------
 
     fn cell_rect_px(&self, row: u64, col: u32) -> Option<RECT> {
-        let &(_, x, w) = self.cols.iter().find(|c| c.0 == col)?;
-        let &(_, y, h) = self.rows.iter().find(|r| r.0 == row)?;
+        let &(_, x, mut w) = self.cols.iter().find(|c| c.0 == col)?;
+        let &(_, y, mut h) = self.rows.iter().find(|r| r.0 == row)?;
+        if let Some(m) = self.merged(row, col) {
+            w = self.cols_width(col, m.right.saturating_add(1));
+            h = self.rows_height(row, m.bottom.saturating_add(1));
+        }
         let p = &self.painter;
         Some(RECT {
             left: p.to_px(self.header_w + x),
@@ -1690,19 +1755,22 @@ impl App {
             None => self.cell_edit_text(r, c),
         };
         unsafe {
-            let font_h = -((self.painter.size_pt() * self.painter.dpi() / 72.0).round() as i32);
-            let face = if self.config.sheet.font_family.is_empty() {
-                "Yu Gothic UI".to_owned()
-            } else {
-                self.config.sheet.font_family.clone()
+            // セルの書式のフォントで入力する
+            let (face, pt, bold, italic) = self.cell_font(r, c);
+            let size = pt * self.painter.size_pt() / 11.0;
+            let font_h = -((size * self.painter.dpi() / 72.0).round() as i32);
+            let face = match (face.is_empty(), self.config.sheet.font_family.is_empty()) {
+                (false, _) => face,
+                (_, true) => "Yu Gothic UI".to_owned(),
+                _ => self.config.sheet.font_family.clone(),
             };
             let font = CreateFontW(
                 font_h,
                 0,
                 0,
                 0,
-                400,
-                0,
+                if bold { 700 } else { 400 },
+                u32::from(italic),
                 0,
                 0,
                 windows::Win32::Graphics::Gdi::DEFAULT_CHARSET,
@@ -2018,6 +2086,16 @@ impl App {
             return;
         }
         let (r0, c0) = (self.selection().0, self.selection().1);
+        let to = yy_sheet::style::Rect::new(
+            r0,
+            c0,
+            r0 + rows.len().max(1) as u64 - 1,
+            c0 + rows.iter().map(Vec::len).max().unwrap_or(1).max(1) as u32 - 1,
+        );
+        // 結合したセル 1 つへの、値 1 つの貼り付けはできる
+        if (cells > 1 || self.anchor_of((r0, c0)) != (r0, c0)) && self.refuse_merged(&to) {
+            return;
+        }
         let sheet = self.sheet;
         let sys = self.sys();
         // 固定長の項目の型に合わない値があれば、貼り付けない
@@ -2085,6 +2163,9 @@ impl App {
                 self.frame,
                 "絞り込み・並べ替えの表示中は下へコピーできません。解除してから行ってください。",
             );
+            return;
+        }
+        if self.refuse_merged(&yy_sheet::style::Rect::new(t, l, b, r)) {
             return;
         }
         // 値のコピーはセルごとに書くので、数を抑える
@@ -2211,6 +2292,7 @@ impl App {
             self.fixed_paths.insert(0, p.clone());
         }
         self.charts = Default::default();
+        self.forget_looks();
         self.doc = doc;
         self.doc.defer_recalc = true;
         self.origin = origin;
@@ -2666,6 +2748,8 @@ fn open_xlsx(path: &Path) {
                         told: Vec::new(),
                     },
                 );
+                a.fit_new_rows();
+                a.invalidate();
             });
             set_status(&msg);
         }
@@ -3191,7 +3275,8 @@ fn command(id: u16) {
         }
     }
 
-    if workspace::command(id) || delimui::command(id) || chartui::command(id) {
+    if workspace::command(id) || delimui::command(id) || chartui::command(id) || condui::command(id)
+    {
         return;
     }
     match id {
@@ -3364,8 +3449,22 @@ fn command(id: u16) {
                 a.set_row_lines(&rows, |_, _| 1.0);
             });
         }
-        ID_BOLD => format::toggle(true),
-        ID_ITALIC => format::toggle(false),
+        ID_BOLD | ID_ITALIC | ID_UNDERLINE | ID_STRIKE | ID_WRAP => format::toggle(id),
+        ID_HIDE_ROWS | ID_SHOW_ROWS => {
+            with(|a| a.hide(true, id == ID_HIDE_ROWS));
+        }
+        ID_HIDE_COLS | ID_SHOW_COLS => {
+            with(|a| a.hide(false, id == ID_HIDE_COLS));
+        }
+        ID_MERGE_CENTER | ID_MERGE => {
+            with(|a| a.merge_cells(id == ID_MERGE_CENTER));
+        }
+        ID_UNMERGE => {
+            with(|a| a.unmerge_cells());
+        }
+        ID_GRIDLINES => format::sheet_look(|s| s.no_grid = !s.no_grid),
+        ID_TAB_COLOR => format::tab_color(),
+        ID_TAB_COLOR_NONE => format::sheet_look(|s| s.tab = None),
         ID_FILL => format::choose_color(true),
         ID_FONT_COLOR => format::choose_color(false),
         ID_CLEAR_FORMAT => format::clear_format(),
@@ -3457,10 +3556,8 @@ fn key_hook(msg: &MSG) -> bool {
                 if !a.commit_or_reopen() {
                     return;
                 }
-                let (r, c) = a.cur;
-                let nr = (r as i64 + dr).max(0) as u64;
-                let nc = (c as i64 + dc).max(0) as u32;
-                a.move_to(nr, nc, false);
+                let (r, c) = a.step(dr, dc);
+                a.move_to(r, c, false);
             });
         };
         match vk {
@@ -3499,7 +3596,8 @@ fn key_hook(msg: &MSG) -> bool {
                     unsafe {
                         let _ = SetFocus(Some(a.grid));
                     }
-                    a.move_to(r + 1, c, false);
+                    let (r, c) = a.step(1, 0);
+                    a.move_to(r, c, false);
                 });
                 return true;
             }
@@ -3553,6 +3651,10 @@ fn key_hook(msg: &MSG) -> bool {
         (VK_F, false) => ID_FIND,
         (VK_H, false) => ID_REPLACE,
         (VK_I, false) => ID_ITALIC,
+        (VK_U, false) => ID_UNDERLINE,
+        (VK_5, false) => ID_STRIKE,
+        (VK_9, false) => ID_HIDE_ROWS,
+        (VK_9, true) => ID_SHOW_ROWS,
         (VK_E, true) => workspace::ID_SIDEBAR,
         // コピー・貼り付けは格子にフォーカスがあるときだけ（数式バーの EDIT では EDIT に任せる）
         (VK_C | VK_X | VK_V, false) => {
@@ -3632,6 +3734,14 @@ extern "system" fn frame_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
             }
             LRESULT(0)
         }
+        WM_DRAWITEM => {
+            let d = unsafe { &*(lparam.0 as *const DRAWITEMSTRUCT) };
+            if d.CtlID == u32::from(IDC_TABS) {
+                with(|a| look::draw_tab(a, d));
+                return LRESULT(1);
+            }
+            default_proc(hwnd, msg, wparam, lparam)
+        }
         WM_DROPFILES => {
             let drop = HDROP(wparam.0 as *mut _);
             let mut buf = [0u16; 1024];
@@ -3702,6 +3812,10 @@ extern "system" fn frame_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
         }
         WM_APP_RECALC => {
             recalc_in_background();
+            LRESULT(0)
+        }
+        WM_APP_CONDS => {
+            with(|a| a.conds_ready());
             LRESULT(0)
         }
         WM_APP_ENTRY => {
@@ -3906,8 +4020,10 @@ extern "system" fn grid_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                     let (row, col) = a.hit(x, y);
                     let r = row.unwrap_or(a.top);
                     let c = col.unwrap_or(a.cols.last().map(|c| c.0).unwrap_or(0));
-                    if (r, c) != a.cur {
-                        a.cur = (r, c);
+                    let to = a.anchor_of((r, c));
+                    if to != a.cur {
+                        a.lane = (r, c);
+                        a.cur = to;
                         a.ensure_visible();
                         a.update_scrollbars();
                         a.sync_formula();
@@ -3916,7 +4032,7 @@ extern "system" fn grid_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 }
                 Some(Drag::ColWidth(c, start, w0)) => {
                     let w = (w0 + a.painter.to_dip(x) - start).max(8.0);
-                    let chars = a.painter.col_chars(w);
+                    let chars = a.px_chars(w);
                     let sheet = a.sheet;
                     let pins = a.pins();
                     let s = &mut a.doc.book.sheets[sheet];
@@ -3926,8 +4042,9 @@ extern "system" fn grid_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                     a.invalidate();
                 }
                 Some(Drag::RowHeight(first, last, start, h0)) => {
-                    let h = (h0 + a.painter.to_dip(y) - start).max(a.painter.row_h * 0.5);
-                    let lines = h / a.painter.row_h;
+                    let unit = a.row_px(1.0);
+                    let h = (h0 + a.painter.to_dip(y) - start).max(unit * 0.5);
+                    let lines = h / unit;
                     let rows: Vec<u64> = (first..=last).collect();
                     a.set_row_lines(&rows, |_, _| lines);
                 }
@@ -3982,8 +4099,15 @@ extern "system" fn grid_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                     a.zoom(Some(if delta > 0 { 1.0 } else { -1.0 }));
                     return;
                 }
-                let lines = (delta / 120 * 3) as i64;
-                a.top = (a.top as i64 - lines).max(0) as u64;
+                // 非表示の行は数えない
+                for _ in 0..(delta / 120 * 3).unsigned_abs() {
+                    a.top = if delta < 0 {
+                        a.next_row(a.next_row(a.top) + 1)
+                    } else {
+                        let up = a.top.saturating_sub(1);
+                        a.prev_row(up).unwrap_or(0)
+                    };
+                }
                 a.update_scrollbars();
                 a.invalidate();
                 // 編集中はそのまま（式に入れる参照を選べるように）。欄をセルに合わせる
@@ -4041,11 +4165,7 @@ extern "system" fn grid_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             with(|a| {
                 let (r, c) = a.cur;
                 let step = |a: &mut App, dr: i64, dc: i64| {
-                    let (nr, nc) = if ctrl {
-                        a.edge(dr, dc)
-                    } else {
-                        ((r as i64 + dr).max(0) as u64, (c as i64 + dc).max(0) as u32)
-                    };
+                    let (nr, nc) = if ctrl { a.edge(dr, dc) } else { a.step(dr, dc) };
                     a.move_to(nr, nc, shift);
                 };
                 match vk {
@@ -4069,9 +4189,14 @@ extern "system" fn grid_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                         let (rows, cols) = a.sheet().extent();
                         a.move_to(rows.saturating_sub(1), cols.saturating_sub(1), shift);
                     }
-                    VK_TAB => a.move_to(r, if shift { c.saturating_sub(1) } else { c + 1 }, false),
-                    VK_RETURN => {
-                        a.move_to(if shift { r.saturating_sub(1) } else { r + 1 }, c, false)
+                    VK_TAB | VK_RETURN => {
+                        let d = if shift { -1 } else { 1 };
+                        let (r, c) = if vk == VK_TAB {
+                            a.step(0, d)
+                        } else {
+                            a.step(d, 0)
+                        };
+                        a.move_to(r, c, false);
                     }
                     VK_F2 => a.begin_edit(None),
                     VK_DELETE => a.clear_selection(),
@@ -4123,6 +4248,12 @@ extern "system" fn grid_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                         (ID_INSERT_COLS, "列を挿入"),
                         (ID_DELETE_COLS, "列を削除"),
                         (0, ""),
+                        (ID_HIDE_ROWS, "行を表示しない"),
+                        (ID_SHOW_ROWS, "行を再表示"),
+                        (ID_HIDE_COLS, "列を表示しない"),
+                        (ID_SHOW_COLS, "列を再表示"),
+                        (0, ""),
+                        (ID_FORMAT_CELLS, "セルの書式設定..."),
                         (ID_DELETE, "内容を消す"),
                     ] {
                         if id == 0 {
@@ -4276,9 +4407,9 @@ mod tests {
             Value::Error(yy_sheet::CellError::NA)
         );
         assert_eq!(parse_entry("2026/10/7", sys), Value::Number(46302.0));
-        let (t, a, _) = display(&Value::Number(46302.0), Some("yyyy/m/d"), 10.0, sys);
-        assert_eq!((t.as_str(), a), ("2026/10/7", Align::Right));
-        let (t, _, _) = display(&Value::Number(1234567890123.0), None, 8.0, sys);
+        let s = display(&Value::Number(46302.0), Some("yyyy/m/d"), 10.0, sys, false);
+        assert_eq!((s.text.as_str(), s.align), ("2026/10/7", HAlign::Right));
+        let t = display(&Value::Number(1234567890123.0), None, 8.0, sys, false).text;
         assert_eq!(t, "1.23E+12");
         assert_eq!(
             edit_text(&Value::Number(46302.0), Some("yyyy/m/d"), sys),

@@ -196,13 +196,14 @@ impl View {
 
 /// 使っている範囲の中の、規則の範囲。
 fn clipped(r: &Rule, rows: u64, cols: u32) -> impl Iterator<Item = Rect> + '_ {
-    r.ranges.iter().filter_map(move |x| {
-        (x.top < rows && x.left < cols).then(|| Rect {
+    r.ranges
+        .iter()
+        .filter(move |x| x.top < rows && x.left < cols)
+        .map(move |x| Rect {
             bottom: x.bottom.min(rows - 1),
             right: x.right.min(cols - 1),
             ..*x
         })
-    })
 }
 
 fn size(r: &Rule, rows: u64, cols: u32) -> u64 {
@@ -361,7 +362,7 @@ fn apply(
     let hit = match (&r.kind, stats.map(|s| &**s)) {
         (Kind::Cell(op, a, b), _) => {
             let a = eval(a);
-            let b = b.as_ref().map(&eval).unwrap_or_default();
+            let b = b.as_ref().map(eval).unwrap_or_default();
             cell_is(*op, v, &a, &b)
         }
         (Kind::Formula(f, _), _) => truthy(&eval(f)),

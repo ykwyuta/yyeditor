@@ -1270,6 +1270,8 @@ pub struct Document {
     undo: Vec<Workbook>,
     redo: Vec<Workbook>,
     generation: u64,
+    /// 再計算・表示の入れ替えをした数
+    calc: u64,
     pub path: Option<PathBuf>,
     /// 開いた（保存した）独自形式のファイル
     pub(crate) file: Option<Arc<Store>>,
@@ -1291,6 +1293,7 @@ impl Document {
             undo: Vec::new(),
             redo: Vec::new(),
             generation: 0,
+            calc: 0,
             path: None,
             file: None,
             last_dir: 0,
@@ -1340,6 +1343,7 @@ impl Document {
         let s = &mut self.book.sheets[sheet];
         s.view = view;
         s.formulas.touch_view();
+        self.calc += 1;
         self.sync_path();
         if self.defer_recalc {
             self.recalc_pending |= self.book.sheets.iter().any(|s| !s.formulas.is_empty());
@@ -1361,6 +1365,12 @@ impl Document {
     /// 計算したブックを戻す。
     pub fn put_recalc(&mut self, book: Workbook) {
         self.book = book;
+        self.calc += 1;
+    }
+
+    /// 値・書式が変わるたびに変わる番号（編集の番号と、再計算・表示の入れ替えの数）。
+    pub fn stamp(&self) -> (u64, u64) {
+        (self.generation, self.calc)
     }
 
     /// 変更の番号（編集・元に戻す・やり直すのたびに増える。直前の編集が変わっていないかを確かめる）。

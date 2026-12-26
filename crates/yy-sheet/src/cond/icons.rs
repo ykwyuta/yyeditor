@@ -258,7 +258,7 @@ impl Pen {
     fn star(&mut self, n: u8) {
         let point = |k: usize, r: f32| {
             let (s, c) = (k as f32 * std::f32::consts::PI / 5.0).sin_cos();
-            let r = if k.is_multiple_of(2) { r } else { r * 0.4 };
+            let r = if k % 2 == 0 { r } else { r * 0.4 };
             (0.5 + r * s, 0.53 - r * c)
         };
         let whole: Vec<(f32, f32)> = (0..10).map(|k| point(k, 0.5)).collect();

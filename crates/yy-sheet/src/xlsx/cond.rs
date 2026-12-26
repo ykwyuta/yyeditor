@@ -258,6 +258,8 @@ impl Reader {
             && let Kind::Bar(b) = &self.list[k].1.kind
         {
             color = Some(b.color);
+            // 値を隠す設定は、拡張の側にないことがある
+            r.hide_value |= !b.show_value;
         }
         let style = r
             .style

@@ -14,7 +14,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::HSTRING;
 use yy_numfmt::{DateSystem, FmtValue};
 use yy_sheet::style::{
-    BorderPreset, HAlign, Line, LineStyle, NO_COLOR, Rect, Rgb, Style, border_layers,
+    BorderPreset, HAlign, Line, LineStyle, More, NO_COLOR, Rect, Rgb, Style, Underline, VAlign,
+    border_layers,
 };
 
 use super::*;
@@ -87,7 +88,7 @@ pub(super) fn pick_color(owner: HWND, initial: Rgb) -> Option<Rgb> {
 // ---- 選択範囲 ----------------------------------------------------------------------
 
 /// 選択範囲を書式の範囲（絞り込みをしないときの行）にする。
-fn selection_rects(a: &App) -> std::result::Result<Vec<Rect>, String> {
+pub(super) fn selection_rects(a: &App) -> std::result::Result<Vec<Rect>, String> {
     let (t, l, b, r) = a.selection();
     let s = a.sheet();
     // 列全体・行全体を選んだなら、これから増える行・列にも効くように
@@ -194,23 +195,59 @@ fn active_style() -> Option<Active> {
     })
 }
 
-/// 太字・斜体を切り替える（アクティブなセルの逆にする）。
-pub(super) fn toggle(bold: bool) {
+/// 太字・斜体・下線・取り消し線・折り返しを切り替える（アクティブなセルの逆にする）。
+pub(super) fn toggle(id: u16) {
     let Some((_, st, ..)) = active_style() else {
         return;
     };
-    let style = if bold {
-        Style {
-            bold: Some(!st.bold.unwrap_or(false)),
-            ..Style::default()
+    let mut style = Style::default();
+    let flip = |v: Option<bool>| Some(!v.unwrap_or(false));
+    match id {
+        ID_BOLD => style.bold = flip(st.bold),
+        ID_ITALIC => style.italic = flip(st.italic),
+        ID_STRIKE => style.more.strike = flip(st.more.strike),
+        ID_WRAP => style.more.wrap = flip(st.more.wrap),
+        _ => {
+            style.more.underline = Some(match st.more.underline {
+                None | Some(Underline::None) => Underline::Single,
+                _ => Underline::None,
+            });
         }
-    } else {
-        Style {
-            italic: Some(!st.italic.unwrap_or(false)),
-            ..Style::default()
-        }
-    };
+    }
     apply_style(style);
+    if id == ID_WRAP {
+        // Excel と同じく、中身に合わせて行を高くする
+        with(|a| {
+            let rows = a.selected_rows();
+            if rows.len() <= 1000 {
+                a.set_row_lines(&rows, |a, r| a.fit_lines(r));
+            }
+        });
+    }
+}
+
+/// シートの見た目（枠線・見出しの色）を変える。
+pub(super) fn sheet_look(f: impl FnOnce(&mut yy_sheet::Sheet)) {
+    with(|a| {
+        a.end_edit(true);
+        let sheet = a.sheet;
+        let _ = a.doc.edit(|b, _| {
+            f(&mut b.sheets[sheet]);
+            Ok(())
+        });
+        a.refresh_tabs();
+        a.after_edit();
+    });
+}
+
+/// シート見出しの色を選ぶ。
+pub(super) fn tab_color() {
+    let Some((frame, now)) = with(|a| (a.frame, a.sheet().tab)) else {
+        return;
+    };
+    if let Some(c) = pick_color(frame, now.unwrap_or(0xFFC000)) {
+        sheet_look(|s| s.tab = Some(c));
+    }
 }
 
 /// 塗りつぶし・文字の色を選んで付ける。
@@ -265,6 +302,15 @@ const D_LINE_COLOR: u16 = 23;
 const D_LINE_LABEL: u16 = 24;
 const D_COBOL: u16 = 25;
 const D_COBOL_INFO: u16 = 26;
+const D_STRIKE: u16 = 27;
+const D_UNDERLINE: u16 = 28;
+const D_FONT: u16 = 29;
+const D_SIZE: u16 = 30;
+const D_WRAP: u16 = 31;
+const D_SHRINK: u16 = 32;
+const D_INDENT: u16 = 33;
+const D_TURN: u16 = 34;
+const D_VALIGN: u16 = 35;
 
 /// COBOL の型の候補（固定長）。
 const COBOL_PRESETS: [&str; 17] = [
@@ -287,12 +333,59 @@ const COBOL_PRESETS: [&str; 17] = [
     "ZZ,ZZ9.99-",
 ];
 
-const ALIGNS: [(Option<HAlign>, &str); 5] = [
+const ALIGNS: [(Option<HAlign>, &str); 9] = [
     (None, "変更しない"),
     (Some(HAlign::General), "標準"),
     (Some(HAlign::Left), "左"),
     (Some(HAlign::Center), "中央"),
     (Some(HAlign::Right), "右"),
+    (Some(HAlign::Fill), "繰り返し"),
+    (Some(HAlign::Justify), "両端揃え"),
+    (Some(HAlign::Across), "選択範囲内で中央"),
+    (Some(HAlign::Distributed), "均等割り付け"),
+];
+
+const VALIGNS: [(Option<VAlign>, &str); 6] = [
+    (None, "変更しない"),
+    (Some(VAlign::Top), "上"),
+    (Some(VAlign::Center), "中央"),
+    (Some(VAlign::Bottom), "下"),
+    (Some(VAlign::Justify), "両端揃え"),
+    (Some(VAlign::Distributed), "均等割り付け"),
+];
+
+const UNDERLINES: [(Underline, &str); 5] = [
+    (Underline::None, "なし"),
+    (Underline::Single, "下線"),
+    (Underline::Double, "二重"),
+    (Underline::SingleLow, "会計"),
+    (Underline::DoubleLow, "会計二重"),
+];
+
+/// 文字の向き（`.xlsx` の値）。
+const TURNS: [(u8, &str); 6] = [
+    (0, "横"),
+    (45, "45°"),
+    (90, "90°"),
+    (135, "-45°"),
+    (180, "-90°"),
+    (255, "縦書き"),
+];
+
+const FONTS: [&str; 10] = [
+    "游ゴシック",
+    "游明朝",
+    "メイリオ",
+    "Meiryo UI",
+    "ＭＳ ゴシック",
+    "ＭＳ Ｐゴシック",
+    "ＭＳ 明朝",
+    "BIZ UDゴシック",
+    "Arial",
+    "Calibri",
+];
+const SIZES: [&str; 14] = [
+    "8", "9", "10", "10.5", "11", "12", "14", "16", "18", "20", "24", "28", "36", "48",
 ];
 
 const BORDERS: [(Option<BorderPreset>, &str); 8] = [
@@ -306,13 +399,20 @@ const BORDERS: [(Option<BorderPreset>, &str); 8] = [
     (Some(BorderPreset::Right), "右"),
 ];
 
-const LINES: [(LineStyle, &str); 6] = [
+const LINES: [(LineStyle, &str); 13] = [
     (LineStyle::Thin, "細線"),
     (LineStyle::Medium, "中線"),
     (LineStyle::Thick, "太線"),
     (LineStyle::Dotted, "点線"),
     (LineStyle::Dashed, "破線"),
     (LineStyle::Double, "二重線"),
+    (LineStyle::Hair, "極細線"),
+    (LineStyle::DashDot, "一点鎖線"),
+    (LineStyle::DashDotDot, "二点鎖線"),
+    (LineStyle::MediumDashed, "中破線"),
+    (LineStyle::MediumDashDot, "中一点鎖線"),
+    (LineStyle::MediumDashDotDot, "中二点鎖線"),
+    (LineStyle::SlantDashDot, "斜め一点鎖線"),
 ];
 
 /// 色の選び方。
@@ -342,6 +442,10 @@ impl Pick {
 }
 
 struct FormatState {
+    /// アクティブなセルの書式（変えた項目だけを付けるため）
+    now: More,
+    /// 標準のフォントと大きさ
+    base: (String, f32),
     initial_fmt: String,
     initial_bold: bool,
     initial_italic: bool,
@@ -378,7 +482,7 @@ pub(super) fn format_dialog() {
         })
     })
     .flatten();
-    let mut t = Template::dialog("セルの書式設定", 260, 236);
+    let mut t = Template::dialog("セルの書式設定", 260, 274);
     let label = |t: &mut Template, x, y, cx, id, text: &str| {
         t.item(0, x, y, cx, 10, id, CLASS_STATIC, text);
     };
@@ -389,6 +493,18 @@ pub(super) fn format_dialog() {
             y,
             cx,
             14,
+            id,
+            CLASS_BUTTON,
+            text,
+        );
+    };
+    let check = |t: &mut Template, x, y, cx, id, text: &str| {
+        t.item(
+            WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32,
+            x,
+            y,
+            cx,
+            10,
             id,
             CLASS_BUTTON,
             text,
@@ -417,65 +533,83 @@ pub(super) fn format_dialog() {
     );
     label(&mut t, 7, 26, 50, 0, "例:");
     label(&mut t, 60, 26, 193, D_PREVIEW, "");
-    t.item(
-        WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32,
-        7,
-        42,
-        50,
-        10,
-        D_BOLD,
-        CLASS_BUTTON,
-        "太字",
-    );
-    t.item(
-        WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32,
-        60,
-        42,
-        50,
-        10,
-        D_ITALIC,
-        CLASS_BUTTON,
-        "斜体",
-    );
-    label(&mut t, 7, 60, 50, 0, "横の配置:");
-    combo(&mut t, 60, 58, 90, D_ALIGN, CBS_DROPDOWNLIST as u32);
-    label(&mut t, 7, 80, 50, 0, "塗りつぶし:");
-    button(&mut t, 60, 77, 60, D_FILL, "色を選ぶ...");
-    button(&mut t, 124, 77, 40, D_FILL_NONE, "なし");
-    label(&mut t, 170, 80, 83, D_FILL_LABEL, "");
-    label(&mut t, 7, 98, 50, 0, "文字の色:");
-    button(&mut t, 60, 95, 60, D_COLOR, "色を選ぶ...");
-    button(&mut t, 124, 95, 40, D_COLOR_AUTO, "自動");
-    label(&mut t, 170, 98, 83, D_COLOR_LABEL, "");
-    label(&mut t, 7, 120, 50, 0, "罫線:");
-    combo(&mut t, 60, 118, 90, D_BORDER, CBS_DROPDOWNLIST as u32);
-    label(&mut t, 7, 138, 50, 0, "線:");
-    combo(&mut t, 60, 136, 60, D_LINE, CBS_DROPDOWNLIST as u32);
-    button(&mut t, 124, 135, 60, D_LINE_COLOR, "線の色...");
-    label(&mut t, 190, 138, 63, D_LINE_LABEL, "");
-    label(&mut t, 7, 160, 52, 0, "COBOL の型:");
+    check(&mut t, 7, 42, 50, D_BOLD, "太字");
+    check(&mut t, 60, 42, 50, D_ITALIC, "斜体");
+    check(&mut t, 113, 42, 56, D_STRIKE, "取り消し線");
+    label(&mut t, 172, 42, 22, 0, "下線:");
+    combo(&mut t, 195, 40, 58, D_UNDERLINE, CBS_DROPDOWNLIST as u32);
+    label(&mut t, 7, 60, 50, 0, "フォント:");
     combo(
         &mut t,
         60,
-        158,
+        58,
+        120,
+        D_FONT,
+        CBS_DROPDOWN_ | CBS_AUTOHSCROLL as u32,
+    );
+    label(&mut t, 186, 60, 28, 0, "サイズ:");
+    combo(
+        &mut t,
+        215,
+        58,
+        38,
+        D_SIZE,
+        CBS_DROPDOWN_ | CBS_AUTOHSCROLL as u32,
+    );
+    check(&mut t, 7, 78, 50, D_WRAP, "折り返す");
+    check(&mut t, 60, 78, 50, D_SHRINK, "縮小する");
+    label(&mut t, 113, 78, 38, 0, "インデント:");
+    combo(&mut t, 152, 76, 32, D_INDENT, CBS_DROPDOWNLIST as u32);
+    label(&mut t, 190, 78, 24, 0, "向き:");
+    combo(&mut t, 215, 76, 38, D_TURN, CBS_DROPDOWNLIST as u32);
+    label(&mut t, 7, 98, 50, 0, "横の配置:");
+    combo(&mut t, 60, 96, 80, D_ALIGN, CBS_DROPDOWNLIST as u32);
+    label(&mut t, 148, 98, 20, 0, "縦:");
+    combo(&mut t, 170, 96, 83, D_VALIGN, CBS_DROPDOWNLIST as u32);
+    label(&mut t, 7, 118, 50, 0, "塗りつぶし:");
+    button(&mut t, 60, 115, 60, D_FILL, "色を選ぶ...");
+    button(&mut t, 124, 115, 40, D_FILL_NONE, "なし");
+    label(&mut t, 170, 118, 83, D_FILL_LABEL, "");
+    label(&mut t, 7, 136, 50, 0, "文字の色:");
+    button(&mut t, 60, 133, 60, D_COLOR, "色を選ぶ...");
+    button(&mut t, 124, 133, 40, D_COLOR_AUTO, "自動");
+    label(&mut t, 170, 136, 83, D_COLOR_LABEL, "");
+    label(&mut t, 7, 158, 50, 0, "罫線:");
+    combo(&mut t, 60, 156, 90, D_BORDER, CBS_DROPDOWNLIST as u32);
+    label(&mut t, 7, 176, 50, 0, "線:");
+    combo(&mut t, 60, 174, 60, D_LINE, CBS_DROPDOWNLIST as u32);
+    button(&mut t, 124, 173, 60, D_LINE_COLOR, "線の色...");
+    label(&mut t, 190, 176, 63, D_LINE_LABEL, "");
+    label(&mut t, 7, 198, 52, 0, "COBOL の型:");
+    combo(
+        &mut t,
+        60,
+        196,
         193,
         D_COBOL,
         CBS_DROPDOWN_ | CBS_AUTOHSCROLL as u32,
     );
-    t.item(0, 60, 175, 193, 34, D_COBOL_INFO, CLASS_STATIC, "");
+    t.item(0, 60, 213, 193, 34, D_COBOL_INFO, CLASS_STATIC, "");
     t.item(
         WS_TABSTOP.0 | BS_DEFPUSHBUTTON as u32,
         149,
-        216,
+        254,
         50,
         14,
         IDOK_,
         CLASS_BUTTON,
         "OK",
     );
-    button(&mut t, 203, 216, 50, IDCANCEL_, "キャンセル");
+    button(&mut t, 203, 254, 50, IDCANCEL_, "キャンセル");
 
+    let base = with(|a| {
+        a.sheet_font()
+            .map_or((String::new(), 11.0), |f| (f.0.to_owned(), f.1))
+    })
+    .unwrap_or((String::new(), 11.0));
     let mut state = FormatState {
+        now: st.more.clone(),
+        base,
         initial_fmt: fmt.as_deref().unwrap_or("General").to_owned(),
         initial_bold: st.bold.unwrap_or(false),
         initial_italic: st.italic.unwrap_or(false),
@@ -633,6 +767,50 @@ fn refresh_labels(hwnd: HWND, st: &FormatState) {
     set_text(hwnd, D_LINE_LABEL, &format!("#{:06X}", st.line_color));
 }
 
+/// アクティブなセルのフォントと大きさ（ダイアログに出す文字）。
+fn shown_font(st: &FormatState) -> (String, String) {
+    let font = st.now.font.as_deref().filter(|f| !f.is_empty());
+    let size = st.now.size.filter(|z| *z > 0.0).unwrap_or(st.base.1);
+    (font.unwrap_or(&st.base.0).to_owned(), size.to_string())
+}
+
+/// ダイアログで変えた、残りの書式。
+fn more(hwnd: HWND, st: &FormatState) -> std::result::Result<More, &'static str> {
+    let mut m = More::default();
+    let on = |id: u16| unsafe { IsDlgButtonChecked(hwnd, id as i32) == BST_CHECKED.0 };
+    let changed = |id, was: Option<bool>| Some(on(id)).filter(|v| *v != was.unwrap_or(false));
+    m.strike = changed(D_STRIKE, st.now.strike);
+    m.wrap = changed(D_WRAP, st.now.wrap);
+    m.shrink = changed(D_SHRINK, st.now.shrink);
+    let at = |id| usize::try_from(send(hwnd, id, CB_GETCURSEL, 0, 0)).ok();
+    m.underline = at(D_UNDERLINE)
+        .and_then(|i| UNDERLINES.get(i))
+        .map(|u| u.0)
+        .filter(|u| *u != st.now.underline.unwrap_or_default());
+    m.indent = at(D_INDENT)
+        .map(|i| i as u8)
+        .filter(|i| *i != st.now.indent.unwrap_or(0).min(15));
+    m.rotation = at(D_TURN)
+        .and_then(|i| TURNS.get(i))
+        .map(|t| t.0)
+        .filter(|t| *t != st.now.rotation.unwrap_or(0));
+    let (font, size) = shown_font(st);
+    let text = get_text(hwnd, D_FONT).trim().to_owned();
+    if text != font {
+        // 標準のフォントは、名前を持たない
+        m.font = Some(if text == st.base.0 { "" } else { &text }.into());
+    }
+    let text = get_text(hwnd, D_SIZE).trim().to_owned();
+    if text != size {
+        let z = text.parse::<f32>().unwrap_or(0.0);
+        if !(1.0..=409.0).contains(&z) {
+            return Err("文字の大きさは 1〜409 の数で入れてください。");
+        }
+        m.size = Some(if z == st.base.1 { 0.0 } else { z });
+    }
+    Ok(m)
+}
+
 extern "system" fn format_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> isize {
     unsafe {
         match msg {
@@ -644,7 +822,13 @@ extern "system" fn format_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 }
                 set_text(hwnd, D_FMT, &st.initial_fmt);
                 preview(hwnd, st, &st.initial_fmt);
-                for (id, on) in [(D_BOLD, st.initial_bold), (D_ITALIC, st.initial_italic)] {
+                for (id, on) in [
+                    (D_BOLD, st.initial_bold),
+                    (D_ITALIC, st.initial_italic),
+                    (D_STRIKE, st.now.strike.unwrap_or(false)),
+                    (D_WRAP, st.now.wrap.unwrap_or(false)),
+                    (D_SHRINK, st.now.shrink.unwrap_or(false)),
+                ] {
                     let _ = CheckDlgButton(
                         hwnd,
                         id as i32,
@@ -655,6 +839,38 @@ extern "system" fn format_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                     add(hwnd, D_ALIGN, name);
                 }
                 send(hwnd, D_ALIGN, CB_SETCURSEL, 0, 0);
+                for (_, name) in VALIGNS {
+                    add(hwnd, D_VALIGN, name);
+                }
+                send(hwnd, D_VALIGN, CB_SETCURSEL, 0, 0);
+                let line = st.now.underline.unwrap_or_default();
+                for (_, name) in UNDERLINES {
+                    add(hwnd, D_UNDERLINE, name);
+                }
+                let i = UNDERLINES.iter().position(|u| u.0 == line).unwrap_or(0);
+                send(hwnd, D_UNDERLINE, CB_SETCURSEL, i, 0);
+                for name in FONTS {
+                    add(hwnd, D_FONT, name);
+                }
+                for z in SIZES {
+                    add(hwnd, D_SIZE, z);
+                }
+                let (font, size) = shown_font(st);
+                set_text(hwnd, D_FONT, &font);
+                set_text(hwnd, D_SIZE, &size);
+                for i in 0..=15 {
+                    add(hwnd, D_INDENT, &i.to_string());
+                }
+                let i = usize::from(st.now.indent.unwrap_or(0).min(15));
+                send(hwnd, D_INDENT, CB_SETCURSEL, i, 0);
+                for (_, name) in TURNS {
+                    add(hwnd, D_TURN, name);
+                }
+                // 一覧にない角度なら、何も選ばない
+                let turn = st.now.rotation.unwrap_or(0);
+                if let Some(i) = TURNS.iter().position(|t| t.0 == turn) {
+                    send(hwnd, D_TURN, CB_SETCURSEL, i, 0);
+                }
                 for (_, name) in BORDERS {
                     add(hwnd, D_BORDER, name);
                 }
@@ -758,6 +974,14 @@ extern "system" fn format_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                             |id| usize::try_from(send(hwnd, id, CB_GETCURSEL, 0, 0)).unwrap_or(0);
                         style.align = ALIGNS.get(at(D_ALIGN)).and_then(|a| a.0);
                         style.fill = st.fill.value();
+                        style.more = match more(hwnd, st) {
+                            Ok(m) => m,
+                            Err(e) => {
+                                error_box(hwnd, e);
+                                return 1;
+                            }
+                        };
+                        style.more.valign = VALIGNS.get(at(D_VALIGN)).and_then(|a| a.0);
                         style.color = st.color.value();
                         let border = BORDERS.get(at(D_BORDER)).and_then(|b| b.0).map(|p| {
                             (

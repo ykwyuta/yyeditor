@@ -241,7 +241,7 @@ pub(super) fn filter_column(col: Option<u32>) {
         .map(|vc| {
             let key = yy_sheet::query::Key::of(yy_sheet::chunk::CellRef::of(&vc.value));
             Entry {
-                label: display(&vc.value, fmt.as_deref(), 60.0, sys).0,
+                label: display(&vc.value, fmt.as_deref(), 60.0, sys, false).text,
                 key,
                 count: vc.count,
             }
@@ -413,6 +413,20 @@ pub(super) fn commit_sort() {
         return;
     }
     let rows = table.rows;
+    // 行を入れ替えると、結合したセルの中身が入れ替わってしまう
+    if with(|a| {
+        let s = &a.doc.book.sheets[sheet];
+        s.merges
+            .iter()
+            .any(|m| m.top <= rows && m.left < s.table.cols())
+    }) == Some(true)
+    {
+        info_box(
+            frame,
+            "表に結合したセルがあるので、並べ替えを確定できません。結合を解いてから行ってください。",
+        );
+        return;
+    }
     let t2 = table.clone();
     let Some(sh) = with(|a| a.doc.book.sheets.get(sheet).cloned()).flatten() else {
         return;

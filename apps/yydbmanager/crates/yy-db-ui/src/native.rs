@@ -28,7 +28,7 @@ use yy_db_core::{
 use yy_ui_win::{
     editor::Editor,
     font,
-    grid::{Align, Cell, GridPainter, Scene},
+    grid::{Cell, GridPainter, HAlign, Scene},
 };
 #[path = "document_tabs.rs"]
 mod document_tabs;
@@ -3005,9 +3005,11 @@ unsafe extern "system" fn grid_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                             columns
                                 .iter()
                                 .map(|(i, _, _)| Cell {
-                                    text: set.columns[*i as usize].name.clone(),
                                     table_head: true,
-                                    ..Default::default()
+                                    ..Cell::plain(
+                                        set.columns[*i as usize].name.clone(),
+                                        HAlign::Left,
+                                    )
                                 })
                                 .collect::<Vec<_>>(),
                         ];
@@ -3016,24 +3018,23 @@ unsafe extern "system" fn grid_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                                 .iter()
                                 .map(|(i, _, _)| {
                                     let v = &row[*i as usize];
+                                    let align = if matches!(
+                                        v,
+                                        yy_db_core::Value::Integer(_)
+                                            | yy_db_core::Value::Decimal(_)
+                                            | yy_db_core::Value::Float(_)
+                                    ) {
+                                        HAlign::Right
+                                    } else {
+                                        HAlign::Left
+                                    };
                                     Cell {
-                                        text: v.display(),
-                                        align: if matches!(
-                                            v,
-                                            yy_db_core::Value::Integer(_)
-                                                | yy_db_core::Value::Decimal(_)
-                                                | yy_db_core::Value::Float(_)
-                                        ) {
-                                            Align::Right
-                                        } else {
-                                            Align::Left
-                                        },
                                         color: if *v == yy_db_core::Value::Null {
                                             Some((130, 130, 130))
                                         } else {
                                             None
                                         },
-                                        ..Default::default()
+                                        ..Cell::plain(v.display(), align)
                                     }
                                 })
                                 .collect()
@@ -3067,6 +3068,7 @@ unsafe extern "system" fn grid_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                             fill: None,
                             handle: false,
                             fill_button: None,
+                            ..Default::default()
                         };
                         let _ = a.grid.paint(hwnd, r.right as u32, r.bottom as u32, &scene);
                     } else {

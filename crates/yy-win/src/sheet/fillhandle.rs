@@ -332,6 +332,14 @@ impl App {
             set_status("準備完了");
             return;
         }
+        if self.refuse_merged(&yy_sheet::style::Rect::new(
+            dst.0.min(src.0),
+            dst.1.min(src.1),
+            dst.2.max(src.2),
+            dst.3.max(src.3),
+        )) {
+            return;
+        }
         let sheet = self.sheet;
         let dates = self.sheet().fill_has_dates(&self.ctx, src);
         let mut filled = Filled::Nothing;

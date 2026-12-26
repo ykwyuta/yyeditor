@@ -22,6 +22,13 @@ CSV取り込み・固定長レイアウト・クエリ・数式・`.yys`保存�
 （外部クレートはflate2とcrc32fastだけ）。大きな表は列チャンクへ、少ないセルは自由なセルへ入れます。
 展開後の大きさ・圧縮率・エントリー数・XMLの深さ・行列の範囲に上限を設け、外部参照は取得しません。
 引き継げないものは種類ごとに集め、開いたとき・上書きするときに画面が知らせます。
+セルの書式は[style](../../crates/yy-sheet/src/style.rs)の層で持ち、テーブルの色（[table_look](../../crates/yy-sheet/src/table_look.rs)）
+→セルの書式→条件付き書式の順に重ねます。条件付き書式は[cond](../../crates/yy-sheet/src/cond/mod.rs)が規則を持ち、
+[view](../../crates/yy-sheet/src/cond/view.rs)が見えているセルだけを計算します。順位・平均・重複・最小と最大は範囲の全体が要るので、
+50万セルを超えるときは`yy-win`の[look](../../crates/yy-win/src/sheet/look.rs)が別スレッドで読みます。
+描画は`yy-ui-win`の[cells](../../crates/yy-ui-win/src/grid/cells.rs)です。`.xlsx`から読んだシート（`Sheet::base`がある）では、
+Excelの画面に合わせて、文字の大きさ・行の高さ・列の幅を画面の点に丸め、行間（GDIの`tmExternalLeading`）を上下に半分ずつ分け、
+格子の線と罫線を拡大率によらず1〜3点で描きます。
 計算できない式は`Kept`として式と値を残します（[formula](../../crates/yy-sheet/src/formula.rs)）。
 Excelのファイルの中だけの書き方（`_xlfn.`、配列の式、日本語版で名前の違う`YEN`・`DOLLAR`・`JIS`）は
 [file](../../crates/yy-formula/src/file.rs)が変換します。

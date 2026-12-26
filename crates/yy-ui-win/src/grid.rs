@@ -3,7 +3,10 @@
 //! 見える範囲のセルだけを描く。列見出し・行番号・罫線・値（表示形式を当てた文字列）・選択範囲・
 //! アクティブなセルの枠。
 
+mod cells;
 mod objects;
+
+use std::sync::Arc;
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -14,7 +17,10 @@ use windows_numerics::Vector2;
 
 use crate::util::Context;
 use yy_sheet::chart::layout::{Anchor, Shape};
+use yy_sheet::cond::{BarOut, Icon};
 use yy_sheet::shape::layout::Item;
+pub use yy_sheet::style::HAlign;
+use yy_sheet::style::{Diagonal, Pattern, Script, Style, Underline, VAlign};
 
 /// デバイスが失われた（描き直すときに作り直す）
 const D2DERR_RECREATE_TARGET: windows::core::HRESULT =
@@ -29,7 +35,8 @@ const HEAD_SEL_BG: (u8, u8, u8) = (210, 223, 214);
 const HEAD_SEL_FG: (u8, u8, u8) = (16, 92, 52);
 /// 列見出しの COBOL の型（固定長）
 const TYPE_FG: (u8, u8, u8) = (31, 111, 208);
-const SEL_FILL: (u8, u8, u8) = (198, 222, 206);
+/// 選択範囲に重ねる色（[`ACTIVE`]）の濃さ。
+const SEL_ALPHA: f32 = 0.25;
 const ACTIVE: (u8, u8, u8) = (33, 115, 70);
 const TABLE_HEAD_BG: (u8, u8, u8) = (231, 238, 233);
 /// 絞り込み・並べ替えの表示中の行番号
@@ -47,15 +54,6 @@ pub struct ButtonState {
     pub sorted: Option<bool>,
 }
 
-/// 文字の寄せ方。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Align {
-    #[default]
-    Left,
-    Right,
-    Center,
-}
-
 /// 罫線（種類・色）。
 pub type Border = (yy_sheet::style::LineStyle, (u8, u8, u8));
 
@@ -63,7 +61,16 @@ pub type Border = (yy_sheet::style::LineStyle, (u8, u8, u8));
 #[derive(Clone, Debug, Default)]
 pub struct Cell {
     pub text: String,
-    pub align: Align,
+    /// 横の配置（`General` は左）
+    pub align: HAlign,
+    /// 値がある（隣の文字がはみ出してこない）
+    pub used: bool,
+    /// 隣の空のセルへはみ出してよい（文字列）
+    pub spill: bool,
+    /// 数値（折り返さず、入らなければ「#」にする）
+    pub number: bool,
+    /// 結合したセルの中（中身は [`Span`] で描く。罫線だけ使う）
+    pub covered: bool,
     pub color: Option<(u8, u8, u8)>,
     /// 表の見出し（列の名前）
     pub table_head: bool,
@@ -72,9 +79,58 @@ pub struct Cell {
     pub italic: bool,
     /// 罫線（上・右・下・左）
     pub borders: [Option<Border>; 4],
+    /// フォントの名前と大きさ（ポイント。`None` ならシートの標準）
+    pub font: Option<Arc<str>>,
+    pub size: Option<f32>,
+    pub underline: Underline,
+    pub strike: bool,
+    pub script: Script,
+    pub valign: VAlign,
+    pub wrap: bool,
+    pub shrink: bool,
+    pub indent: u8,
+    /// 文字の向き（`.xlsx` の値）
+    pub rotation: u8,
+    pub pattern: Option<Pattern>,
+    pub diagonal: Option<Diagonal>,
+    /// 文字ごとの書式（始まりの UTF-16 の位置）
+    pub runs: Vec<(u32, Option<Style>)>,
+    /// 表示形式の `*` の位置（UTF-16）と、繰り返す文字
+    pub stretch: Option<(usize, char)>,
+    pub bar: Option<BarOut>,
+    pub icon: Option<Icon>,
+}
+
+impl Cell {
+    /// 書式のないセル。左寄せの文字は、右の空のセルへはみ出す。
+    pub fn plain(text: String, align: HAlign) -> Cell {
+        Cell {
+            used: !text.is_empty(),
+            spill: matches!(align, HAlign::General | HAlign::Left),
+            text,
+            align,
+            ..Cell::default()
+        }
+    }
+}
+
+/// 結合したセル。
+pub struct Span {
+    pub range: Range4,
+    /// 左・上・幅・高さ（DIP。格子の左上が原点。見えていない部分も含む）
+    pub at: (f32, f32, f32, f32),
+    pub cell: Cell,
+}
+
+impl Span {
+    pub fn contains(&self, row: u64, col: u32) -> bool {
+        let (t, l, b, r) = self.range;
+        (t..=b).contains(&row) && (l..=r).contains(&col)
+    }
 }
 
 /// 描く内容（位置はすべて DIP、格子の左上が原点）。
+#[derive(Default)]
 pub struct Scene<'a> {
     /// 見える列（列番号・左端・幅）
     pub cols: &'a [(u32, f32, f32)],
@@ -104,6 +160,17 @@ pub struct Scene<'a> {
     pub handle: bool,
     /// オートフィル オプションのボタン（DIP。左・上・右・下）
     pub fill_button: Option<(f32, f32, f32, f32)>,
+    /// Excel のファイルのシート（文字の余白・改行の出し方を合わせる）
+    pub excel: bool,
+    /// シートの標準のフォントの名前と大きさ（なければ格子のフォント・11 ポイント）
+    pub font: Option<(&'a str, f32)>,
+    /// インデント 1 つの幅（100% のときのピクセル）
+    pub indent: f32,
+    /// 格子の線を出さない
+    pub no_grid: bool,
+    pub spans: &'a [Span],
+    /// 左の外から文字の続くセル（`rows` の番号・左端・幅・セル）
+    pub outside: &'a [(usize, f32, f32, Cell)],
 }
 
 /// 範囲（上・左・下・右。含む）。
@@ -172,13 +239,15 @@ pub struct GridPainter {
     family: String,
     size_pt: f32,
     dpi: f32,
-    /// 左寄せ・右寄せ・中央・見出し（中央）、続けて太字・斜体・太字斜体の左・右・中央
+    /// 左寄せ・右寄せ・中央・見出し（中央）
     formats: Vec<IDWriteTextFormat>,
-    /// `formats` と同じ並びで、折り返して上から並べるもの（高くした行）
-    wrapped: Vec<IDWriteTextFormat>,
+    cell_fonts: std::cell::RefCell<cells::Fonts>,
     /// 点線・破線
     dot: Option<ID2D1StrokeStyle>,
     dash: Option<ID2D1StrokeStyle>,
+    strokes: cells::Strokes,
+    /// 画面の点の太さで描く罫線（Excel の見た目）
+    fine: cells::Strokes,
     /// 数字 1 文字の幅と行の高さ（DIP）
     pub char_w: f32,
     pub row_h: f32,
@@ -198,6 +267,8 @@ impl GridPainter {
             let dwrite: IDWriteFactory =
                 DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).context("DWriteCreateFactory")?;
             let fonts = crate::font::collection(&dwrite).ok();
+            let strokes = cells::Strokes::new(&d2d, 1.0);
+            let fine = cells::Strokes::new(&d2d, dpi.max(96) as f32 / 96.0);
             let mut p = GridPainter {
                 d2d,
                 dwrite,
@@ -206,9 +277,11 @@ impl GridPainter {
                 size_pt,
                 dpi: dpi.max(96) as f32,
                 formats: Vec::new(),
-                wrapped: Vec::new(),
+                cell_fonts: Default::default(),
                 dot: None,
                 dash: None,
+                strokes,
+                fine,
                 char_w: 7.0,
                 row_h: 20.0,
                 charts: Vec::new(),
@@ -245,6 +318,7 @@ impl GridPainter {
 
     pub fn set_dpi(&mut self, dpi: u32) {
         self.dpi = dpi.max(96) as f32;
+        self.fine = cells::Strokes::new(&self.d2d, self.dpi / 96.0);
         self.target = None;
     }
 
@@ -271,38 +345,22 @@ impl GridPainter {
         let (family, collection) = self.family();
         let family = HSTRING::from(family);
         let size_dip = self.size_pt * 96.0 / 72.0;
+        self.cell_fonts.take();
         let mut formats = Vec::new();
-        let mut wrapped = Vec::new();
-        let plain = [
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            DWRITE_TEXT_ALIGNMENT_TRAILING,
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-        ]
-        .map(|a| (a, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL));
-        let mut all = plain.to_vec();
-        for (weight, style) in [
-            (DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL),
-            (DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_ITALIC),
-            (DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_ITALIC),
-        ] {
-            for a in [
+        unsafe {
+            for align in [
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_TEXT_ALIGNMENT_TRAILING,
                 DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
             ] {
-                all.push((a, weight, style));
-            }
-        }
-        unsafe {
-            for (align, weight, style) in all {
                 let f = self
                     .dwrite
                     .CreateTextFormat(
                         &family,
                         collection.as_ref(),
-                        weight,
-                        style,
+                        DWRITE_FONT_WEIGHT_NORMAL,
+                        DWRITE_FONT_STYLE_NORMAL,
                         DWRITE_FONT_STRETCH_NORMAL,
                         size_dip,
                         w!("ja-jp"),
@@ -312,22 +370,6 @@ impl GridPainter {
                 f.SetTextAlignment(align)?;
                 f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
                 formats.push(f);
-                let g = self
-                    .dwrite
-                    .CreateTextFormat(
-                        &family,
-                        collection.as_ref(),
-                        weight,
-                        style,
-                        DWRITE_FONT_STRETCH_NORMAL,
-                        size_dip,
-                        w!("ja-jp"),
-                    )
-                    .context("CreateTextFormat")?;
-                g.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
-                g.SetTextAlignment(align)?;
-                g.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
-                wrapped.push(g);
             }
             let mut chart_text = Vec::new();
             for (align, size) in [
@@ -365,7 +407,6 @@ impl GridPainter {
             self.row_h = (tm.height * 1.45).ceil();
         }
         self.formats = formats;
-        self.wrapped = wrapped;
         Ok(())
     }
 
@@ -387,27 +428,6 @@ impl GridPainter {
                 return 0.0;
             }
             tm.widthIncludingTrailingWhitespace
-        }
-    }
-
-    /// `text` を幅 `width`（DIP）で折り返したときの行数（改行を含む。空なら 1）。
-    pub fn line_count(&self, text: &str, width: f32) -> u32 {
-        if text.is_empty() || self.wrapped.is_empty() {
-            return 1;
-        }
-        let w: Vec<u16> = text.encode_utf16().collect();
-        unsafe {
-            let Ok(layout) =
-                self.dwrite
-                    .CreateTextLayout(&w, &self.wrapped[0], (width - 6.0).max(4.0), 1.0e6)
-            else {
-                return 1;
-            };
-            let mut tm = DWRITE_TEXT_METRICS::default();
-            if layout.GetMetrics(&mut tm).is_err() {
-                return 1;
-            }
-            tm.lineCount.max(1)
         }
     }
 
@@ -512,7 +532,7 @@ impl GridPainter {
 
     fn text(
         &self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1RenderTarget,
         brush: &ID2D1SolidColorBrush,
         text: &str,
         fmt: usize,
@@ -524,7 +544,7 @@ impl GridPainter {
 
     fn text_in(
         &self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1RenderTarget,
         brush: &ID2D1SolidColorBrush,
         text: &str,
         format: &IDWriteTextFormat,
@@ -550,7 +570,7 @@ impl GridPainter {
 
     fn fill(
         &self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1RenderTarget,
         brush: &ID2D1SolidColorBrush,
         r: D2D_RECT_F,
         c: (u8, u8, u8),
@@ -564,7 +584,7 @@ impl GridPainter {
     /// 線（`(x0, y0, x1, y1)`、太さ 1）。
     fn line(
         &self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1RenderTarget,
         brush: &ID2D1SolidColorBrush,
         (x0, y0, x1, y1): (f32, f32, f32, f32),
         c: (u8, u8, u8),
@@ -581,34 +601,45 @@ impl GridPainter {
         }
     }
 
-    /// 罫線を 1 本描く。
+    /// 罫線を 1 本描く。`u` は線の太さの単位、座標はセルの境目（格子の線の右・下の端）。
     fn border(
         &self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1RenderTarget,
         brush: &ID2D1SolidColorBrush,
+        u: f32,
         (x0, y0, x1, y1): (f32, f32, f32, f32),
         style: yy_sheet::style::LineStyle,
         c: (u8, u8, u8),
     ) {
         use yy_sheet::style::LineStyle as L;
-        let (width, stroke) = match style {
+        let width = match style {
             L::None => return,
-            L::Thin | L::Double => (1.0, None),
-            L::Medium => (2.0, None),
-            L::Thick => (3.0, None),
-            L::Dotted => (1.0, self.dot.as_ref()),
-            L::Dashed => (1.0, self.dash.as_ref()),
+            L::Medium
+            | L::MediumDashed
+            | L::MediumDashDot
+            | L::MediumDashDotDot
+            | L::SlantDashDot => 2.0,
+            L::Thick => 3.0,
+            _ => 1.0,
         };
+        let stroke = if u < 1.0 { &self.fine } else { &self.strokes }.get(style);
         unsafe {
             brush.SetColor(&rgb_f(c));
-            let horizontal = y0 == y1;
-            let offsets: &[f32] = if style == L::Double {
-                &[-1.0, 1.0]
-            } else {
-                &[0.0]
+            // 太さの分だけ、境目の内側に寄せる（斜めの線は中央）
+            let slant = x0 != x1 && y0 != y1;
+            let inner = match () {
+                _ if slant => 0.0,
+                _ if width == 2.0 => -1.0,
+                _ => -0.5,
+            };
+            let offsets: &[f32] = match style {
+                L::Double if slant => &[-1.5, 1.5],
+                L::Double => &[-1.0, 1.0],
+                _ => &[0.0],
             };
             for &d in offsets {
-                let (dx, dy) = if horizontal { (0.0, d) } else { (d, 0.0) };
+                let d = (d + inner) * u;
+                let (dx, dy) = if x0 == x1 { (d, 0.0) } else { (0.0, d) };
                 rt.DrawLine(
                     Vector2 {
                         X: x0 + dx,
@@ -619,7 +650,7 @@ impl GridPainter {
                         Y: y1 + dy,
                     },
                     brush,
-                    width,
+                    width * u,
                     stroke,
                 );
             }
@@ -628,7 +659,7 @@ impl GridPainter {
 
     fn draw(
         &self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1RenderTarget,
         brush: &ID2D1SolidColorBrush,
         s: &Scene,
         w: f32,
@@ -637,122 +668,48 @@ impl GridPainter {
         let hh = self.row_h;
         let hw = s.header_w;
         let (top, left, bottom, right) = s.sel;
-        let pad = 3.0;
-        // セルの背景
-        for (ri, &(row, y, rh)) in s.rows.iter().enumerate() {
-            for (ci, &(col, x, cw)) in s.cols.iter().enumerate() {
-                let r = rect(hw + x, hh + y, hw + x + cw, hh + y + rh);
-                let selected = (top..=bottom).contains(&row) && (left..=right).contains(&col);
-                let cell = s.cells.get(ri).and_then(|v| v.get(ci));
-                if selected && (row, col) != s.active {
-                    self.fill(rt, brush, r, SEL_FILL);
-                } else if let Some(f) = cell.and_then(|c| c.fill) {
-                    self.fill(rt, brush, r, f);
-                } else if cell.is_some_and(|c| c.table_head) {
-                    self.fill(rt, brush, r, TABLE_HEAD_BG);
-                }
-            }
-        }
-        // 罫線（格子）。文字の下に引く（はみ出した文字が線で切れて見えないように）
-        for &(_, x, cw) in s.cols {
-            self.line(
-                rt,
-                brush,
-                (hw + x + cw - 0.5, hh, hw + x + cw - 0.5, h),
-                GRID,
-            );
-        }
-        for &(_, y, rh) in s.rows {
-            self.line(
-                rt,
-                brush,
-                (hw, hh + y + rh - 0.5, w, hh + y + rh - 0.5),
-                GRID,
-            );
-        }
-        // セルの文字。既定の高さの行は 1 行で出し、左寄せの長い文字は右の空のセルへはみ出させる
-        // （Excel と同じ）。高くした行は、セルの幅で折り返して上から並べる
-        for (ri, &(row, y, rh)) in s.rows.iter().enumerate() {
-            let tall = rh > hh * 1.2;
-            let line = s.cells.get(ri);
-            for (ci, &(col, x, cw)) in s.cols.iter().enumerate() {
-                let Some(c) = line.and_then(|v| v.get(ci)) else {
-                    continue;
-                };
-                if c.text.is_empty() || (s.editing && (row, col) == s.active) {
-                    continue;
-                }
-                let a = match c.align {
-                    Align::Left => 0,
-                    Align::Right => 1,
-                    Align::Center => 2,
-                };
-                let fmt = match (c.bold, c.italic) {
-                    (false, false) => a,
-                    (true, false) => 4 + a,
-                    (false, true) => 7 + a,
-                    (true, true) => 10 + a,
-                };
-                let color = c.color.unwrap_or(FG);
-                if tall {
-                    let r = rect(
-                        hw + x + pad,
-                        hh + y + 2.0,
-                        hw + x + cw - pad,
-                        hh + y + rh - 1.0,
-                    );
-                    self.text_in(rt, brush, &c.text, &self.wrapped[fmt], r, color);
-                    continue;
-                }
-                // 右の空のセルの分だけ広げる（編集中のセルの上には出さない）
-                let mut right_edge = hw + x + cw;
-                if c.align == Align::Left {
-                    for (k, &(col2, x2, cw2)) in s.cols.iter().enumerate().skip(ci + 1) {
-                        let empty = line
-                            .and_then(|v| v.get(k))
-                            .is_none_or(|n| n.text.is_empty());
-                        if !empty || (s.editing && (row, col2) == s.active) {
-                            break;
-                        }
-                        right_edge = hw + x2 + cw2;
-                    }
-                }
-                let text = one_line(&c.text);
-                self.text(
-                    rt,
-                    brush,
-                    &text,
-                    fmt,
-                    rect(hw + x + pad, hh + y, right_edge - pad, hh + y + rh),
-                    color,
-                );
-            }
-        }
-        // セルの罫線（重なる辺は太い線を後に描いて勝たせる）
-        let mut lines = Vec::new();
-        for (ri, &(_, y, rh)) in s.rows.iter().enumerate() {
-            for (ci, &(_, x, cw)) in s.cols.iter().enumerate() {
-                let Some(c) = s.cells.get(ri).and_then(|v| v.get(ci)) else {
-                    continue;
-                };
-                let (l, t, r, b) = (
-                    hw + x - 0.5,
-                    hh + y - 0.5,
-                    hw + x + cw - 0.5,
-                    hh + y + rh - 0.5,
-                );
-                let edges = [(l, t, r, t), (r, t, r, b), (l, b, r, b), (l, t, l, b)];
-                for (side, e) in edges.into_iter().enumerate() {
-                    if let Some(bd) = c.borders[side] {
-                        lines.push((bd.0.weight(), e, bd));
+        // 範囲の見えている部分（行・列の並びの番号）。端が非表示でもよい
+        let shown = |(top, left, bottom, right): Range4| -> Option<D2D_RECT_F> {
+            let a = s.cols.iter().find(|c| c.0 >= left)?;
+            let b = s.cols.iter().rev().find(|c| c.0 <= right)?;
+            let c = s.rows.iter().find(|r| r.0 >= top)?;
+            let d = s.rows.iter().rev().find(|r| r.0 <= bottom)?;
+            (a.0 <= b.0 && c.0 <= d.0)
+                .then(|| rect(hw + a.1, hh + c.1, hw + b.1 + b.2, hh + d.1 + d.2))
+        };
+        let clip = |r: Range4| shown(r);
+        // アクティブなセル（結合していればその全体）
+        let active = s
+            .spans
+            .iter()
+            .find(|m| m.contains(s.active.0, s.active.1))
+            .map_or((s.active.0, s.active.1, s.active.0, s.active.1), |m| {
+                m.range
+            });
+        // 選択範囲の色は、塗りつぶしが透けて見えるように重ねる
+        let tint = || {
+            let Some(all) = shown(s.sel) else { return };
+            let hole = shown(active).unwrap_or(rect(all.left, all.top, all.left, all.top));
+            let (l, r) = (hole.left.max(all.left), hole.right.min(all.right));
+            let (t, b) = (hole.top.max(all.top), hole.bottom.min(all.bottom));
+            unsafe {
+                brush.SetColor(&D2D1_COLOR_F {
+                    a: SEL_ALPHA,
+                    ..rgb_f(ACTIVE)
+                });
+                for r in [
+                    rect(all.left, all.top, all.right, t),
+                    rect(all.left, b, all.right, all.bottom),
+                    rect(all.left, t, l, b),
+                    rect(r, t, all.right, b),
+                ] {
+                    if r.right > r.left && r.bottom > r.top {
+                        rt.FillRectangle(&r, brush);
                     }
                 }
             }
-        }
-        lines.sort_by_key(|l| l.0);
-        for (_, e, (style, color)) in lines {
-            self.border(rt, brush, e, style, color);
-        }
+        };
+        self.cells(rt, brush, s, (hw, hh), tint);
         // 見出し
         self.fill(rt, brush, rect(0.0, 0.0, w, hh), HEAD_BG);
         self.fill(rt, brush, rect(0.0, 0.0, hw, h), HEAD_BG);
@@ -836,27 +793,6 @@ impl GridPainter {
         self.line(rt, brush, (0.0, hh - 0.5, w, hh - 0.5), GRID);
         self.line(rt, brush, (hw - 0.5, 0.0, hw - 0.5, h), GRID);
         // 選択範囲とアクティブなセルの枠
-        let col_x = |c: u32| s.cols.iter().find(|x| x.0 == c).map(|x| (x.1, x.2));
-        let row_y = |r: u64| s.rows.iter().find(|x| x.0 == r).map(|x| (x.1, x.2));
-        let first_c = s.cols.first().map(|c| c.0).unwrap_or(0);
-        let last_c = s.cols.last().map(|c| c.0).unwrap_or(0);
-        let first_r = s.rows.first().map(|r| r.0).unwrap_or(0);
-        let last_r = s.rows.last().map(|r| r.0).unwrap_or(0);
-        // 範囲の見えている部分の長方形
-        let clip = |(top, left, bottom, right): Range4| -> Option<D2D_RECT_F> {
-            if !(right >= first_c && left <= last_c && bottom >= first_r && top <= last_r) {
-                return None;
-            }
-            let (Some((lx, _)), Some((rx, rw)), Some((ty, _)), Some((by, bh))) = (
-                col_x(left.max(first_c)),
-                col_x(right.min(last_c)),
-                row_y(top.max(first_r)),
-                row_y(bottom.min(last_r)),
-            ) else {
-                return None;
-            };
-            Some(rect(hw + lx, hh + ty, hw + rx + rw, hh + by + bh))
-        };
         // 式の参照の枠
         for &(range, color) in s.marks {
             if let Some(r) = clip(range) {
@@ -882,9 +818,11 @@ impl GridPainter {
         }
         // フィルハンドル（選択範囲の右下の角が見えているとき）
         if s.handle
-            && let (Some((rx, rw)), Some((by, bh))) = (col_x(right), row_y(bottom))
+            && let Some(at) = shown(s.sel)
+            && s.cols.last().is_some_and(|c| c.0 >= right)
+            && s.rows.last().is_some_and(|r| r.0 >= bottom)
         {
-            let (cx, cy) = (hw + rx + rw, hh + by + bh);
+            let (cx, cy) = (at.right, at.bottom);
             let d = HANDLE / 2.0;
             self.fill(
                 rt,
@@ -903,13 +841,8 @@ impl GridPainter {
             }
             self.text(rt, brush, "▼", 3, br, ACTIVE);
         }
-        if let (Some((ax, aw)), Some((ay, ah))) = (col_x(s.active.1), row_y(s.active.0)) {
-            let r = rect(
-                hw + ax + 1.0,
-                hh + ay + 1.0,
-                hw + ax + aw - 1.0,
-                hh + ay + ah - 1.0,
-            );
+        if let Some(a) = shown(active) {
+            let r = rect(a.left + 1.0, a.top + 1.0, a.right - 1.0, a.bottom - 1.0);
             unsafe {
                 brush.SetColor(&rgb_f(ACTIVE));
                 rt.DrawRectangle(&r, brush, 2.0, None);
@@ -921,12 +854,7 @@ impl GridPainter {
 
 impl GridPainter {
     /// 図を描く（見出しの上には出さない）。
-    fn draw_charts(
-        &self,
-        rt: &ID2D1HwndRenderTarget,
-        brush: &ID2D1SolidColorBrush,
-        area: D2D_RECT_F,
-    ) {
+    fn draw_charts(&self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, area: D2D_RECT_F) {
         for c in &self.charts {
             let (l, t, r, b) = c.at;
             let frame = rect(l, t, r, b);
@@ -980,7 +908,7 @@ impl GridPainter {
 
     fn shape(
         &self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1RenderTarget,
         brush: &ID2D1SolidColorBrush,
         (ox, oy): (f32, f32),
         s: &Shape,
@@ -1111,20 +1039,6 @@ mod tests {
         assert_eq!(one_line("abc"), "abc");
         assert_eq!(one_line("1行目\n2行目\r\n3行目"), "1行目↵2行目↵3行目");
         assert!(matches!(one_line("abc"), std::borrow::Cow::Borrowed(_)));
-    }
-
-    #[test]
-    fn counts_wrapped_lines() {
-        let p = GridPainter::new("", 11.0, 96).unwrap();
-        assert_eq!(p.line_count("", 100.0), 1);
-        assert_eq!(p.line_count("短い", 200.0), 1);
-        assert_eq!(p.line_count("1\n2\n3", 200.0), 3);
-        // 列の幅に入らない文字は折り返す（狭いほど行が増える）
-        let long = "あいうえおかきくけこさしすせそたちつてと".repeat(3);
-        let wide = p.line_count(&long, 400.0);
-        let narrow = p.line_count(&long, 80.0);
-        assert!(narrow > wide, "{narrow} > {wide}");
-        assert!(wide >= 1);
     }
 
     #[test]

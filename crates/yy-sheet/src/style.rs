@@ -17,9 +17,10 @@ pub type Rgb = u32;
 pub const NO_COLOR: Rgb = u32::MAX;
 
 /// 横の配置。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum HAlign {
     /// 値の種類で決める（数値は右、文字列は左）
+    #[default]
     General,
     Left,
     Center,

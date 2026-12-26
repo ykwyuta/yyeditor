@@ -220,7 +220,8 @@ pub(super) fn rich_text<R: io::Read>(
                     "r" if ruby == 0 && runs.len() < MAX_RUNS => {
                         units += decode_x(&out[seen..]).encode_utf16().count() as u32;
                         seen = out.len();
-                        runs.push((units, None));
+                        // 書式のない区切りは、先頭ならセルの書式、途中なら標準の書式になる
+                        runs.push((units, (units > 0).then(Style::default)));
                     }
                     "rPr" => {
                         props = open;
