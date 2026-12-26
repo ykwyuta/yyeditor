@@ -205,6 +205,13 @@ fn collect_rels(e: &Elem, out: &mut Vec<String>) {
 }
 
 impl Elem {
+    /// そのまま XML に戻す。
+    pub(crate) fn text(&self) -> String {
+        let mut o = String::new();
+        self.write(&mut o, &[], &|v| Some(v.to_owned()));
+        o
+    }
+
     fn prefixes<'a>(&'a self, out: &mut HashSet<&'a str>) {
         out.insert(&self.prefix);
         for (n, v) in self.tag().attrs() {

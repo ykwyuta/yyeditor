@@ -604,11 +604,21 @@ pub fn open(ctx: &Context, path: &Path, progress: Progress<'_>) -> io::Result<Lo
         };
         let own = self::rels(&zip, &r.target)?;
         match media.frag(&zip, &Elem::parse(&b)?, &[], &own)? {
-            Some(def) => list.push(crate::pivot::Cache { id, def }),
+            Some(mut def) => {
+                def.xml = crate::pivot::free_styles(&def.xml, &xfs).into();
+                list.push(crate::pivot::Cache { id, def });
+            }
             None => lost.add("ピボットテーブルのデータ"),
         }
     }
     book.caches = Arc::new(list);
+    for s in &mut book.sheets {
+        if !s.extra.pivots.is_empty() {
+            for p in &mut Arc::make_mut(&mut s.extra).pivots {
+                p.xml = crate::pivot::free_styles(&p.xml, &xfs).into();
+            }
+        }
+    }
     let mut list = Vec::new();
     for e in exts {
         match media.frag(&zip, &e, &ns, &links)? {

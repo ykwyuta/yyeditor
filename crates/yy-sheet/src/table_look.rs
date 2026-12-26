@@ -133,31 +133,8 @@ impl TableLook {
             "12" => TablePart::LastTotalCell,
             _ => return None,
         };
-        let color = |s: &str| -> Option<Rgb> {
-            let (n, tint) = s.split_at(s.find(['+', '-']).unwrap_or(s.len()));
-            theme.cell(n.parse().ok()?, tint.parse().unwrap_or(0.0))
-        };
-        let mut style = Style {
-            fill: color(f.next()?),
-            bold: (f.next()? == "b").then_some(true),
-            color: color(f.next()?),
-            ..Style::default()
-        };
-        let mut lines = [None; 6];
-        for (l, s) in lines.iter_mut().zip(f.next()?.split(',')) {
-            let kind = match s.get(..1) {
-                Some("t") => LineStyle::Thin,
-                Some("m") => LineStyle::Medium,
-                Some("k") => LineStyle::Thick,
-                Some("d") => LineStyle::Double,
-                Some("h") => LineStyle::Hair,
-                _ => continue,
-            };
-            *l = color(&s[1..]).map(|color| Line { style: kind, color });
-        }
-        style.border = [lines[0], lines[1], lines[2], lines[3]];
-        let size = f.next()?.parse().unwrap_or(1);
-        self.set(part, style, [lines[4], lines[5]], size);
+        let p = Part::parse(f, theme)?;
+        self.set(part, p.style, p.inner, p.size);
         Some(())
     }
 
@@ -234,7 +211,39 @@ impl TableLook {
 }
 
 impl Part {
-    fn put(&self, out: &mut Style, (t, l, b, r): Region, (row, col): (u64, u32)) {
+    /// 組み込みの見た目の 1 行（部分の番号のあと）を読む。
+    pub(crate) fn parse<'a>(mut f: impl Iterator<Item = &'a str>, theme: &Theme) -> Option<Part> {
+        let color = |s: &str| -> Option<Rgb> {
+            let (n, tint) = s.split_at(s.find(['+', '-']).unwrap_or(s.len()));
+            theme.cell(n.parse().ok()?, tint.parse().unwrap_or(0.0))
+        };
+        let mut style = Style {
+            fill: color(f.next()?),
+            bold: (f.next()? == "b").then_some(true),
+            color: color(f.next()?),
+            ..Style::default()
+        };
+        let mut lines = [None; 6];
+        for (l, s) in lines.iter_mut().zip(f.next()?.split(',')) {
+            let kind = match s.get(..1) {
+                Some("t") => LineStyle::Thin,
+                Some("m") => LineStyle::Medium,
+                Some("k") => LineStyle::Thick,
+                Some("d") => LineStyle::Double,
+                Some("h") => LineStyle::Hair,
+                _ => continue,
+            };
+            *l = color(&s[1..]).map(|color| Line { style: kind, color });
+        }
+        style.border = [lines[0], lines[1], lines[2], lines[3]];
+        Some(Part {
+            style,
+            inner: [lines[4], lines[5]],
+            size: f.next()?.parse().unwrap_or(1),
+        })
+    }
+
+    pub(crate) fn put(&self, out: &mut Style, (t, l, b, r): Region, (row, col): (u64, u32)) {
         let [h, v] = self.inner;
         let mut s = self.style.clone();
         for (side, edge, inner) in [

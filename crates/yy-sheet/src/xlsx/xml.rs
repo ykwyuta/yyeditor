@@ -175,6 +175,32 @@ impl Elem {
         self.attrs = out;
     }
 
+    /// 名前（`x14:` などの接頭辞が付いていてもよい）だけの要素。
+    pub(crate) fn named(name: &str) -> Elem {
+        let (prefix, name) = name.split_once(':').unwrap_or(("", name));
+        Elem {
+            name: name.to_owned(),
+            prefix: prefix.to_owned(),
+            ..Elem::default()
+        }
+    }
+
+    /// 属性を 1 つ持つ要素。
+    pub(crate) fn with(name: &str, attr: &str, value: &(impl std::fmt::Display + ?Sized)) -> Elem {
+        let mut e = Elem::named(name);
+        let _ = write!(e.attrs, " {attr}=\"{}\"", esc(&value.to_string()));
+        e
+    }
+
+    /// 属性を除く。
+    pub(crate) fn unset(&mut self, name: &str) {
+        let mut out = String::new();
+        for (n, v) in self.tag().attrs().filter(|a| a.0 != name) {
+            let _ = write!(out, " {n}=\"{}\"", v.replace('"', "&quot;"));
+        }
+        self.attrs = out;
+    }
+
     /// 属性を足す（` a="b"` の形。同じ名前がないこと）。
     pub(crate) fn add_attrs(&mut self, s: &str) {
         self.attrs.push_str(s);

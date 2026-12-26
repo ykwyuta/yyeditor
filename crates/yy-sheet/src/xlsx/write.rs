@@ -407,7 +407,7 @@ fn save_to(
             out.part(
                 &part,
                 "application/vnd.openxmlformats-officedocument.spreadsheetml.pivotTable+xml",
-                p.file_xml().as_bytes(),
+                crate::pivot::bind_styles(&p.file_xml(), &mut w.styles).as_bytes(),
             )?;
             let mut own = Rels::default();
             let to = format!("../pivotCache/pivotCacheDefinition{}.xml", k + 1);
@@ -596,6 +596,7 @@ fn save_to(
         let file = format!("pivotCache/pivotCacheDefinition{}.xml", k + 1);
         let mut own = Rels::default();
         let xml = own.frag(&c.def, &mut out)?;
+        let xml = crate::pivot::bind_styles(&xml, &mut w.styles);
         out.part(
             &format!("xl/{file}"),
             "application/vnd.openxmlformats-officedocument.spreadsheetml.pivotCacheDefinition+xml",

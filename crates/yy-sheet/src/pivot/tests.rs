@@ -1,0 +1,281 @@
+use super::*;
+use crate::xlsx;
+
+/// Excel が作ったブック（`YY_PIVOTS` に `;` で並べる）を計算し直し、Excel が書いたセルと比べる。
+#[test]
+fn same_as_excel() {
+    let Ok(list) = std::env::var("YY_PIVOTS") else {
+        return;
+    };
+    let mut bad = 0;
+    for path in list.split(';') {
+        let ctx = Context::new(1 << 30, std::env::temp_dir());
+        let book = xlsx::open(&ctx, std::path::Path::new(path), &mut |_, _| true)
+            .unwrap()
+            .book;
+        for (i, s) in book.sheets.iter().enumerate() {
+            for (k, p) in s.extra.pivots.iter().enumerate() {
+                let old = p.table().unwrap();
+                let mut now = book.clone();
+                let head = format!("{path} {} {}", s.name, p.name);
+                if let Err(e) = refresh(&mut now, &ctx, p.cache, false) {
+                    println!("{head}: {e}");
+                    bad += 1;
+                    continue;
+                }
+                let t = now.sheets[i].extra.pivots[k].table().unwrap();
+                let mut diff = Vec::new();
+                if (t.area, t.head, t.labels) != (old.area, old.head, old.labels) {
+                    diff.push(format!(
+                        "範囲 {:?} {} {} → {:?} {} {}",
+                        old.area, old.head, old.labels, t.area, t.head, t.labels
+                    ));
+                }
+                for (n, a, b) in [
+                    ("行", &old.row_lines, &t.row_lines),
+                    ("列", &old.col_lines, &t.col_lines),
+                ] {
+                    if let Some(j) = (0..a.len().max(b.len())).find(|&j| a.get(j) != b.get(j)) {
+                        diff.push(format!("{n} {j}: {:?} → {:?}", a.get(j), b.get(j)));
+                    }
+                }
+                let w = old.whole();
+                let n = &now.sheets[i];
+                for r in w.top..=w.bottom.max(t.area.bottom) {
+                    for c in w.left..=w.right.max(t.area.right) {
+                        let (a, b) = (s.get(&ctx, r, c).unwrap(), n.get(&ctx, r, c).unwrap());
+                        let same = match (&a, &b) {
+                            (Value::Number(x), Value::Number(y)) => {
+                                (x - y).abs() <= 1e-9 * x.abs().max(1.0)
+                            }
+                            _ => a == b,
+                        };
+                        let (x, y) = (s.styles.at(r, c), n.styles.at(r, c));
+                        let look = |s: &Style| (s.num_fmt.clone(), s.align, s.more.indent);
+                        let cell = format!("{}{}", yy_formula::col_name(c), r + 1);
+                        if !same {
+                            diff.push(format!("{cell}: {a:?} → {b:?}"));
+                        } else if look(&x) != look(&y) {
+                            diff.push(format!("{cell}: {:?} → {:?}", look(&x), look(&y)));
+                        }
+                    }
+                }
+                if !diff.is_empty() {
+                    bad += 1;
+                    println!("{head}: {} 件", diff.len());
+                    diff.iter().take(5).for_each(|d| println!("   {d}"));
+                }
+            }
+        }
+    }
+    assert_eq!(bad, 0);
+}
+
+fn sample() -> (std::sync::Arc<Context>, Workbook) {
+    let ctx = Context::new(1 << 30, std::env::temp_dir());
+    let mut book = Workbook::default();
+    book.sheets.clear();
+    let mut s = crate::Sheet {
+        name: "表".into(),
+        ..crate::Sheet::default()
+    };
+    let rows: [(&str, &str, f64, f64); 6] = [
+        ("東", "りんご", 45300.0, 100.0),
+        ("西", "みかん", 45330.0, 200.0),
+        ("東", "みかん", 45400.0, 50.0),
+        ("西", "りんご", 45700.0, 30.0),
+        ("東", "りんご", 45720.0, 20.0),
+        ("南", "なし", 45731.0, 5.0),
+    ];
+    for (i, h) in ["地域", "商品", "日付", "金額"].iter().enumerate() {
+        s.set(&ctx, 0, i as u32, Value::text(h)).unwrap();
+    }
+    for (i, r) in rows.iter().enumerate() {
+        let i = i as u64 + 1;
+        s.set(&ctx, i, 0, Value::text(r.0)).unwrap();
+        s.set(&ctx, i, 1, Value::text(r.1)).unwrap();
+        s.set(&ctx, i, 2, Value::Number(r.2)).unwrap();
+        s.set(&ctx, i, 3, Value::Number(r.3)).unwrap();
+    }
+    let day = Style {
+        num_fmt: Some("yyyy/m/d".into()),
+        ..Style::default()
+    };
+    s.styles.set(Rect::new(1, 2, 6, 2), day);
+    book.sheets.push(s);
+    book.sheets.push(crate::Sheet {
+        name: "集計".into(),
+        ..crate::Sheet::default()
+    });
+    (ctx, book)
+}
+
+fn show(book: &Workbook, ctx: &Context) -> Vec<String> {
+    let t = book.sheets[1].extra.pivots[0].table().unwrap();
+    let w = t.whole();
+    (w.top..=w.bottom)
+        .map(|r| {
+            let cells =
+                (w.left..=w.right).map(|c| book.sheets[1].get(ctx, r, c).unwrap().general_text());
+            cells.collect::<Vec<_>>().join("|")
+        })
+        .collect()
+}
+
+#[test]
+fn makes_and_changes() {
+    let (ctx, mut book) = sample();
+    let from = Source::Area("表".into(), Rect::new(0, 0, 6, 3));
+    let k = create(&mut book, &ctx, &from, 1, (2, 0)).unwrap();
+    let at = (1, k);
+    edit(&mut book, &ctx, at, false, &mut |t, d| {
+        t.rows.push(0);
+        t.cols.push(1);
+        add_value(t, d, 3, None);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        show(&book, &ctx),
+        [
+            "合計 / 金額|列ラベル|||",
+            "行ラベル|なし|みかん|りんご|総計",
+            "西||200|30|230",
+            "東||50|120|170",
+            "南|5|||5",
+            "総計|5|250|150|405",
+        ]
+    );
+    // もとの表を変えて、読み直す（新しい項目は後ろに付く）
+    book.sheets[0].set(&ctx, 1, 0, Value::text("北")).unwrap();
+    refresh(&mut book, &ctx, 1, false).unwrap();
+    assert_eq!(show(&book, &ctx)[5], "北|||100|100");
+    // 日付を月と年でまとめ、列に置いていたものをページに移して絞り込む
+    edit(&mut book, &ctx, at, false, &mut |t, d| {
+        t.rows = vec![2];
+        t.cols.clear();
+        add_page(t, 0);
+        t.tidy();
+        group(t, d, 2, &[By::Months, By::Years], 1.0)
+    })
+    .unwrap();
+    assert_eq!(
+        show(&book, &ctx),
+        [
+            "地域|(すべて)",
+            "|",
+            "行ラベル|合計 / 金額",
+            "2024年|350",
+            "1月|100",
+            "2月|200",
+            "4月|50",
+            "2025年|55",
+            "2月|30",
+            "3月|25",
+            "総計|405",
+        ]
+    );
+    edit(&mut book, &ctx, at, false, &mut |t, _| {
+        let i = t.fields[0].items.iter().position(|i| i.x == 1);
+        t.pages[0].item = i.map(|i| i as u32);
+        t.fields[4].items.iter_mut().for_each(|i| i.closed = true);
+        t.values[0].show = Show::Total;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(show(&book, &ctx)[0], "地域|西");
+    assert!(show(&book, &ctx)[4].starts_with("2025年|0.1304347826"));
+    edit(&mut book, &ctx, at, false, &mut |t, d| ungroup(t, d, 4)).unwrap();
+    assert_eq!(show(&book, &ctx).len(), 6);
+    assert!(show(&book, &ctx)[3].ends_with("|0.869565217391304"));
+    // ほかのデータの上には、確かめてから置く
+    book.sheets[1].set(&ctx, 2, 2, Value::text("x")).unwrap();
+    let mut wide = |t: &mut Table, _: &mut Data| {
+        t.cols.push(1);
+        Ok(())
+    };
+    let e = edit(&mut book, &ctx, at, false, &mut wide).unwrap_err();
+    assert!(would_overwrite(&e));
+    edit(&mut book, &ctx, at, true, &mut wide).unwrap();
+    remove(&mut book, &ctx, 1, k).unwrap();
+    assert!(book.caches.is_empty());
+    assert!(book.sheets[1].get(&ctx, 2, 0).unwrap().is_empty());
+}
+
+/// Excel で開いて確かめるためのブックを作る（`YY_PIVOT_OUT` に書く）。
+#[test]
+fn writes_for_excel() {
+    let Ok(out) = std::env::var("YY_PIVOT_OUT") else {
+        return;
+    };
+    let (ctx, mut book) = sample();
+    let from = Source::Area("表".into(), Rect::new(0, 0, 6, 3));
+    type Make = fn(&mut Table, &mut Data) -> io::Result<()>;
+    let makes: [Make; 9] = [
+        |_, _| Ok(()),
+        |t, d| {
+            t.rows = vec![0, 1];
+            add_value(t, d, 3, None);
+            Ok(())
+        },
+        |t, _| {
+            t.rows = vec![0];
+            Ok(())
+        },
+        |t, _| {
+            t.rows = vec![0];
+            t.cols = vec![1];
+            Ok(())
+        },
+        |t, d| {
+            t.rows = vec![2];
+            t.cols = vec![0];
+            add_value(t, d, 3, None);
+            group(t, d, 2, &[By::Months, By::Quarters, By::Years], 1.0)
+        },
+        |t, d| {
+            t.rows = vec![0];
+            add_value(t, d, 3, Some(Func::Average));
+            add_value(t, d, 3, Some(Func::Max));
+            t.values[0].fmt = Some("#,##0.000\"円\"".into());
+            t.values[1].show = Show::ParentRow;
+            add_page(t, 1);
+            Ok(())
+        },
+        |t, d| {
+            t.rows = vec![0, VALUES, 1];
+            add_value(t, d, 3, None);
+            add_value(t, d, 2, None);
+            t.fields
+                .iter_mut()
+                .for_each(|f| (f.compact, f.outline) = (false, false));
+            (t.compact, t.outline) = (false, false);
+            t.fields[0].fill_down = true;
+            t.fields[0].blank_line = true;
+            Ok(())
+        },
+        |t, d| {
+            t.rows = vec![1, 0];
+            add_value(t, d, 3, None);
+            t.fields[1].sort = Some(true);
+            t.fields[1].sort_by = Some(0);
+            t.fields[1].funcs = vec![Func::Sum, Func::Count];
+            Ok(())
+        },
+        |t, _| {
+            t.cols = vec![0, 1];
+            Ok(())
+        },
+    ];
+    for (i, m) in makes.iter().enumerate() {
+        if i > 0 {
+            book.sheets.push(crate::Sheet {
+                name: format!("P{i}").into(),
+                ..crate::Sheet::default()
+            });
+        }
+        let k = create(&mut book, &ctx, &from, i + 1, (3, 1)).unwrap();
+        edit(&mut book, &ctx, (i + 1, k), false, &mut |t, d| m(t, d)).unwrap();
+    }
+    xlsx::save(&ctx, &book, 0, std::path::Path::new(&out), &mut |_, _| true).unwrap();
+}

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use super::Lost;
 use super::draw::{SpanKind, spans};
-use super::xml::{Event, Tag, Xml, esc};
+use super::xml::{Elem, Event, Tag, Xml, esc};
 use crate::geom::BaseFont;
 use crate::style::{
     BOTTOM, Diagonal, Gradient, HAlign, LEFT, Line, LineStyle, NO_COLOR, Pattern, RIGHT, Rgb,
@@ -19,7 +19,7 @@ use crate::table_look::{TableLook, TablePart};
 const MAX_XFS: usize = 70_000;
 
 /// 組み込みの表示形式（日本語版 Excel の表示に合わせる）。
-fn builtin(id: u32) -> Option<&'static str> {
+pub(crate) fn builtin(id: u32) -> Option<&'static str> {
     Some(match id {
         1 => "0",
         2 => "0.00",
@@ -69,7 +69,7 @@ fn builtin(id: u32) -> Option<&'static str> {
 }
 
 /// 書き出しで組み込みの番号を使う形式（地域で表示が変わるものは、`yyyy/m/d` だけ）。
-fn builtin_id(code: &str) -> Option<u32> {
+pub(crate) fn builtin_id(code: &str) -> Option<u32> {
     [
         1, 2, 3, 4, 9, 10, 11, 12, 13, 14, 20, 21, 45, 46, 47, 48, 49,
     ]
@@ -295,6 +295,8 @@ pub(crate) struct Xfs {
     /// ブックのテーブルの見た目
     pub(crate) tables: Vec<TableLook>,
     pub(crate) colors: Colors,
+    /// ブックに書かれた表示形式（番号 → 記号）
+    pub(crate) codes: HashMap<u32, Arc<str>>,
 }
 
 /// 差分の書式と、テーブルの中の罫線（横・縦）。
@@ -813,6 +815,7 @@ pub(crate) fn read(b: &[u8], theme: &Theme, base: &BaseFont) -> io::Result<Xfs> 
         dxfs,
         tables,
         colors,
+        codes: formats,
     })
 }
 
@@ -1215,6 +1218,12 @@ impl Writer {
         self.dxfs.add(dxf_xml(s, inner, "dxf"))
     }
 
+    /// `<dxf>` の XML のまま足す。
+    pub(crate) fn raw_dxf(&mut self, xml: &str) -> usize {
+        let ok = xml.starts_with("<dxf") && Elem::parse(xml.as_bytes()).is_ok();
+        self.dxfs.add(if ok { xml } else { "<dxf/>" }.to_owned())
+    }
+
     /// ブックのテーブルの見た目を足す。
     pub(crate) fn table_look(&mut self, l: &TableLook) {
         let mut o = String::new();
@@ -1236,27 +1245,31 @@ impl Writer {
         self.tables.0 += 1;
     }
 
+    /// 表示形式の番号。
+    pub(crate) fn format(&mut self, f: &str) -> u32 {
+        if f.eq_ignore_ascii_case("general") || f.is_empty() {
+            return 0;
+        }
+        builtin_id(f).unwrap_or_else(|| {
+            let i = self
+                .formats
+                .iter()
+                .position(|x| **x == *f)
+                .unwrap_or_else(|| {
+                    self.formats.push(f.to_owned());
+                    self.formats.len() - 1
+                });
+            176 + i as u32
+        })
+    }
+
     /// 書式の番号。
     pub(crate) fn id(&mut self, s: &Style) -> u32 {
         let font = format!("<font>{}</font>", font_xml(s, &self.base, true, "name"));
         let font = self.fonts.add(font);
         let fill = fill_xml(s, false).map_or(0, |f| self.fills.add(f));
         let border = self.borders.add(border_xml(s, None));
-        let fmt = match &s.num_fmt {
-            None => 0,
-            Some(f) if f.eq_ignore_ascii_case("general") || f.is_empty() => 0,
-            Some(f) => builtin_id(f).unwrap_or_else(|| {
-                let i = self
-                    .formats
-                    .iter()
-                    .position(|x| **x == **f)
-                    .unwrap_or_else(|| {
-                        self.formats.push(f.to_string());
-                        self.formats.len() - 1
-                    });
-                176 + i as u32
-            }),
-        };
+        let fmt = s.num_fmt.as_ref().map_or(0, |f| self.format(f));
         let (aligned, align) = alignment_xml(s, self.base.valign);
         let mut xf = format!(
             "<xf numFmtId=\"{fmt}\" fontId=\"{font}\" fillId=\"{fill}\" borderId=\"{border}\" xfId=\"0\""
