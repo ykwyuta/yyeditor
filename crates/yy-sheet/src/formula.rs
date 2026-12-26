@@ -362,6 +362,12 @@ pub fn adjust_refs(book: &mut Workbook, sheet: usize, edit: Edit) {
                 .iter_mut()
                 .for_each(|c| c.adjust(edit, &hits));
         }
+        if s.shapes.iter().any(|c| !c.text_links.is_empty()) {
+            Arc::make_mut(&mut s.shapes)
+                .iter_mut()
+                .flat_map(|c| &mut c.text_links)
+                .for_each(fix);
+        }
         if !s.formulas.cells.is_empty() {
             Arc::make_mut(&mut s.formulas.cells)
                 .values_mut()
@@ -700,11 +706,7 @@ impl Grid for BookGrid<'_> {
                 Some(crate::style::HAlign::Right) => yy_formula::Align::Right,
                 _ => yy_formula::Align::Left,
             },
-            // ファイルの列幅は余白を含む
-            width: s
-                .col_widths
-                .get(&col)
-                .map(|w| (f64::from(*w) - 0.71).max(0.0)),
+            width: s.col_widths.get(&col).map(|w| f64::from(*w)),
         }
     }
 
@@ -2272,7 +2274,7 @@ mod tests {
         assert_eq!(val(&d, 0, 2), Value::Bool(false));
         d.edit(|b, _| {
             b.sheets.push(crate::Sheet::new("Second"));
-            Arc::make_mut(&mut b.sheets[0].col_widths).insert(7, 20.71);
+            Arc::make_mut(&mut b.sheets[0].col_widths).insert(7, 20.0);
             Ok(())
         })
         .unwrap();

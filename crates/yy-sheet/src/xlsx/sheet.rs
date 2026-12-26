@@ -18,6 +18,7 @@ use super::{Lost, MAX_COLS, MAX_ROWS};
 use crate::chunk::{self, Builder, CellRef, Chunk, Data};
 use crate::column::{Column, Piece};
 use crate::formula::{Formula, Kept, find_name, refs};
+use crate::geom::{Base, BaseFont, digit_px};
 use crate::ruby::{Rubies, Ruby};
 use crate::shared::Shared;
 use crate::sheet::Table;
@@ -26,6 +27,8 @@ use crate::{CellError, Context, Sheet, Value, Workbook};
 
 /// 自由なセルに置く数の上限（超えたら表にする）。
 const FREE_MAX: usize = 50_000;
+/// 読む行の高さの下限（既定の何倍か。画面で変えるときの下限より低い行も残す）。
+const ROW_LINES_FILE: f32 = 0.02;
 /// 表の右に離れたセルを自由なセルに置く数の上限。
 const FAR_MAX: usize = 200_000;
 /// 表にするとき、列の数がこれまでなら離れていても表に入れる。
@@ -51,6 +54,8 @@ pub(super) struct Input<'a> {
     pub xfs: &'a Xfs,
     pub used: &'a mut [bool],
     pub lost: &'a mut Lost,
+    /// 標準のフォント
+    pub font: &'a Arc<BaseFont>,
 }
 
 pub(super) struct Output {
@@ -887,6 +892,7 @@ pub(super) fn read(input: Input<'_>, r: EntryReader, meter: &mut Meter<'_>) -> i
         xfs,
         used,
         lost,
+        font,
     } = input;
     let sys = book.date_system;
     let mut sheet = Sheet::new(&book.sheets[index].name);
@@ -930,6 +936,14 @@ pub(super) fn read(input: Input<'_>, r: EntryReader, meter: &mut Meter<'_>) -> i
         rects: Vec::new(),
         full: false,
     };
+    let digit = digit_px(&font.name, font.size);
+    let mut geom = Base {
+        digit,
+        col: Base::plain_col(digit),
+        font: font.clone(),
+        ..Base::default()
+    };
+    let pad = geom.pad();
     let mut drawing = None;
     let mut default_pt = 0f32;
     let mut heights: BTreeMap<u64, f32> = BTreeMap::new();
@@ -1105,11 +1119,17 @@ pub(super) fn read(input: Input<'_>, r: EntryReader, meter: &mut Meter<'_>) -> i
                     {
                         let map = Arc::make_mut(&mut sheet.col_widths);
                         for c in a..=b {
-                            map.insert(c, w.clamp(1.0, 255.0));
+                            map.insert(c, (w - pad).clamp(0.1, 255.0));
                         }
                     }
                     if t.num::<u32>("outlineLevel").is_some_and(|l| l > 0) {
                         lost.add("行・列のグループ化");
+                    }
+                    if b - a >= 1000
+                        && t.flag("customWidth") != Some(true)
+                        && let Some(w) = t.num::<f32>("width").filter(|w| *w > pad && *w <= 256.0)
+                    {
+                        (geom.col, geom.col_set) = (w - pad, true);
                     }
                     let id = style_of(t.num("style").unwrap_or(0));
                     if styles.cols.last().is_none_or(|l| l.1 < a) {
@@ -1118,6 +1138,17 @@ pub(super) fn read(input: Input<'_>, r: EntryReader, meter: &mut Meter<'_>) -> i
                 }
                 "sheetFormatPr" => {
                     default_pt = t.num("defaultRowHeight").unwrap_or(0.0);
+                    geom.row_set = t.flag("customHeight") == Some(true);
+                    if let Some(w) = t
+                        .num::<f32>("defaultColWidth")
+                        .filter(|w| *w > pad && *w <= 256.0)
+                    {
+                        (geom.col, geom.col_set) = (w - pad, true);
+                    } else if let Some(n) = t.num::<f32>("baseColWidth").filter(|n| *n != 8.0) {
+                        let n = n.clamp(0.0, 255.0);
+                        let px = ((n * geom.digit + 5.0) / 8.0).ceil() * 8.0;
+                        (geom.col, geom.col_set) = ((px - 5.0) / geom.digit, true);
+                    }
                 }
                 "pane" if t.raw("state").is_some_and(|s| s.starts_with("frozen")) => {
                     let n = |k| {
@@ -1174,20 +1205,17 @@ pub(super) fn read(input: Input<'_>, r: EntryReader, meter: &mut Meter<'_>) -> i
     let base = if default_pt.is_finite() && default_pt > 1.0 {
         default_pt
     } else {
-        super::ROW_PT
+        18.75
     };
     let map: BTreeMap<u64, f32> = heights
         .into_iter()
         .map(|(r, h)| (r, h / base))
-        .filter(|(_, l)| l.is_finite() && (l - 1.0).abs() >= 0.02)
-        .map(|(r, l)| {
-            (
-                r,
-                l.clamp(crate::sheet::ROW_LINES_MIN, crate::sheet::ROW_LINES_MAX),
-            )
-        })
+        .filter(|(_, l)| l.is_finite() && (l - 1.0).abs() >= 0.001)
+        .map(|(r, l)| (r, l.clamp(ROW_LINES_FILE, crate::sheet::ROW_LINES_MAX)))
         .collect();
     sheet.row_heights = Arc::new(map);
+    geom.row_pt = base;
+    sheet.base = Some(Arc::new(geom));
     Ok(Output {
         sheet,
         drawing,

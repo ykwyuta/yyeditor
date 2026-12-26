@@ -3,6 +3,8 @@
 //! 見える範囲のセルだけを描く。列見出し・行番号・罫線・値（表示形式を当てた文字列）・選択範囲・
 //! アクティブなセルの枠。
 
+mod objects;
+
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
@@ -12,6 +14,7 @@ use windows_numerics::Vector2;
 
 use crate::util::Context;
 use yy_sheet::chart::layout::{Anchor, Shape};
+use yy_sheet::shape::layout::Item;
 
 /// デバイスが失われた（描き直すときに作り直す）
 const D2DERR_RECREATE_TARGET: windows::core::HRESULT =
@@ -117,18 +120,28 @@ pub const MARK_COLORS: [(u8, u8, u8); 7] = [
     (176, 48, 128),
 ];
 
-/// 格子の上に置くグラフ。
+/// 図の中身（座標は図の左上が原点）。
+pub enum Picture {
+    /// グラフ（白い地と枠を付ける）
+    Chart(std::sync::Arc<Vec<Shape>>),
+    /// 図形・線・画像
+    Shape(std::sync::Arc<Vec<Item>>),
+}
+
+/// 格子の上に置く図。
 pub struct ChartBox {
     /// 左・上・右・下（DIP。ウィンドウの左上が原点）
     pub at: (f32, f32, f32, f32),
-    /// 描く図形（座標はグラフの左上が原点）
-    pub shapes: std::sync::Arc<Vec<Shape>>,
+    pub content: Picture,
     /// 枠とつまみを出す
     pub selected: bool,
 }
 
 /// グラフのつまみの大きさ（DIP）。
 pub const CHART_HANDLE: f32 = 8.0;
+
+/// グラフの目盛りの文字の大きさ（11 ポイントの文字に対する 9 ポイント）。
+const CHART_TEXT: f32 = 9.0 / 11.0;
 
 /// フィルハンドルの大きさ（DIP）。
 pub const HANDLE: f32 = 7.0;
@@ -171,6 +184,9 @@ pub struct GridPainter {
     pub row_h: f32,
     /// 格子の上に置くグラフ（後のものほど上）
     pub charts: Vec<ChartBox>,
+    /// グラフの目盛り（左・右・中央）と題名（中央）の文字
+    chart_text: Vec<IDWriteTextFormat>,
+    bitmaps: objects::Bitmaps,
     target: Option<(ID2D1HwndRenderTarget, ID2D1SolidColorBrush)>,
 }
 
@@ -196,6 +212,8 @@ impl GridPainter {
                 char_w: 7.0,
                 row_h: 20.0,
                 charts: Vec::new(),
+                chart_text: Vec::new(),
+                bitmaps: Default::default(),
                 target: None,
             };
             p.make_formats()?;
@@ -230,12 +248,27 @@ impl GridPainter {
         self.target = None;
     }
 
-    fn make_formats(&mut self) -> Result<()> {
-        let (family, collection) = if self.family.is_empty() {
+    /// 使うフォントの名前と、探す場所。
+    fn family(&self) -> (String, Option<IDWriteFontCollection>) {
+        if self.family.is_empty() {
             ("Yu Gothic UI".to_owned(), None)
         } else {
             crate::render::resolve_family(&self.dwrite, self.fonts.as_ref(), &self.family)
-        };
+        }
+    }
+
+    /// 1 ポイントの長さ（DIP）。11 ポイントの文字を今の文字の大きさとみなす。
+    pub fn point(&self) -> f32 {
+        self.size_pt / 11.0 * 96.0 / 72.0
+    }
+
+    /// グラフの目盛りの文字の大きさ（格子の文字に対する）と、1 行の高さ。
+    pub fn chart_line(&self) -> (f32, f32) {
+        (CHART_TEXT, self.row_h / 1.45 * CHART_TEXT)
+    }
+
+    fn make_formats(&mut self) -> Result<()> {
+        let (family, collection) = self.family();
         let family = HSTRING::from(family);
         let size_dip = self.size_pt * 96.0 / 72.0;
         let mut formats = Vec::new();
@@ -296,6 +329,31 @@ impl GridPainter {
                 g.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
                 wrapped.push(g);
             }
+            let mut chart_text = Vec::new();
+            for (align, size) in [
+                (DWRITE_TEXT_ALIGNMENT_LEADING, 1.0),
+                (DWRITE_TEXT_ALIGNMENT_TRAILING, 1.0),
+                (DWRITE_TEXT_ALIGNMENT_CENTER, 1.0),
+                (DWRITE_TEXT_ALIGNMENT_CENTER, 14.0 / 9.0),
+            ] {
+                let f = self
+                    .dwrite
+                    .CreateTextFormat(
+                        &family,
+                        collection.as_ref(),
+                        DWRITE_FONT_WEIGHT_NORMAL,
+                        DWRITE_FONT_STYLE_NORMAL,
+                        DWRITE_FONT_STRETCH_NORMAL,
+                        size_dip * CHART_TEXT * size,
+                        w!("ja-jp"),
+                    )
+                    .context("CreateTextFormat")?;
+                f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                f.SetTextAlignment(align)?;
+                f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                chart_text.push(f);
+            }
+            self.chart_text = chart_text;
             let probe: Vec<u16> = "0000000000".encode_utf16().collect();
             let layout = self
                 .dwrite
@@ -414,6 +472,8 @@ impl GridPainter {
                 .CreateHwndRenderTarget(&props, &hwnd_props)
                 .context("CreateHwndRenderTarget")?;
             let brush = rt.CreateSolidColorBrush(&rgb_f(FG), None)?;
+            // 画像は描画先ごとに作る
+            self.bitmaps.clear();
             self.target = Some((rt, brush));
         }
         Ok(())
@@ -421,6 +481,13 @@ impl GridPainter {
 
     pub fn paint(&mut self, hwnd: HWND, width: u32, height: u32, s: &Scene) -> Result<()> {
         self.ensure_target(hwnd, width, height)?;
+        if let Some((rt, _)) = &self.target {
+            for c in &self.charts {
+                if let Picture::Shape(items) = &c.content {
+                    self.bitmaps.load(rt, items);
+                }
+            }
+        }
         let (rt, brush) = self.target.as_ref().expect("target");
         let r = unsafe {
             rt.BeginDraw();
@@ -853,7 +920,7 @@ impl GridPainter {
 }
 
 impl GridPainter {
-    /// グラフを描く（見出しの上には出さない）。
+    /// 図を描く（見出しの上には出さない）。
     fn draw_charts(
         &self,
         rt: &ID2D1HwndRenderTarget,
@@ -864,16 +931,27 @@ impl GridPainter {
             let (l, t, r, b) = c.at;
             let frame = rect(l, t, r, b);
             unsafe { rt.PushAxisAlignedClip(&area, D2D1_ANTIALIAS_MODE_ALIASED) };
-            self.fill(rt, brush, frame, BG);
-            unsafe { rt.PushAxisAlignedClip(&frame, D2D1_ANTIALIAS_MODE_ALIASED) };
-            for s in c.shapes.iter() {
-                self.shape(rt, brush, (l, t), s);
-            }
-            unsafe {
-                rt.PopAxisAlignedClip();
-                brush.SetColor(&rgb_f(if c.selected { ACTIVE } else { CHART_EDGE }));
-                let w = if c.selected { 2.0 } else { 1.0 };
-                rt.DrawRectangle(&frame, brush, w, None);
+            let edge = match &c.content {
+                Picture::Chart(shapes) => {
+                    self.fill(rt, brush, frame, BG);
+                    unsafe { rt.PushAxisAlignedClip(&frame, D2D1_ANTIALIAS_MODE_ALIASED) };
+                    for s in shapes.iter() {
+                        self.shape(rt, brush, (l, t), s);
+                    }
+                    unsafe { rt.PopAxisAlignedClip() };
+                    true
+                }
+                Picture::Shape(items) => {
+                    self.items(rt, brush, (l, t), items, self.point());
+                    false
+                }
+            };
+            if edge || c.selected {
+                unsafe {
+                    brush.SetColor(&rgb_f(if c.selected { ACTIVE } else { CHART_EDGE }));
+                    let w = if c.selected && edge { 2.0 } else { 1.0 };
+                    rt.DrawRectangle(&frame, brush, w, None);
+                }
             }
             if c.selected {
                 let (mx, my) = ((l + r) / 2.0, (t + b) / 2.0);
@@ -963,19 +1041,20 @@ impl GridPainter {
                 at: (l, t, r, b),
                 text,
                 anchor,
-                bold,
+                size,
                 color: c,
             } => {
                 let a = match anchor {
+                    _ if *size > 1.0 => 3,
                     Anchor::Start => 0,
                     Anchor::End => 1,
                     Anchor::Middle => 2,
                 };
-                self.text(
+                self.text_in(
                     rt,
                     brush,
                     &one_line(text),
-                    if *bold { 4 + a } else { a },
+                    &self.chart_text[a],
                     rect(ox + l, oy + t, ox + r, oy + b),
                     color(*c),
                 );

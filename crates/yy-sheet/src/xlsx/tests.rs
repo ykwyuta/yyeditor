@@ -429,7 +429,7 @@ fn styles_become_ranges() {
         assert_eq!(s.styles.at(199, 9999).fill, Some(0xA2B8E2));
         assert_eq!(s.styles.at(199, 4).align, None);
         assert_eq!(s.row_heights.get(&199), Some(&2.0));
-        assert_eq!(s.col_widths.get(&5), Some(&12.5));
+        assert_eq!(s.col_widths.get(&5), Some(&(12.5 - 5.0 / 8.0)));
         assert!(s.styles.layers().len() <= 6, "{:?}", s.styles.layers());
     };
     check(&l.book);
@@ -618,7 +618,9 @@ fn chart_book() -> Book {
 #[test]
 fn reads_and_keeps_charts() {
     let (ctx, l) = chart_book().open();
-    assert_eq!(l.lost, ["画像"]);
+    assert!(l.lost.is_empty(), "{:?}", l.lost);
+    // 中身のない画像も、枠として残る
+    assert_eq!(l.book.sheets[0].shapes.len(), 1);
     let c = l.book.sheets[0].charts[0].clone();
     assert_eq!((c.kind, c.stacking), (ChartKind::Column, Stacking::Stacked));
     assert_eq!(
@@ -681,6 +683,7 @@ fn writes_every_chart_kind() {
     // 読んだグラフを作り直す（元の XML を捨てる）
     let mut combo = (*b.sheets[0].charts)[0].clone();
     combo.raw = None;
+    combo.z = 100;
     charts.push(combo);
     b.sheets[0].charts = Arc::new(charts);
     let (l, lost) = round(&ctx, &b);
@@ -745,7 +748,7 @@ fn malformed_files_are_errors() {
 /// 部品の XML を 1 か所ずつ壊しても、パニックせず、エラーか読めた結果になる。
 #[test]
 fn damaged_parts_do_not_panic() {
-    let mut base = chart_book();
+    let mut base = shape_book();
     base.strings("<si><t>a</t></si>");
     base.sheet(
         "二",
@@ -783,6 +786,9 @@ fn damaged_parts_do_not_panic() {
                     c.series.iter().for_each(|x| {
                         points(&l.book, &ctx, k, x);
                     });
+                }
+                for o in s.shapes.iter() {
+                    crate::shape::layout(o, (300.0, 200.0), 1.0);
                 }
             }
             let _ = save(
@@ -1148,4 +1154,149 @@ fn linked_books_keep_their_values_in_excel() {
     assert!(w.contains("fullCalcOnLoad"));
     assert!(x.contains("<f ca=\"1\">TODAY()+1</f>") && x.contains("<f>ABS(A1)</f>"));
     assert_eq!(x.matches(" ca=\"1\"").count(), 42, "{x}");
+}
+
+/// 図形・画像・線とグラフを重ねたブック。
+fn shape_book() -> Book {
+    let mut b = chart_book();
+    let sdml = "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing";
+    let main = "http://schemas.openxmlformats.org/drawingml/2006/main";
+    let at = |c0: u32, r0: u32, c1: u32, r1: u32| {
+        format!(
+            "<xdr:from><xdr:col>{c0}</xdr:col><xdr:colOff>100000</xdr:colOff><xdr:row>{r0}</xdr:row><xdr:rowOff>12345</xdr:rowOff></xdr:from><xdr:to><xdr:col>{c1}</xdr:col><xdr:colOff>654321</xdr:colOff><xdr:row>{r1}</xdr:row><xdr:rowOff>54321</xdr:rowOff></xdr:to>"
+        )
+    };
+    let (a, c, d, e) = (
+        at(1, 2, 3, 6),
+        at(3, 1, 9, 15),
+        at(4, 4, 6, 9),
+        at(0, 0, 2, 3),
+    );
+    b.part(
+        "xl/drawings/drawing1.xml",
+        &format!(
+            r##"<xdr:wsDr xmlns:xdr="{sdml}" xmlns:a="{main}" xmlns:r="{REL}" xmlns:q="urn:unused">
+<xdr:twoCellAnchor editAs="oneCell">{a}<xdr:sp macro="[0]!Run" textlink="$B$2"><xdr:nvSpPr><xdr:cNvPr id="2" name="箱"><a:hlinkClick r:id="rId2"/></xdr:cNvPr><xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr><a:xfrm rot="5400000"><a:off x="0" y="0"/><a:ext cx="10" cy="10"/></a:xfrm><a:prstGeom prst="roundRect"><a:avLst><a:gd name="adj" fmla="val 25000"/></a:avLst></a:prstGeom><a:solidFill><a:schemeClr val="accent2"><a:lumMod val="50000"/></a:schemeClr></a:solidFill></xdr:spPr><xdr:style><a:lnRef idx="2"><a:schemeClr val="accent1"/></a:lnRef><a:fillRef idx="1"><a:schemeClr val="accent1"/></a:fillRef><a:effectRef idx="0"><a:schemeClr val="accent1"/></a:effectRef><a:fontRef idx="minor"><a:schemeClr val="lt1"/></a:fontRef></xdr:style><xdr:txBody><a:bodyPr anchor="ctr"/><a:p><a:pPr algn="ctr"/><a:r><a:rPr sz="1200" b="1"/><a:t>A &amp; B</a:t></a:r></a:p></xdr:txBody></xdr:sp><xdr:clientData fPrintsWithSheet="0"/></xdr:twoCellAnchor>
+<xdr:twoCellAnchor>{c}<xdr:graphicFrame><xdr:nvGraphicFramePr><xdr:cNvPr id="3" name="図"/></xdr:nvGraphicFramePr><a:graphic><a:graphicData><c:chart xmlns:c="c" r:id="rId7"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:twoCellAnchor>
+<xdr:twoCellAnchor editAs="absolute">{d}<xdr:grpSp><xdr:nvGrpSpPr><xdr:cNvPr id="4" name="組"/></xdr:nvGrpSpPr><xdr:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="200" cy="100"/><a:chOff x="0" y="0"/><a:chExt cx="200" cy="100"/></a:xfrm></xdr:grpSpPr><xdr:pic><xdr:nvPicPr><xdr:cNvPr id="5" name="絵"/></xdr:nvPicPr><xdr:blipFill><a:blip r:embed="rId3"/><a:srcRect l="10000"/></xdr:blipFill><xdr:spPr><a:xfrm><a:off x="100" y="50"/><a:ext cx="100" cy="50"/></a:xfrm><a:prstGeom prst="rect"/></xdr:spPr></xdr:pic><xdr:cxnSp macro=""><xdr:nvCxnSpPr><xdr:cNvPr id="6" name="線"/><xdr:cNvCxnSpPr><a:stCxn id="2" idx="0"/></xdr:cNvCxnSpPr></xdr:nvCxnSpPr><xdr:spPr><a:xfrm flipV="1"><a:off x="0" y="0"/><a:ext cx="100" cy="50"/></a:xfrm><a:prstGeom prst="straightConnector1"/><a:ln w="25400"><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill><a:tailEnd type="triangle"/></a:ln></xdr:spPr></xdr:cxnSp></xdr:grpSp><xdr:clientData/></xdr:twoCellAnchor>
+<xdr:twoCellAnchor>{e}<xdr:graphicFrame><a:graphic><a:graphicData><dgm:relIds xmlns:dgm="d" r:dm="rId9"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:twoCellAnchor>
+</xdr:wsDr>"##
+        ),
+    );
+    b.part("xl/drawings/_rels/drawing1.xml.rels", &format!("<Relationships><Relationship Id=\"rId7\" Type=\"{REL}/chart\" Target=\"../charts/chart1.xml\"/><Relationship Id=\"rId2\" Type=\"{REL}/hyperlink\" Target=\"https://example.com/?a=1&amp;b=2\" TargetMode=\"External\"/><Relationship Id=\"rId3\" Type=\"{REL}/image\" Target=\"../media/image1.png\"/></Relationships>"));
+    b.part("xl/media/image1.png", "PNG でない中身");
+    b
+}
+
+#[test]
+fn shapes_and_pictures_round_trip_in_place() {
+    use crate::geom::Placement;
+    use crate::shape::{Geometry, HeadKind, Target};
+    let (ctx, l) = shape_book().open();
+    assert_eq!(l.lost, ["SmartArt"]);
+    let check = |s: &crate::Sheet, row: u64| {
+        assert_eq!((s.shapes.len(), s.charts.len()), (2, 1));
+        let (a, g) = (&s.shapes[0], &s.shapes[1]);
+        // 重なりの順: 箱・グラフ・組
+        assert!(a.z < s.charts[0].z && s.charts[0].z < g.z);
+        assert_eq!((&*a.name, a.place), ("箱", Placement::OneCell));
+        assert_eq!((g.from.row, g.place), (4, Placement::Absolute));
+        assert_eq!((a.from.row, a.from.col, a.to.col), (row, 1, 3));
+        assert_eq!(a.client, " fPrintsWithSheet=\"0\"");
+        assert!(a.xml.contains("macro=\"\"") && !a.xml.contains("urn:unused"));
+        let p = &a.view.parts[0];
+        assert_eq!(p.turn.angle, 90.0);
+        assert_eq!(p.fill, Some((0x843C0B, 1.0)));
+        assert_eq!(p.line.unwrap().width, 1.0);
+        assert!(
+            matches!(&p.geometry, Geometry::Preset(n, v) if n == "roundRect" && v[0].1 == 25_000.0)
+        );
+        let t = p.text.as_ref().unwrap();
+        assert_eq!((t.anchor, t.paras[0].align), (1, 1));
+        let r = &t.paras[0].runs[0];
+        assert_eq!(
+            (&*r.text, r.size, r.bold, r.color),
+            ("A & B", 12.0, true, 0xFF_FFFF)
+        );
+        let [pic, line] = &g.view.parts[..] else {
+            panic!()
+        };
+        assert_eq!(pic.turn.at, (0.5, 0.5, 0.5, 0.5));
+        let i = pic.image.as_ref().unwrap();
+        assert_eq!(
+            (&i.media.bytes[..], i.crop.0),
+            ("PNG でない中身".as_bytes(), 0.1)
+        );
+        assert!(line.turn.flip_v && line.line.unwrap().heads[1].kind == HeadKind::Triangle);
+        assert!(
+            matches!(&a.links[0].to, Target::Url { target, external: true } if target == "https://example.com/?a=1&b=2")
+        );
+    };
+    check(&l.book.sheets[0], 2);
+    let link = |b: &Workbook| b.sheets[0].shapes[0].text_links[0].text.to_string();
+    assert_eq!(link(&l.book), "=$B$2");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.xlsx");
+    save(&ctx, &l.book, 0, &path, &mut |_, _| true).unwrap();
+    let x = part(&path, "xl/drawings/drawing1.xml");
+    // 角の位置は、読んだ値のまま
+    for v in [
+        "<xdr:colOff>100000<",
+        "<xdr:rowOff>12345<",
+        "<xdr:colOff>654321<",
+        "<xdr:rowOff>54321<",
+    ] {
+        assert!(x.matches(v).count() >= 2, "{v} {x}");
+    }
+    assert!(!x.contains("yy:") && x.contains("r:id=\"rId2\"") && x.contains("r:embed=\"rId3\""));
+    assert!(x.contains("<a:stCxn id=\"2\" idx=\"0\"/>") && x.contains("textlink=\"$B$2\""));
+    assert!(!part(&path, "xl/workbook.xml").contains("defaultThemeVersion"));
+    let types = part(&path, "[Content_Types].xml");
+    assert_eq!(types.matches("Extension=\"png\"").count(), 1);
+    // 行を入れると、大きさを保つ図形は動き、固定の図形は動かない
+    let mut d = Document::with_book(ctx.clone(), l.book);
+    d.edit(|b, ctx| b.edit_rows_cols(ctx, 0, Edit::InsertRows(1, 3)))
+        .unwrap();
+    assert_eq!(link(&d.book), "=$B$5");
+    let y = dir.path().join("s.yys");
+    crate::yys::save(&mut d, &y, &mut |_, _| true).unwrap();
+    for b in [
+        open(&ctx, &path, &mut |_, _| true)
+            .map(|l| (l.book, 2))
+            .unwrap(),
+        (d.book.clone(), 5),
+        (crate::yys::open(ctx.clone(), &y).unwrap().book, 5),
+        (round(&ctx, &d.book).0.book, 5),
+    ] {
+        check(&b.0.sheets[0], b.1);
+    }
+}
+
+#[test]
+fn default_font_and_sizes_are_kept() {
+    let mut b = Book::new("<row r=\"3\" ht=\"15.75\" customHeight=\"1\"/>");
+    b.parts[0].1 = b.parts[0].1.replacen(
+        "<sheetData>",
+        "<sheetFormatPr defaultColWidth=\"12.7109375\" defaultRowHeight=\"15\"/><cols><col min=\"2\" max=\"2\" width=\"20.7109375\" customWidth=\"1\"/></cols><sheetData>",
+        1,
+    );
+    let theme = "<a:theme xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" name=\"T\"><a:themeElements><a:clrScheme name=\"T\"><a:accent1><a:srgbClr val=\"123456\"/></a:accent1></a:clrScheme><a:fmtScheme><a:lnStyleLst><a:ln w=\"12700\"/><a:ln w=\"19050\"/></a:lnStyleLst><a:bgFillStyleLst><a:blipFill><a:blip/></a:blipFill></a:bgFillStyleLst></a:fmtScheme></a:themeElements></a:theme>";
+    b.linked("theme", "theme/theme1.xml", theme);
+    b.linked("styles", "styles.xml", &format!("<styleSheet {NS}><fonts count=\"2\"><font><sz val=\"9\"/><name val=\"X\"/></font><font><sz val=\"11\"/><name val=\"Calibri\"/><family val=\"2\"/><scheme val=\"minor\"/></font></fonts><cellStyleXfs count=\"2\"><xf fontId=\"0\"/><xf fontId=\"1\"/></cellStyleXfs><cellXfs count=\"1\"><xf fontId=\"1\"/></cellXfs><cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"1\" builtinId=\"0\"/></cellStyles></styleSheet>"));
+    let (ctx, l) = b.open();
+    let again = round(&ctx, &l.book).0;
+    for l in [&l, &again] {
+        let s = &l.book.sheets[0];
+        let g = s.base.as_ref().unwrap();
+        assert_eq!(
+            (&*g.font.name, g.font.size, g.digit),
+            ("Calibri", 11.0, 7.0)
+        );
+        assert!(g.font.minor && g.font.theme.contains("123456") && !g.font.theme.contains("blip"));
+        assert_eq!((g.row_pt, g.col_set), (15.0, true));
+        // 幅は余白を除いた文字数
+        assert!((g.col - 12.0).abs() < 0.005 && (s.col_widths[&1] - 20.0).abs() < 0.005);
+        assert!((s.row_lines(2) - 1.05).abs() < 1e-4);
+        assert_eq!(s.col_emu(0), 89.0 * crate::geom::PX);
+    }
 }

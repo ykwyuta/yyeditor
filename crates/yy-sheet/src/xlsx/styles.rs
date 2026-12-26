@@ -6,7 +6,9 @@ use std::io;
 use std::sync::Arc;
 
 use super::Lost;
+use super::draw::{SpanKind, spans};
 use super::xml::{Event, Tag, Xml, esc};
+use crate::geom::BaseFont;
 use crate::style::{BOTTOM, HAlign, LEFT, Line, LineStyle, NO_COLOR, RIGHT, Rgb, Style, TOP};
 
 /// 書式の数の上限（Excel の上限は 65,490）。
@@ -175,58 +177,11 @@ pub(crate) fn tint(c: Rgb, t: f64) -> Rgb {
         return c;
     }
     let t = t.clamp(-1.0, 1.0);
-    let ch = |s: u32| f64::from(c >> s & 0xFF) / 255.0;
-    let (r, g, b) = (ch(16), ch(8), ch(0));
-    let (max, min) = (r.max(g).max(b), r.min(g).min(b));
-    let l = (max + min) / 2.0;
-    let d = max - min;
-    let (h, s) = if d == 0.0 {
-        (0.0, 0.0)
+    if t < 0.0 {
+        crate::shape::lum(c, 1.0 + t, 0.0, 1.0)
     } else {
-        let s = if l > 0.5 {
-            d / (2.0 - max - min)
-        } else {
-            d / (max + min)
-        };
-        let h = if max == r {
-            (g - b) / d + if g < b { 6.0 } else { 0.0 }
-        } else if max == g {
-            (b - r) / d + 2.0
-        } else {
-            (r - g) / d + 4.0
-        };
-        (h / 6.0, s)
-    };
-    let l = if t < 0.0 {
-        l * (1.0 + t)
-    } else {
-        l * (1.0 - t) + t
-    };
-    let q = if l < 0.5 {
-        l * (1.0 + s)
-    } else {
-        l + s - l * s
-    };
-    let p = 2.0 * l - q;
-    let f = |mut t: f64| {
-        if t < 0.0 {
-            t += 1.0;
-        }
-        if t > 1.0 {
-            t -= 1.0;
-        }
-        let v = if t < 1.0 / 6.0 {
-            p + (q - p) * 6.0 * t
-        } else if t < 0.5 {
-            q
-        } else if t < 2.0 / 3.0 {
-            p + (q - p) * (2.0 / 3.0 - t) * 6.0
-        } else {
-            p
-        };
-        (v * 255.0).round().clamp(0.0, 255.0) as u32
-    };
-    f(h + 1.0 / 3.0) << 16 | f(h) << 8 | f(h - 1.0 / 3.0)
+        crate::shape::lum(c, 1.0 - t, t, 1.0)
+    }
 }
 
 /// 読んだ書式（番号 → 書式と、読まなかったもの）。
@@ -269,6 +224,117 @@ struct Font {
     line: bool,
     name: String,
     size: String,
+}
+
+/// 標準のスタイルのフォント（テーマは空のまま）。
+pub(crate) fn normal_font(b: &[u8]) -> io::Result<Option<BaseFont>> {
+    let mut fonts: Vec<BaseFont> = Vec::new();
+    // 標準のスタイルの書式の番号と、書式ごとのフォントの番号
+    let (mut normal, mut xfs) = (0usize, Vec::<usize>::new());
+    let mut part = String::new();
+    let mut x = Xml::new(b);
+    loop {
+        let depth = x.depth();
+        match x.next()? {
+            Event::Eof => break,
+            Event::Start(t) if depth == 1 => part = t.name.to_owned(),
+            Event::Start(t) => match (part.as_str(), t.name) {
+                ("fonts", "font") if fonts.len() < MAX_XFS => fonts.push(BaseFont {
+                    family: None,
+                    charset: None,
+                    ..BaseFont::default()
+                }),
+                ("fonts", n) => {
+                    let Some(f) = fonts.last_mut() else { continue };
+                    match n {
+                        "name" => f.name = t.attr("val").unwrap_or_default().into_owned(),
+                        "sz" => {
+                            f.size = t
+                                .num::<f32>("val")
+                                .filter(|v| (1.0..=409.0).contains(v))
+                                .unwrap_or(11.0);
+                        }
+                        "family" => f.family = t.num("val"),
+                        "charset" => f.charset = t.num("val"),
+                        "scheme" => f.minor = t.raw("val") == Some("minor"),
+                        _ => {}
+                    }
+                }
+                ("cellStyleXfs", "xf") if xfs.len() < MAX_XFS => {
+                    xfs.push(t.num("fontId").unwrap_or(0));
+                }
+                ("cellStyles", "cellStyle") if t.num("builtinId") == Some(0) => {
+                    normal = t.num("xfId").unwrap_or(0);
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    let i = xfs.get(normal).copied().unwrap_or(0);
+    let i = if i < fonts.len() { i } else { 0 };
+    Ok(fonts.into_iter().nth(i).filter(|f| !f.name.is_empty()))
+}
+
+/// 残すテーマの大きさの上限。
+const MAX_THEME: usize = 4 << 20;
+
+/// 書き戻せるテーマの XML。背景の画像はただの塗りにする（部品への参照を残さない）。
+pub(crate) fn keep_theme(b: &[u8]) -> Option<String> {
+    let s = std::str::from_utf8(b).ok()?.trim_start_matches('\u{FEFF}');
+    if s.len() > MAX_THEME {
+        return None;
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut at = 0;
+    let mut open = 0;
+    for t in spans(s) {
+        if t.name != "blipFill" {
+            continue;
+        }
+        match t.kind {
+            SpanKind::Open => {
+                if open == 0 {
+                    out.push_str(&s[at..t.start]);
+                }
+                open += 1;
+            }
+            SpanKind::Close if open > 0 => {
+                open -= 1;
+                if open == 0 {
+                    out.push_str("<a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill>");
+                    at = t.end;
+                }
+            }
+            _ => {}
+        }
+    }
+    if open > 0 {
+        return None;
+    }
+    out.push_str(&s[at..]);
+    // 正しい XML で、部品への参照が残っていないこと
+    let mut x = Xml::new(out.as_bytes());
+    let mut first = true;
+    loop {
+        match x.next().ok()? {
+            Event::Eof => return (!first).then_some(out),
+            Event::Start(t) => {
+                if std::mem::take(&mut first) && !(t.name == "theme" && t.prefix == "a") {
+                    return None;
+                }
+                let linked = |k: &str| {
+                    k.split_once(':').is_some_and(|(p, l)| {
+                        p != "xmlns" && matches!(l, "embed" | "link" | "id" | "pict")
+                    })
+                };
+                if t.attrs().any(|(k, _)| linked(k)) {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 pub(crate) fn read(b: &[u8], theme: &Theme) -> io::Result<Xfs> {
@@ -514,7 +580,7 @@ impl Xfs {
     }
 
     /// 使った書式の、読まなかったものを足す。
-    pub(crate) fn lost(&self, used: &[bool], lost: &mut Lost) {
+    pub(super) fn lost(&self, used: &[bool], lost: &mut Lost) {
         let mut seen: Vec<&'static str> = Vec::new();
         for (x, _) in self.list.iter().zip(used).filter(|(_, u)| **u) {
             for l in &x.lost {
@@ -538,6 +604,7 @@ pub(crate) struct Writer {
     fills: Parts,
     borders: Parts,
     formats: Vec<String>,
+    base: Arc<BaseFont>,
 }
 
 #[derive(Debug, Default)]
@@ -553,10 +620,7 @@ impl Parts {
     }
 }
 
-const FONT: &str = "<sz val=\"11\"/>";
-const FONT_NAME: &str = "<name val=\"游ゴシック\"/><family val=\"3\"/><charset val=\"128\"/>";
-
-fn font(bold: bool, italic: bool, color: Option<Rgb>) -> String {
+fn font(base: &BaseFont, bold: bool, italic: bool, color: Option<Rgb>) -> String {
     let mut s = String::from("<font>");
     if bold {
         s.push_str("<b/>");
@@ -564,21 +628,33 @@ fn font(bold: bool, italic: bool, color: Option<Rgb>) -> String {
     if italic {
         s.push_str("<i/>");
     }
-    s.push_str(FONT);
+    let _ = write!(s, "<sz val=\"{}\"/>", base.size);
     match color {
         Some(c) => {
             let _ = write!(s, "<color rgb=\"FF{c:06X}\"/>");
         }
         None => s.push_str("<color theme=\"1\"/>"),
     }
-    s.push_str(FONT_NAME);
+    let _ = write!(s, "<name val=\"{}\"/>", esc(&base.name));
+    if let Some(f) = base.family {
+        let _ = write!(s, "<family val=\"{f}\"/>");
+    }
+    if let Some(c) = base.charset {
+        let _ = write!(s, "<charset val=\"{c}\"/>");
+    }
+    if base.minor {
+        s.push_str("<scheme val=\"minor\"/>");
+    }
     s.push_str("</font>");
     s
 }
 
 impl Writer {
-    pub(crate) fn new() -> Writer {
-        let mut w = Writer::default();
+    pub(crate) fn new(base: Arc<BaseFont>) -> Writer {
+        let mut w = Writer {
+            base,
+            ..Writer::default()
+        };
         w.fills
             .add("<fill><patternFill patternType=\"none\"/></fill>".into());
         w.fills
@@ -590,6 +666,7 @@ impl Writer {
     /// 書式の番号。
     pub(crate) fn id(&mut self, s: &Style) -> u32 {
         let font = self.fonts.add(font(
+            &self.base,
             s.bold == Some(true),
             s.italic == Some(true),
             s.color_rgb(),

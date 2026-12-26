@@ -54,6 +54,16 @@ impl<'a> Iterator for Attrs<'a> {
     }
 }
 
+/// タグの全体（`<a b="c">`）の属性。
+pub(crate) fn attrs_of(tag: &str) -> Attrs<'_> {
+    let body = tag.trim_start_matches('<').trim_end_matches('>');
+    let body = body.strip_suffix('/').unwrap_or(body);
+    let end = body
+        .find(|c: char| c.is_ascii_whitespace())
+        .unwrap_or(body.len());
+    Attrs(&body[end..])
+}
+
 impl<'a> Tag<'a> {
     pub(crate) fn attrs(&self) -> Attrs<'a> {
         Attrs(self.attrs)

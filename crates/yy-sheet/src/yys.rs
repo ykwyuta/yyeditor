@@ -255,6 +255,7 @@ impl ChartDir {
                     lines: s.lines,
                 })
                 .collect(),
+            ..Chart::default()
         }
     }
 }
@@ -276,6 +277,109 @@ struct Ext11 {
     rubies: Vec<crate::ruby::Ruby>,
     /// シートの番号と、セル
     cells: Vec<(u32, Vec<RubyCell>)>,
+}
+
+/// 12 個目の追加の記録: 既定の寸法と、図の置き方。
+#[derive(Serialize, Deserialize, Default)]
+struct Ext12 {
+    fonts: Vec<crate::geom::BaseFont>,
+    /// （シートの番号, フォントの番号, 既定の寸法）
+    bases: Vec<(u32, u32, crate::geom::Base)>,
+    /// 9 つ目の記録のグラフと同じ順
+    charts: Vec<ChartMore>,
+    /// 画像（拡張子と中身）
+    media: Vec<(String, Vec<u8>)>,
+    /// （シートの番号, 図形）
+    shapes: Vec<(u32, ShapeDir)>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ShapeDir {
+    name: String,
+    from: Corner,
+    to: Corner,
+    place: crate::geom::Placement,
+    z: u32,
+    xml: String,
+    client: String,
+    text_links: Vec<String>,
+    links: Vec<(String, TargetDir)>,
+}
+
+#[derive(Serialize, Deserialize)]
+enum TargetDir {
+    Media(u32),
+    Url(String, bool),
+}
+
+#[derive(Serialize, Deserialize)]
+struct ChartMore {
+    place: crate::geom::Placement,
+    bars: crate::chart::Bars,
+    ranges: [crate::chart::AxisRange; 3],
+    z: u32,
+}
+
+fn ext12(book: &Workbook) -> Ext12 {
+    use crate::shape::Target;
+    let sheets = || book.sheets.iter().enumerate();
+    let mut fonts: Vec<crate::geom::BaseFont> = Vec::new();
+    let mut bases = Vec::new();
+    for (i, s) in sheets() {
+        let Some(b) = &s.base else { continue };
+        let k = fonts.iter().position(|f| *f == *b.font).unwrap_or_else(|| {
+            fonts.push((*b.font).clone());
+            fonts.len() - 1
+        });
+        bases.push((i as u32, k as u32, (**b).clone()));
+    }
+    let mut media = Vec::new();
+    let mut index: HashMap<*const crate::shape::Media, u32> = HashMap::new();
+    let mut shapes = Vec::new();
+    for (i, s) in sheets() {
+        for c in s.shapes.iter() {
+            let links = c.links.iter().map(|l| {
+                let to = match &l.to {
+                    Target::Media(m) => {
+                        TargetDir::Media(*index.entry(Arc::as_ptr(m)).or_insert_with(|| {
+                            media.push((m.ext.clone(), m.bytes.clone()));
+                            media.len() as u32 - 1
+                        }))
+                    }
+                    Target::Url { target, external } => TargetDir::Url(target.clone(), *external),
+                };
+                (l.kind.clone(), to)
+            });
+            let links = links.collect();
+            let dir = ShapeDir {
+                name: c.name.to_string(),
+                from: c.from,
+                to: c.to,
+                place: c.place,
+                z: c.z,
+                xml: c.xml.to_string(),
+                client: c.client.clone(),
+                text_links: c.text_links.iter().map(|f| f.text.to_string()).collect(),
+                links,
+            };
+            shapes.push((i as u32, dir));
+        }
+    }
+    Ext12 {
+        fonts,
+        bases,
+        media,
+        shapes,
+        charts: sheets()
+            .flat_map(|(_, s)| s.charts.iter())
+            .map(|c| ChartMore {
+                place: c.place,
+                bars: c.bars,
+                ranges: c.ranges,
+                z: c.z,
+            })
+            .collect(),
+    }
 }
 
 fn ext11(book: &Workbook) -> Ext11 {
@@ -876,6 +980,7 @@ fn write_into(
     bytes.extend(postcard::to_allocvec(&ext9(book)).map_err(|e| invalid(&e.to_string()))?);
     bytes.extend(postcard::to_allocvec(&ext10(book)).map_err(|e| invalid(&e.to_string()))?);
     bytes.extend(postcard::to_allocvec(&ext11(book)).map_err(|e| invalid(&e.to_string()))?);
+    bytes.extend(postcard::to_allocvec(&ext12(book)).map_err(|e| invalid(&e.to_string()))?);
     let dir_off = store.append(&bytes)?;
     let mut trailer = Vec::with_capacity(TRAILER as usize);
     trailer.extend_from_slice(&dir_off.to_le_bytes());
@@ -905,6 +1010,7 @@ type Exts = (
     Ext9,
     Ext10,
     Ext11,
+    Ext12,
 );
 
 fn read_dir(store: &Store) -> io::Result<(Dir, Exts, u64)> {
@@ -948,11 +1054,12 @@ fn read_dir(store: &Store) -> io::Result<(Dir, Exts, u64)> {
         let (ext8, rest): (Ext8, &[u8]) = postcard::take_from_bytes(rest).unwrap_or_default();
         let (ext9, rest): (Ext9, &[u8]) = postcard::take_from_bytes(rest).unwrap_or_default();
         let (ext10, rest): (Ext10, &[u8]) = postcard::take_from_bytes(rest).unwrap_or_default();
-        let (ext11, _): (Ext11, &[u8]) = postcard::take_from_bytes(rest).unwrap_or_default();
+        let (ext11, rest): (Ext11, &[u8]) = postcard::take_from_bytes(rest).unwrap_or_default();
+        let (ext12, _): (Ext12, &[u8]) = postcard::take_from_bytes(rest).unwrap_or_default();
         Some((
             d,
             (
-                ext, ext2, ext3, ext4, ext5, ext6, ext7, ext8, ext9, ext10, ext11,
+                ext, ext2, ext3, ext4, ext5, ext6, ext7, ext8, ext9, ext10, ext11, ext12,
             ),
             off,
         ))
@@ -993,7 +1100,7 @@ fn read_dir(store: &Store) -> io::Result<(Dir, Exts, u64)> {
 /// 開く。
 pub fn open(ctx: Arc<Context>, path: &Path) -> io::Result<Document> {
     let store = Store::open(path)?;
-    let (dir, (ext, ext2, ext3, ext4, ext5, ext6, ext7, ext8, ext9, ext10, ext11), dir_off) =
+    let (dir, (ext, ext2, ext3, ext4, ext5, ext6, ext7, ext8, ext9, ext10, ext11, ext12), dir_off) =
         read_dir(&store)?;
     let chunks: Vec<Arc<Chunk>> = dir
         .chunks
@@ -1136,10 +1243,73 @@ pub fn open(ctx: Arc<Context>, path: &Path) -> io::Result<Document> {
             f.kept = Some(Arc::new(k));
         }
     }
+    let mut more = ext12.charts.into_iter();
     for (i, c) in ext9.charts {
+        let more = more.next();
         if let Some(s) = sheets.get_mut(i as usize) {
-            Arc::make_mut(&mut s.charts).push(c.chart());
+            let mut c = c.chart();
+            match more {
+                Some(m) => (c.place, c.bars, c.ranges, c.z) = (m.place, m.bars, m.ranges, m.z),
+                None => {
+                    // 前の版のファイル
+                    c.bars = crate::chart::Bars::of(c.kind, c.stacking);
+                    c.z = s.charts.len() as u32;
+                }
+            }
+            Arc::make_mut(&mut s.charts).push(c);
         }
+    }
+    let fonts: Vec<Arc<crate::geom::BaseFont>> = ext12.fonts.into_iter().map(Arc::new).collect();
+    for (i, f, mut b) in ext12.bases {
+        if let Some(s) = sheets.get_mut(i as usize)
+            && let Some(f) = fonts.get(f as usize)
+            && b.usable()
+        {
+            b.font = f.clone();
+            s.base = Some(Arc::new(b));
+        }
+    }
+    let look = fonts
+        .iter()
+        .find(|f| !f.theme.is_empty())
+        .and_then(|f| crate::shape::Look::read(f.theme.as_bytes()).ok())
+        .unwrap_or_default();
+    let media: Vec<Arc<crate::shape::Media>> = ext12
+        .media
+        .into_iter()
+        .map(|(ext, bytes)| Arc::new(crate::shape::Media { ext, bytes }))
+        .collect();
+    for (i, d) in ext12.shapes {
+        let Some(s) = sheets.get_mut(i as usize) else {
+            continue;
+        };
+        let links = d.links.into_iter().map(|(kind, to)| {
+            let to = match to {
+                TargetDir::Media(k) => crate::shape::Target::Media(media.get(k as usize)?.clone()),
+                TargetDir::Url(target, external) => crate::shape::Target::Url { target, external },
+            };
+            Some(crate::shape::Link { kind, to })
+        });
+        let Some(links) = links.collect::<Option<Vec<_>>>() else {
+            continue;
+        };
+        let view = crate::shape::view(&d.xml, &links, &look);
+        Arc::make_mut(&mut s.shapes).push(crate::shape::Object {
+            name: d.name.into(),
+            from: d.from,
+            to: d.to,
+            place: d.place,
+            z: d.z,
+            view: Arc::new(view),
+            xml: d.xml.into(),
+            links,
+            client: d.client,
+            text_links: d
+                .text_links
+                .iter()
+                .map(|t| Formula::parse_kept(t))
+                .collect(),
+        });
     }
     let mut names = Vec::new();
     for n in ext9.names {

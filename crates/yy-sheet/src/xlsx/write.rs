@@ -3,6 +3,7 @@
 //! シートは行の塊ごとに書き、全体をメモリに置かない。同じフォルダーの一時ファイルに書き終えてから
 //! 置き換えるので、途中で失敗・中止しても元のファイルは残る。
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::fs::File;
@@ -15,9 +16,11 @@ use yy_numfmt::DateSystem;
 
 use super::xml::{esc, escape};
 use super::zip::{EntryWriter, ZipWriter};
-use super::{Lost, MAX_COLS, MAX_ROWS, Progress, cancelled, draw, parts, styles};
+use super::{Lost, MAX_COLS, MAX_ROWS, Progress, cancelled, draw, objects, parts, styles};
 use crate::formula::{Formula, find_name};
+use crate::geom::Base;
 use crate::ruby::{Kind, Rubies, Ruby};
+use crate::shape::{Media, Target};
 use crate::style::{Layer, Style};
 use crate::tables::{TableDef, find_table};
 use crate::{CellError, Context, Sheet, Value, Workbook};
@@ -209,12 +212,18 @@ fn save_to(
     let names = sheet_names(book);
     let renamed = names.iter().zip(&book.sheets).any(|(n, s)| **n != *s.name);
     let extents: Vec<u64> = book.sheets.iter().map(last_row).collect();
+    // 標準のフォントとテーマはブックに 1 つ
+    let font = book
+        .sheets
+        .iter()
+        .find_map(|s| s.base.as_ref())
+        .map_or_else(Arc::default, |b| b.font.clone());
     let mut w = Saver {
         ctx,
         book,
         names,
         renamed,
-        styles: styles::Writer::new(),
+        styles: styles::Writer::new(font.clone()),
         strings: Strings::default(),
         rubies: Arc::default(),
         lost: Lost::default(),
@@ -232,6 +241,8 @@ fn save_to(
     let mut drawings = 0;
     let mut tables = 0;
     let mut charts = 0;
+    let mut media: HashMap<*const Media, usize> = HashMap::new();
+    let mut exts: Vec<String> = Vec::new();
     for (i, s) in book.sheets.iter().enumerate() {
         let n = i + 1;
         zip.entry(&format!("xl/worksheets/sheet{n}.xml"), |out| {
@@ -243,7 +254,7 @@ fn save_to(
         );
         // シートの関連: 図形、テーブルの順（`Saver::sheet` の番号と合わせる）
         let mut links = Vec::new();
-        if !s.charts.is_empty() {
+        if has_drawing(s) {
             links.push((
                 "drawing".to_owned(),
                 format!("../drawings/drawing{}.xml", drawings + 1),
@@ -267,13 +278,14 @@ fn save_to(
                 relations(&links).as_bytes(),
             )?;
         }
-        if s.charts.is_empty() {
+        if !has_drawing(s) {
             continue;
         }
+        let drawing = objects::drawing(s, &|f| w.reference(f));
         drawings += 1;
         zip.add(
             &format!("xl/drawings/drawing{drawings}.xml"),
-            draw::drawing(s).as_bytes(),
+            drawing.xml.as_bytes(),
         )?;
         let _ = write!(
             types,
@@ -290,9 +302,43 @@ fn save_to(
                 "<Override PartName=\"/xl/charts/chart{charts}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.drawingml.chart+xml\"/>"
             );
         }
+        let mut links: Vec<(String, String, bool)> =
+            links.into_iter().map(|(k, t)| (k, t, false)).collect();
+        for l in drawing.links {
+            let kind = if l.kind == "hdphoto" {
+                "http://schemas.microsoft.com/office/2007/relationships/hdphoto".to_owned()
+            } else {
+                l.kind
+            };
+            let (target, external) = match l.to {
+                Target::Url { target, external } => (target, external),
+                Target::Media(m) => {
+                    let next = media.len() + 1;
+                    let k = match media.entry(Arc::as_ptr(&m)) {
+                        Entry::Occupied(e) => *e.get(),
+                        Entry::Vacant(e) => {
+                            zip.add(&format!("xl/media/image{next}.{}", m.ext), &m.bytes)?;
+                            if let Some(t) = objects::media_type(&m.ext)
+                                && !exts.contains(&m.ext)
+                            {
+                                let _ = write!(
+                                    types,
+                                    "<Default Extension=\"{}\" ContentType=\"{t}\"/>",
+                                    m.ext
+                                );
+                                exts.push(m.ext.clone());
+                            }
+                            *e.insert(next)
+                        }
+                    };
+                    (format!("../media/image{k}.{}", m.ext), false)
+                }
+            };
+            links.push((kind, target, external));
+        }
         zip.add(
             &format!("xl/drawings/_rels/drawing{drawings}.xml.rels"),
-            relations(&links).as_bytes(),
+            relations_to(&links).as_bytes(),
         )?;
     }
     zip.entry("xl/sharedStrings.xml", |out| {
@@ -338,7 +384,11 @@ fn save_to(
     }
     zip.add("xl/_rels/workbook.xml.rels", relations(&links).as_bytes())?;
     zip.add("xl/styles.xml", w.styles.finish().as_bytes())?;
-    zip.add("xl/theme/theme1.xml", theme().as_bytes())?;
+    if font.theme.is_empty() {
+        zip.add("xl/theme/theme1.xml", theme().as_bytes())?;
+    } else {
+        zip.add("xl/theme/theme1.xml", font.theme.as_bytes())?;
+    }
     zip.add(
         "_rels/.rels",
         relations(&[("officeDocument".into(), "xl/workbook.xml".into())]).as_bytes(),
@@ -357,14 +407,28 @@ fn save_to(
 const EXTERNAL: &str = "externalLinkPath";
 
 fn relations(list: &[(String, String)]) -> String {
+    let list: Vec<(String, String, bool)> = list
+        .iter()
+        .map(|(k, t)| (k.clone(), t.clone(), k == EXTERNAL))
+        .collect();
+    relations_to(&list)
+}
+
+/// 関連の一覧（種類・場所・ブックの外か）。
+fn relations_to(list: &[(String, String, bool)]) -> String {
     let mut o = format!("{HEAD}<Relationships xmlns=\"{PKG}/relationships\">");
-    for (i, (kind, target)) in list.iter().enumerate() {
+    for (i, (kind, target, external)) in list.iter().enumerate() {
+        let kind = if kind.contains("://") {
+            kind.clone()
+        } else {
+            format!("{REL}/{kind}")
+        };
         let _ = write!(
             o,
-            "<Relationship Id=\"rId{}\" Type=\"{REL}/{kind}\" Target=\"{}\"{}/>",
+            "<Relationship Id=\"rId{}\" Type=\"{kind}\" Target=\"{}\"{}/>",
             i + 1,
             esc(target),
-            if kind == EXTERNAL {
+            if *external {
                 " TargetMode=\"External\""
             } else {
                 ""
@@ -397,10 +461,11 @@ fn theme() -> String {
         )
     };
     let fill = "<a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill>";
-    let line = format!("<a:ln w=\"6350\">{fill}</a:ln>");
+    let lines = [6350, 12_700, 19_050].map(|w| format!("<a:ln w=\"{w}\">{fill}</a:ln>"));
+    let lines = lines.concat();
     let effect = "<a:effectStyle><a:effectLst/></a:effectStyle>";
     format!(
-        "{HEAD}<a:theme xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" name=\"Office\"><a:themeElements><a:clrScheme name=\"Office\">{colors}</a:clrScheme><a:fontScheme name=\"Office\">{}{}</a:fontScheme><a:fmtScheme name=\"Office\"><a:fillStyleLst>{fill}{fill}{fill}</a:fillStyleLst><a:lnStyleLst>{line}{line}{line}</a:lnStyleLst><a:effectStyleLst>{effect}{effect}{effect}</a:effectStyleLst><a:bgFillStyleLst>{fill}{fill}{fill}</a:bgFillStyleLst></a:fmtScheme></a:themeElements></a:theme>",
+        "{HEAD}<a:theme xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" name=\"Office\"><a:themeElements><a:clrScheme name=\"Office\">{colors}</a:clrScheme><a:fontScheme name=\"Office\">{}{}</a:fontScheme><a:fmtScheme name=\"Office\"><a:fillStyleLst>{fill}{fill}{fill}</a:fillStyleLst><a:lnStyleLst>{lines}</a:lnStyleLst><a:effectStyleLst>{effect}{effect}{effect}</a:effectStyleLst><a:bgFillStyleLst>{fill}{fill}{fill}</a:bgFillStyleLst></a:fmtScheme></a:themeElements></a:theme>",
         font("majorFont"),
         font("minorFont")
     )
@@ -711,13 +776,14 @@ impl Saver<'_> {
         o.push_str(
             "<fileVersion appName=\"xl\" lastEdited=\"7\" lowestEdited=\"7\" rupBuild=\"30625\"/>",
         );
+        // defaultThemeVersion は書かない（古い版を書くと、Excel がファイルのテーマを捨てて置き換える）
         o.push_str("<workbookPr");
         if self.book.date_system == DateSystem::D1904 {
             o.push_str(" date1904=\"1\"");
         }
         let _ = write!(
             o,
-            " defaultThemeVersion=\"124226\"/><bookViews><workbookView activeTab=\"{}\"/></bookViews><sheets>",
+            "/><bookViews><workbookView activeTab=\"{}\"/></bookViews><sheets>",
             active.min(self.book.sheets.len().saturating_sub(1))
         );
         for (i, n) in self.names.iter().enumerate() {
@@ -825,24 +891,32 @@ impl Saver<'_> {
                 cell_name(fr, fc)
             );
         }
+        let base = s.base();
         let _ = write!(
             o,
-            "</sheetViews><sheetFormatPr defaultRowHeight=\"{}\"/>",
-            super::ROW_PT
+            "</sheetViews><sheetFormatPr defaultRowHeight=\"{}\"",
+            base.row_pt
         );
+        if base.col_set {
+            let _ = write!(o, " defaultColWidth=\"{}\"", file_width(base.col, &base));
+        }
+        if base.row_set {
+            o.push_str(" customHeight=\"1\"");
+        }
+        o.push_str("/>");
         columns(s, &bands.cols, &mut o);
         o.push_str("<sheetData>");
         out.write_all(o.as_bytes())?;
         self.rows(i, rows, &mut bands, out)?;
         let mut o = String::from("</sheetData>");
         o.push_str("<pageMargins left=\"0.7\" right=\"0.7\" top=\"0.75\" bottom=\"0.75\" header=\"0.3\" footer=\"0.3\"/>");
-        if !s.charts.is_empty() {
+        if has_drawing(s) {
             o.push_str("<drawing r:id=\"rId1\"/>");
         }
         if !s.tables.is_empty() {
             let _ = write!(o, "<tableParts count=\"{}\">", s.tables.len());
             for k in 0..s.tables.len() {
-                let id = k + 1 + usize::from(!s.charts.is_empty());
+                let id = k + 1 + usize::from(has_drawing(s));
                 let _ = write!(o, "<tablePart r:id=\"rId{id}\"/>");
             }
             o.push_str("</tableParts>");
@@ -867,6 +941,7 @@ impl Saver<'_> {
     ) -> io::Result<()> {
         let s = &self.book.sheets[si];
         self.rubies = s.rubies.clone();
+        let row_pt = s.base().row_pt;
         let step = block_rows(s.table.cols());
         // 結果のある列
         let mut result_cols: Vec<u32> = Vec::new();
@@ -927,7 +1002,7 @@ impl Saver<'_> {
                     let _ = write!(
                         o,
                         " ht=\"{}\" customHeight=\"1\"",
-                        (h * super::ROW_PT * 100.0).round() / 100.0
+                        (h * row_pt * 100.0).round() / 100.0
                     );
                 }
                 o.push('>');
@@ -1246,8 +1321,19 @@ fn has_sheet(e: &Expr) -> bool {
     }
 }
 
+/// ファイルの列の幅（余白を含み、256 分の 1 文字の単位）。
+fn file_width(w: f32, base: &Base) -> f32 {
+    ((w + base.pad()).clamp(0.0, 255.0) * 256.0).round() / 256.0
+}
+
+/// 図の部品があるか。
+fn has_drawing(s: &Sheet) -> bool {
+    !s.charts.is_empty() || !s.shapes.is_empty()
+}
+
 /// `<cols>`。
 fn columns(s: &Sheet, styles: &[(u32, u32, u32)], o: &mut String) {
+    let base = s.base();
     let widths: &BTreeMap<u32, f32> = &s.col_widths;
     let mut cuts: Vec<u32> = vec![0, MAX_COLS];
     for &(a, b, _) in styles {
@@ -1277,7 +1363,7 @@ fn columns(s: &Sheet, styles: &[(u32, u32, u32)], o: &mut String) {
             "<col min=\"{}\" max=\"{}\" width=\"{}\"",
             a + 1,
             b + 1,
-            w.unwrap_or(super::COL_CHARS).clamp(0.0, 255.0)
+            file_width(w.unwrap_or(base.col), &base)
         );
         if st != 0 {
             let _ = write!(o, " style=\"{st}\"");

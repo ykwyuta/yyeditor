@@ -4,16 +4,17 @@
 //! セルの少ないシートは自由なセルに、多いシートは列（チャンク）に入れる。式は保存されていた値を
 //! そのまま結果にし、計算できない式（未対応の関数など）も式と値を残す（[`crate::formula::Kept`]）。
 //!
-//! yysheet にないもの（結合セル・条件付き書式・画像など）は読まない。何を読まなかったかは
+//! yysheet にないもの（結合セル・条件付き書式・マクロなど）は読まない。何を読まなかったかは
 //! [`Loaded::lost`] で返すので、上書きの前に利用者に知らせる。
 
 mod draw;
+mod objects;
 mod parts;
 mod read;
 mod sheet;
-mod styles;
+pub(crate) mod styles;
 mod write;
-mod xml;
+pub(crate) mod xml;
 mod zip;
 
 #[cfg(test)]
@@ -76,19 +77,4 @@ impl Lost {
             })
             .collect()
     }
-}
-
-/// 図の位置の換算（EMU。1 ピクセル = 9525）。Excel の標準の文字（最大の数字の幅 8 ピクセル）で数える。
-const PX: f64 = 9525.0;
-/// 既定の列の幅（文字数）・行の高さ（ポイント）。
-const COL_CHARS: f32 = 8.38;
-const ROW_PT: f32 = 18.75;
-
-fn col_emu(s: &crate::Sheet, c: u32) -> f64 {
-    let w = s.col_widths.get(&c).copied().unwrap_or(COL_CHARS);
-    (f64::from(w) * 8.0 + 5.0).round() * PX
-}
-
-fn row_emu(s: &crate::Sheet, r: u64) -> f64 {
-    f64::from(s.row_lines(r) * ROW_PT) * 12_700.0
 }

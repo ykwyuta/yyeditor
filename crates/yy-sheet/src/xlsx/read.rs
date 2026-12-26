@@ -9,13 +9,16 @@ use std::sync::Arc;
 use yy_formula::Expr;
 use yy_numfmt::DateSystem;
 
-use super::styles::{Theme, Xfs};
+use super::objects::{self, MediaCache};
+use super::styles::Xfs;
 use super::xml::{Event, Xml, decode_x, unescape};
 use super::zip::{Zip, invalid};
-use super::{Loaded, Lost, Progress, cancelled, draw, parts, sheet, styles};
+use super::{Loaded, Lost, Progress, cancelled, parts, sheet, styles};
 use crate::formula::{Formula, Name};
+use crate::geom::BaseFont;
 use crate::links::Link;
 use crate::ruby::{Kind, Ruby};
+use crate::shape::Look;
 use crate::tables::find_table;
 use crate::{Context, Sheet, Workbook};
 
@@ -326,14 +329,22 @@ pub fn open(ctx: &Context, path: &Path, progress: Progress<'_>) -> io::Result<Lo
     };
     let mut lost = Lost::default();
     let (sheets, names, externals, date1904, full_calc) = workbook(&b, &mut lost)?;
-    let theme = match part("theme").map(|p| zip.read(&p, MAX_PART)).transpose()? {
-        Some(Some(b)) => Theme::read(&b)?,
-        _ => Theme::default(),
+    let mut font = None;
+    let (look, theme_xml) = match part("theme").map(|p| zip.read(&p, MAX_PART)).transpose()? {
+        Some(Some(b)) => (Look::read(&b)?, styles::keep_theme(&b)),
+        _ => (Look::default(), None),
     };
     let xfs = match part("styles").map(|p| zip.read(&p, MAX_PART)).transpose()? {
-        Some(Some(b)) => styles::read(&b, &theme)?,
+        Some(Some(b)) => {
+            font = styles::normal_font(&b)?;
+            styles::read(&b, &look.theme)?
+        }
         _ => Xfs::default(),
     };
+    let font = Arc::new(BaseFont {
+        theme: theme_xml.unwrap_or_default().into(),
+        ..font.unwrap_or_default()
+    });
     // シートの部品
     let mut parts = Vec::new();
     for s in sheets {
@@ -470,6 +481,7 @@ pub fn open(ctx: &Context, path: &Path, progress: Progress<'_>) -> io::Result<Lo
                 xfs: &xfs,
                 used: &mut used,
                 lost: &mut lost,
+                font: &font,
             },
             r,
             &mut meter,
@@ -492,9 +504,18 @@ pub fn open(ctx: &Context, path: &Path, progress: Progress<'_>) -> io::Result<Lo
         out.sheet.tables = book.sheets[i].tables.clone();
         book.sheets[i] = out.sheet;
     }
+    let mut media = MediaCache::default();
     for (i, target) in drawings {
-        let charts = draw::read(&zip, &target, i, &book, &theme, &mut lost)?;
+        let mut input = objects::Input {
+            zip: &zip,
+            book: &book,
+            look: &look,
+            media: &mut media,
+            lost: &mut lost,
+        };
+        let (charts, shapes) = objects::read(&mut input, &target, i)?;
         book.sheets[i].charts = Arc::new(charts);
+        book.sheets[i].shapes = Arc::new(shapes);
     }
     xfs.lost(&used, &mut lost);
     crate::tables::sync(&mut book, ctx)?;

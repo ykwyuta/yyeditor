@@ -917,7 +917,10 @@ impl App {
             .col_widths
             .get(&col)
             .copied()
-            .unwrap_or(self.config.sheet.column_width)
+            .unwrap_or_else(|| match &self.sheet().base {
+                Some(b) => b.col,
+                None => self.config.sheet.column_width,
+            })
     }
 
     fn col_dip(&self, col: u32) -> f32 {
@@ -940,9 +943,12 @@ impl App {
             .map(|&r| (self.sheet().source_row(r), lines(self, r)))
             .collect();
         let sheet = self.sheet;
+        let pins = self.pins();
+        let s = &mut self.doc.book.sheets[sheet];
         for (src, l) in values {
-            self.doc.book.sheets[sheet].set_row_lines(src, l);
+            s.set_row_lines(src, l);
         }
+        s.unpin_objects(&pins);
         self.doc.dirty = true;
         self.update_title();
         self.invalidate();
@@ -1013,13 +1019,16 @@ impl App {
     fn set_col_chars(&mut self, cols: &[u32], chars: impl Fn(&Self, u32) -> Option<f32>) {
         let values: Vec<(u32, Option<f32>)> = cols.iter().map(|&c| (c, chars(self, c))).collect();
         let sheet = self.sheet;
-        let map = std::sync::Arc::make_mut(&mut self.doc.book.sheets[sheet].col_widths);
+        let pins = self.pins();
+        let s = &mut self.doc.book.sheets[sheet];
+        let map = std::sync::Arc::make_mut(&mut s.col_widths);
         for (c, w) in values {
             match w {
                 Some(w) => map.insert(c, w),
                 None => map.remove(&c),
             };
         }
+        s.unpin_objects(&pins);
         self.doc.dirty = true;
         self.update_title();
         self.update_scrollbars();
@@ -1310,6 +1319,10 @@ impl App {
     fn update_scrollbars(&self) {
         let (mut rows, mut cols) = self.sheet().extent();
         for c in self.sheet().charts.iter() {
+            rows = rows.max(c.to.row + 1);
+            cols = cols.max(c.to.col + 1);
+        }
+        for c in self.sheet().shapes.iter() {
             rows = rows.max(c.to.row + 1);
             cols = cols.max(c.to.col + 1);
         }
@@ -3293,7 +3306,10 @@ fn command(id: u16) {
                     .find(|s| !a.doc.book.sheets.iter().any(|x| &*x.name == s.as_str()))
                     .unwrap_or_else(|| "Sheet".into());
                 let _ = a.doc.edit(|b, _| {
-                    b.sheets.push(yy_sheet::Sheet::new(&name));
+                    let mut s = yy_sheet::Sheet::new(&name);
+                    // 標準のフォントと寸法はブックで共通
+                    s.base = b.sheets.first().and_then(|s| s.base.clone());
+                    b.sheets.push(s);
                     Ok(())
                 });
                 a.refresh_tabs();
@@ -3815,6 +3831,7 @@ extern "system" fn grid_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                         return;
                     }
                     let start = a.painter.to_dip(x);
+                    a.charts.pins = None;
                     a.drag = Some(Drag::ColWidth(c, start, a.col_dip(c)));
                     return;
                 }
@@ -3836,6 +3853,7 @@ extern "system" fn grid_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                         return;
                     }
                     let start = a.painter.to_dip(y);
+                    a.charts.pins = None;
                     a.drag = Some(Drag::RowHeight(first, last, start, a.row_dip(r)));
                     return;
                 }
@@ -3900,8 +3918,10 @@ extern "system" fn grid_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                     let w = (w0 + a.painter.to_dip(x) - start).max(8.0);
                     let chars = a.painter.col_chars(w);
                     let sheet = a.sheet;
-                    std::sync::Arc::make_mut(&mut a.doc.book.sheets[sheet].col_widths)
-                        .insert(c, chars);
+                    let pins = a.pins();
+                    let s = &mut a.doc.book.sheets[sheet];
+                    std::sync::Arc::make_mut(&mut s.col_widths).insert(c, chars);
+                    s.unpin_objects(&pins);
                     a.doc.dirty = true;
                     a.invalidate();
                 }

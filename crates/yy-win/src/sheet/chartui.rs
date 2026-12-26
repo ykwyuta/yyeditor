@@ -1,16 +1,20 @@
-//! グラフ（格子の上に置く図）の表示と操作。
+//! グラフと図形（格子の上に置く図）の表示と操作。
 //!
 //! 挿入（選択範囲から）・選択・移動・大きさの変更・削除と、種類・題名・凡例の変更。配置は
-//! [`yy_sheet::chart::layout`] が計算し、描くのは格子の描画（[`super::paint`]）。
+//! [`yy_sheet::chart::layout`] が計算し、描くのは格子の描画（[`super::paint`]）。図形・線・画像は
+//! Excel のファイルから読んだものだけで、選択・移動・大きさの変更・削除ができる。
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use yy_formula::Area;
 use yy_sheet::chart::layout::{Metrics, Shape, layout};
-use yy_sheet::chart::{self, Chart, ChartKind, Corner, Legend, MAX_CHARTS, Points, Stacking};
+use yy_sheet::chart::{self, Bars, Chart, ChartKind, Corner, Legend, MAX_CHARTS, Points, Stacking};
+use yy_sheet::geom::Pins;
+use yy_sheet::shape::layout::Item;
+use yy_sheet::shape::{self, Object};
 
-use super::paint::{CHART_HANDLE, ChartBox};
+use super::paint::{CHART_HANDLE, ChartBox, Picture};
 use super::*;
 
 const ID_INSERT: u16 = 300;
@@ -47,10 +51,17 @@ const MOVE: Grip = Grip {
     bottom: true,
 };
 
+/// 図（シートの中の番号）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Pick {
+    Chart(usize),
+    Shape(usize),
+}
+
 /// 動かしている途中。
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Moving {
-    index: usize,
+    pick: Pick,
     grip: Grip,
     start: (f32, f32),
     from: Box4,
@@ -63,11 +74,14 @@ type ShapeKey = (u32, u32, u32);
 /// グラフの表示の状態。
 #[derive(Default)]
 pub(super) struct Charts {
-    pub(super) selected: Option<usize>,
+    pub(super) selected: Option<Pick>,
+    /// 行・列の境目を引き始めたときの図の位置（途中で縮めても、戻せば元の大きさになる）
+    pub(super) pins: Option<Arc<Pins>>,
     /// 読んだ値と作った図形（文書が変わったら捨てる）
     seen: (u64, usize),
     points: HashMap<usize, Arc<Vec<Points>>>,
     shapes: HashMap<usize, (ShapeKey, Arc<Vec<Shape>>)>,
+    items: HashMap<usize, (ShapeKey, Arc<Vec<Item>>)>,
 }
 
 impl Charts {
@@ -75,26 +89,27 @@ impl Charts {
     pub(super) fn forget(&mut self) {
         self.points.clear();
         self.shapes.clear();
+        self.items.clear();
     }
 }
 
 /// 動かす量 `d` だけ `b` の辺を動かす（小さくなりすぎない）。
-fn moved(b: Box4, grip: Grip, d: (f32, f32)) -> Box4 {
+fn moved(b: Box4, grip: Grip, d: (f32, f32), min: (f32, f32)) -> Box4 {
     let mut r = b;
     if grip == MOVE {
         return (b.0 + d.0, b.1 + d.1, b.2 + d.0, b.3 + d.1);
     }
     if grip.left {
-        r.0 = (b.0 + d.0).min(b.2 - MIN_SIZE.0);
+        r.0 = (b.0 + d.0).min(b.2 - min.0);
     }
     if grip.right {
-        r.2 = (b.2 + d.0).max(b.0 + MIN_SIZE.0);
+        r.2 = (b.2 + d.0).max(b.0 + min.0);
     }
     if grip.top {
-        r.1 = (b.1 + d.1).min(b.3 - MIN_SIZE.1);
+        r.1 = (b.1 + d.1).min(b.3 - min.1);
     }
     if grip.bottom {
-        r.3 = (b.3 + d.1).max(b.1 + MIN_SIZE.1);
+        r.3 = (b.3 + d.1).max(b.1 + min.1);
     }
     r
 }
@@ -123,9 +138,29 @@ fn grip_at(b: Box4, x: f32, y: f32) -> Option<Grip> {
 impl App {
     /// 選んでいるグラフの番号（元に戻すなどでなくなっていれば `None`）。
     fn chart_selected(&self) -> Option<usize> {
-        self.charts
-            .selected
-            .filter(|i| *i < self.sheet().charts.len())
+        match self.picked()? {
+            Pick::Chart(i) => Some(i),
+            Pick::Shape(_) => None,
+        }
+    }
+
+    /// 選んでいる図（元に戻すなどでなくなっていれば `None`）。
+    fn picked(&self) -> Option<Pick> {
+        self.charts.selected.filter(|p| match *p {
+            Pick::Chart(i) => i < self.sheet().charts.len(),
+            Pick::Shape(i) => i < self.sheet().shapes.len(),
+        })
+    }
+
+    /// 行の高さ・列の幅を変える前の、図の位置。
+    pub(super) fn pins(&mut self) -> Arc<Pins> {
+        let new = || Arc::new(self.sheet().pin_objects());
+        if !matches!(self.drag, Some(Drag::ColWidth(..) | Drag::RowHeight(..))) {
+            return new();
+        }
+        let pins = self.charts.pins.clone().unwrap_or_else(new);
+        self.charts.pins = Some(pins.clone());
+        pins
     }
 
     /// 選択を外す。
@@ -162,14 +197,31 @@ impl App {
         if b < a {
             return -self.cols_width(b, a);
         }
-        (a..b.min(16_384)).map(|c| self.col_dip(c)).sum()
+        let b = b.min(16_384);
+        if a >= b {
+            return 0.0;
+        }
+        let s = self.sheet();
+        // 幅を決めていない列はどれも同じ
+        let plain = self.painter.col_px(match &s.base {
+            Some(b) => b.col,
+            None => self.config.sheet.column_width,
+        });
+        let extra: f32 = s
+            .col_widths
+            .range(a..b)
+            .map(|(c, _)| self.col_dip(*c) - plain)
+            .sum();
+        (b - a) as f32 * plain + extra
     }
 
     /// 角の位置（DIP）。
     fn chart_corner(&self, c: &Corner) -> (f32, f32) {
         (
-            self.header_w + self.cols_width(self.left, c.col) + self.col_dip(c.col) * c.x,
-            self.painter.row_h + self.rows_height(self.top, c.row) + self.row_dip(c.row) * c.y,
+            self.header_w + self.cols_width(self.left, c.col) + self.col_dip(c.col) * c.x.min(1.0),
+            self.painter.row_h
+                + self.rows_height(self.top, c.row)
+                + self.row_dip(c.row) * c.y.min(1.0),
         )
     }
 
@@ -211,23 +263,51 @@ impl App {
         out
     }
 
-    /// グラフの位置（DIP）。
-    fn chart_box(&self, i: usize) -> Box4 {
+    /// 図の位置（DIP）。
+    fn chart_box(&self, p: Pick) -> Box4 {
         if let Some(Drag::Chart(m)) = self.drag
-            && m.index == i
+            && m.pick == p
         {
             return m.now;
         }
-        let c = &self.sheet().charts[i];
-        let (l, t) = self.chart_corner(&c.from);
-        let (r, b) = self.chart_corner(&c.to);
-        (l, t, r.max(l + 10.0), b.max(t + 10.0))
+        // 図形は、幅か高さのないもの（まっすぐな線）もある
+        let (from, to, min) = match p {
+            Pick::Chart(i) => {
+                let c = &self.sheet().charts[i];
+                (&c.from, &c.to, 10.0)
+            }
+            Pick::Shape(i) => {
+                let c = &self.sheet().shapes[i];
+                (&c.from, &c.to, 0.0)
+            }
+        };
+        let (l, t) = self.chart_corner(from);
+        let (r, b) = self.chart_corner(to);
+        (l, t, r.max(l + min), b.max(t + min))
     }
 
-    /// 描くグラフを格子の描画に渡す（見えるものだけ）。
+    /// 図を、奥から手前の順に。
+    fn stacked(&self) -> Vec<Pick> {
+        let s = self.sheet();
+        let charts = s
+            .charts
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.z, Pick::Chart(i)));
+        let shapes = s
+            .shapes
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.z, Pick::Shape(i)));
+        let mut v: Vec<(u32, Pick)> = charts.chain(shapes).collect();
+        v.sort_by_key(|x| x.0);
+        v.into_iter().map(|x| x.1).collect()
+    }
+
+    /// 描く図を格子の描画に渡す（見えるものだけ）。
     pub(super) fn place_charts(&mut self) {
         self.painter.charts.clear();
-        if self.sheet().charts.is_empty() {
+        if self.sheet().charts.is_empty() && self.sheet().shapes.is_empty() {
             return;
         }
         let seen = (self.doc.generation(), self.sheet);
@@ -239,19 +319,51 @@ impl App {
             self.painter.to_dip(self.size_px.0),
             self.painter.to_dip(self.size_px.1),
         );
-        let list = self.sheet().charts.clone();
-        for (i, c) in list.iter().enumerate() {
-            let at = self.chart_box(i);
-            if at.0 > w || at.1 > h || at.2 < self.header_w || at.3 < self.painter.row_h {
+        let (charts, shapes) = (self.sheet().charts.clone(), self.sheet().shapes.clone());
+        for p in self.stacked() {
+            let at = self.chart_box(p);
+            // 回した図形・矢印は枠から少しはみ出す
+            let out = match p {
+                Pick::Chart(_) => 0.0,
+                Pick::Shape(_) => (at.2 - at.0).max(at.3 - at.1) + 20.0,
+            };
+            if at.0 - out > w
+                || at.1 - out > h
+                || at.2 + out < self.header_w
+                || at.3 + out < self.painter.row_h
+            {
                 continue;
             }
-            let shapes = self.chart_shapes(i, c, (at.2 - at.0, at.3 - at.1));
+            let size = (at.2 - at.0, at.3 - at.1);
+            let content = match p {
+                Pick::Chart(i) => Picture::Chart(self.chart_shapes(i, &charts[i], size)),
+                Pick::Shape(i) => Picture::Shape(self.shape_items(i, &shapes[i], size)),
+            };
             self.painter.charts.push(ChartBox {
                 at,
-                shapes,
-                selected: self.charts.selected == Some(i),
+                content,
+                selected: self.charts.selected == Some(p),
             });
         }
+    }
+
+    fn shape_items(&mut self, i: usize, o: &Object, size: (f32, f32)) -> Arc<Vec<Item>> {
+        let key = (
+            size.0.to_bits(),
+            size.1.to_bits(),
+            self.painter.size_pt().to_bits(),
+        );
+        if let Some((k, s)) = self.charts.items.get(&i)
+            && *k == key
+        {
+            return s.clone();
+        }
+        // セルの値を出す図形は、今の値にする
+        let linked = shape::linked(o, &self.doc.book, &self.ctx, self.sheet);
+        let o = linked.as_ref().unwrap_or(o);
+        let s = Arc::new(shape::layout(o, size, self.painter.point()));
+        self.charts.items.insert(i, (key, s.clone()));
+        s
     }
 
     fn chart_shapes(&mut self, i: usize, c: &Chart, size: (f32, f32)) -> Arc<Vec<Shape>> {
@@ -278,9 +390,21 @@ impl App {
                 p
             }
         };
+        let (text, line) = self.painter.chart_line();
+        // 目盛りの数は、Excel での大きさで決める
+        let (_, _, w, h) = self.sheet().object_box(&c.from, &c.to);
+        let point = |dip: f32, emu: f64| {
+            let pt = (emu / yy_sheet::geom::PT) as f32;
+            if pt > 1.0 {
+                dip / pt
+            } else {
+                self.painter.point()
+            }
+        };
         let m = Metrics {
-            line: self.painter.row_h,
-            width: &|t| self.painter.text_width(t),
+            line,
+            point: (point(size.0, w), point(size.1, h)),
+            width: &|t| self.painter.text_width(t) * text,
             dates: self.sys(),
         };
         let s = Arc::new(layout(c, &points, size, &m));
@@ -288,37 +412,49 @@ impl App {
         s
     }
 
-    /// 位置（ピクセル）のグラフと、つかむ所。
-    fn chart_at(&self, x: i32, y: i32) -> Option<(usize, Grip)> {
+    /// 位置（ピクセル）の図と、つかむ所。
+    fn chart_at(&self, x: i32, y: i32) -> Option<(Pick, Grip)> {
         let (x, y) = (self.painter.to_dip(x), self.painter.to_dip(y));
         if x < self.header_w || y < self.painter.row_h {
             return None;
         }
-        if let Some(i) = self.chart_selected()
-            && let Some(g) = grip_at(self.chart_box(i), x, y)
-        {
-            return Some((i, g));
+        if self.sheet().charts.is_empty() && self.sheet().shapes.is_empty() {
+            return None;
         }
-        (0..self.sheet().charts.len())
+        if let Some(p) = self.picked()
+            && let Some(g) = grip_at(self.chart_box(p), x, y)
+        {
+            return Some((p, g));
+        }
+        self.stacked()
+            .into_iter()
             .rev()
-            .find(|i| {
-                let b = self.chart_box(*i);
-                (b.0..=b.2).contains(&x) && (b.1..=b.3).contains(&y)
+            .find(|p| {
+                let b = self.chart_box(*p);
+                match p {
+                    Pick::Chart(_) => (b.0..=b.2).contains(&x) && (b.1..=b.3).contains(&y),
+                    // 線・塗りのない図形は、線の上だけ
+                    Pick::Shape(i) => self
+                        .charts
+                        .items
+                        .get(i)
+                        .is_some_and(|s| shape::hit(&s.1, (x - b.0, y - b.1), 4.0)),
+                }
             })
-            .map(|i| (i, MOVE))
+            .map(|p| (p, MOVE))
     }
 
-    /// 左ボタンを押した。グラフの上なら選んで動かし始める。
+    /// 左ボタンを押した。図の上なら選んで動かし始める。
     pub(super) fn chart_down(&mut self, x: i32, y: i32) -> bool {
-        let Some((index, grip)) = self.chart_at(x, y) else {
+        let Some((pick, grip)) = self.chart_at(x, y) else {
             self.chart_deselect();
             return false;
         };
         self.end_edit(true);
-        self.charts.selected = Some(index);
-        let from = self.chart_box(index);
+        self.charts.selected = Some(pick);
+        let from = self.chart_box(pick);
         self.drag = Some(Drag::Chart(Moving {
-            index,
+            pick,
             grip,
             start: (self.painter.to_dip(x), self.painter.to_dip(y)),
             from,
@@ -328,12 +464,12 @@ impl App {
         true
     }
 
-    /// 右ボタンを押した。グラフの上なら選ぶ。
+    /// 右ボタンを押した。図の上なら選ぶ。
     pub(super) fn chart_right_down(&mut self, x: i32, y: i32) -> bool {
         match self.chart_at(x, y) {
-            Some((i, _)) => {
+            Some((p, _)) => {
                 self.end_edit(true);
-                self.charts.selected = Some(i);
+                self.charts.selected = Some(p);
                 self.invalidate();
                 true
             }
@@ -350,7 +486,11 @@ impl App {
                 self.painter.to_dip(x) - m.start.0,
                 self.painter.to_dip(y) - m.start.1,
             );
-            m.now = moved(m.from, m.grip, d);
+            let min = match m.pick {
+                Pick::Chart(_) => MIN_SIZE,
+                Pick::Shape(_) => (0.0, 0.0),
+            };
+            m.now = moved(m.from, m.grip, d, min);
             self.drag = Some(Drag::Chart(m));
             self.invalidate();
         }
@@ -375,7 +515,19 @@ impl App {
             b = (b.0 + dx, b.1 + dy, b.2 + dx, b.3 + dy);
         }
         let (from, to) = (self.corner_at(b.0, b.1), self.corner_at(b.2, b.3));
-        self.chart_edit(m.index, |c| (c.from, c.to) = (from, to));
+        match m.pick {
+            Pick::Chart(i) => self.chart_edit(i, |c| (c.from, c.to) = (from, to)),
+            Pick::Shape(i) => {
+                let sheet = self.sheet;
+                let _ = self.doc.edit(|b, _| {
+                    if let Some(c) = Arc::make_mut(&mut b.sheets[sheet].shapes).get_mut(i) {
+                        (c.from, c.to) = (from, to);
+                    }
+                    Ok(())
+                });
+                self.after_edit();
+            }
+        }
     }
 
     /// グラフを変える（1 回の操作として元に戻せる）。
@@ -394,17 +546,24 @@ impl App {
     }
 
     fn chart_remove(&mut self) {
-        let Some(i) = self.chart_selected() else {
+        let Some(p) = self.picked() else {
             return;
         };
         self.charts.selected = None;
         let sheet = self.sheet;
         let _ = self.doc.edit(|b, _| {
-            Arc::make_mut(&mut b.sheets[sheet].charts).remove(i);
+            let s = &mut b.sheets[sheet];
+            match p {
+                Pick::Chart(i) => drop(Arc::make_mut(&mut s.charts).remove(i)),
+                Pick::Shape(i) => drop(Arc::make_mut(&mut s.shapes).remove(i)),
+            }
             Ok(())
         });
         self.after_edit();
-        set_status("グラフを削除しました（Ctrl+Z で戻せます）");
+        set_status(match p {
+            Pick::Chart(_) => "グラフを削除しました（Ctrl+Z で戻せます）",
+            Pick::Shape(_) => "図形を削除しました（Ctrl+Z で戻せます）",
+        });
     }
 
     /// グラフにする範囲（元の行の番号）。1 つのセルだけなら、続いているデータに広げる。
@@ -499,7 +658,7 @@ impl App {
                 Ok(())
             })
             .map_err(|e| e.to_string())?;
-        self.charts.selected = Some(self.sheet().charts.len() - 1);
+        self.charts.selected = Some(Pick::Chart(self.sheet().charts.len() - 1));
         self.after_edit();
         Ok(())
     }
@@ -518,7 +677,7 @@ impl App {
 
     /// キー（グラフを選んでいるとき）。扱ったら `true`。
     pub(super) fn chart_key(&mut self, vk: VIRTUAL_KEY) -> bool {
-        if self.chart_selected().is_none() {
+        if self.picked().is_none() {
             return false;
         }
         match vk {
@@ -553,20 +712,23 @@ pub(super) fn insert_menu() -> Result<HMENU> {
     }
 }
 
-/// 選んでいるグラフのメニューを出す（グラフを選んでいなければ `false`）。
+/// 選んでいる図のメニューを出す（図を選んでいなければ `false`）。
 pub(super) fn context_menu(hwnd: HWND, x: i32, y: i32) -> bool {
     let Some(Some((c, at))) = with(|a| {
-        let i = a.chart_selected()?;
-        let b = a.chart_box(i);
+        let p = a.picked()?;
+        let b = a.chart_box(p);
         let at = (a.painter.to_px(b.0) + 10, a.painter.to_px(b.1) + 10);
-        Some((a.sheet().charts[i].clone(), at))
+        let c = match p {
+            Pick::Chart(i) => Some(a.sheet().charts[i].clone()),
+            Pick::Shape(_) => None,
+        };
+        Some((c, at))
     }) else {
         return false;
     };
     let shown = unsafe {
         (|| -> Result<u16> {
             let menu = CreatePopupMenu()?;
-            let known = c.kind != ChartKind::Other;
             let sub = |name: &str, base: u16, items: &[(&str, bool)]| -> Result<()> {
                 let m = CreatePopupMenu()?;
                 for (i, (t, on)) in items.iter().enumerate() {
@@ -582,7 +744,7 @@ pub(super) fn context_menu(hwnd: HWND, x: i32, y: i32) -> bool {
             };
             let item =
                 |id: u16, t: &str| AppendMenuW(menu, MF_STRING, usize::from(id), &HSTRING::from(t));
-            if known {
+            if let Some(c) = c.as_ref().filter(|c| c.kind != ChartKind::Other) {
                 let kinds = ChartKind::ALL.map(|k| (k.label(), k == c.kind));
                 sub("グラフの種類(&K)", ID_KIND, &kinds)?;
                 if !c.kind.is_round() && c.kind != ChartKind::Scatter {
@@ -604,7 +766,14 @@ pub(super) fn context_menu(hwnd: HWND, x: i32, y: i32) -> bool {
                 item(ID_RANGE, "選んでいるセルをデータにする(&D)")?;
                 AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
             }
-            item(ID_REMOVE, "グラフを削除(&R)\tDelete")?;
+            item(
+                ID_REMOVE,
+                if c.is_some() {
+                    "グラフを削除(&R)\tDelete"
+                } else {
+                    "図形を削除(&R)\tDelete"
+                },
+            )?;
             let mut pt = POINT { x, y };
             if x == -1 && y == -1 {
                 pt = POINT { x: at.0, y: at.1 };
@@ -690,9 +859,21 @@ pub(super) fn command(id: u16) -> bool {
         }
         return true;
     }
-    let selected = with(|a| a.chart_selected().is_some()) == Some(true);
-    if !selected {
-        return false;
+    match with(|a| a.picked()).flatten() {
+        None => return false,
+        Some(Pick::Chart(_)) => {}
+        Some(Pick::Shape(_)) => {
+            match id {
+                ID_REMOVE | ID_DELETE => {
+                    with(|a| a.chart_remove());
+                }
+                ID_CUT | ID_COPY => set_status(
+                    "図形の切り取り・コピーはできません（セルを写すには、先にセルをクリックしてください）",
+                ),
+                _ => return false,
+            }
+            return true;
+        }
     }
     if let Some(i) = nth(ID_KIND, ChartKind::ALL.len()) {
         let k = ChartKind::ALL[i];
@@ -712,11 +893,15 @@ pub(super) fn command(id: u16) -> bool {
             if k.is_round() && c.legend == Legend::None {
                 c.legend = Legend::Right;
             }
+            c.bars = Bars::of(k, c.stacking);
         });
         return true;
     }
     if let Some(i) = nth(ID_STACKING, 3) {
-        change(|c| c.stacking = [Stacking::None, Stacking::Stacked, Stacking::Percent][i]);
+        change(|c| {
+            c.stacking = [Stacking::None, Stacking::Stacked, Stacking::Percent][i];
+            c.bars = Bars::of(c.kind, c.stacking);
+        });
         return true;
     }
     if let Some(i) = nth(ID_LEGEND, LEGENDS.len()) {
@@ -790,18 +975,26 @@ mod tests {
     #[test]
     fn grips_move_the_right_edges() {
         let b = (100.0, 50.0, 300.0, 250.0);
-        assert_eq!(moved(b, MOVE, (10.0, -5.0)), (110.0, 45.0, 310.0, 245.0));
+        assert_eq!(
+            moved(b, MOVE, (10.0, -5.0), MIN_SIZE),
+            (110.0, 45.0, 310.0, 245.0)
+        );
         let g = grip_at(b, 300.0, 250.0).unwrap();
         assert!(g.right && g.bottom && !g.left && !g.top);
-        assert_eq!(moved(b, g, (20.0, 30.0)), (100.0, 50.0, 320.0, 280.0));
+        assert_eq!(
+            moved(b, g, (20.0, 30.0), MIN_SIZE),
+            (100.0, 50.0, 320.0, 280.0)
+        );
         // 小さくしすぎない
         assert_eq!(
-            moved(b, g, (-900.0, -900.0)),
+            moved(b, g, (-900.0, -900.0), MIN_SIZE),
             (100.0, 50.0, 100.0 + MIN_SIZE.0, 50.0 + MIN_SIZE.1)
         );
         let g = grip_at(b, 100.0, 150.0).unwrap();
         assert!(g.left && !g.right && !g.top && !g.bottom);
-        assert_eq!(moved(b, g, (500.0, 9.0)).0, 300.0 - MIN_SIZE.0);
+        assert_eq!(moved(b, g, (500.0, 9.0), MIN_SIZE).0, 300.0 - MIN_SIZE.0);
+        // 図形は、つぶれるまで細くできる
+        assert_eq!(moved(b, g, (500.0, 9.0), (0.0, 0.0)).0, 300.0);
         // 中と、辺の途中はつまみではない
         assert!(grip_at(b, 200.0, 150.0).is_none());
         assert!(grip_at(b, 150.0, 50.0).is_none());

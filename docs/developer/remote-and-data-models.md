@@ -48,6 +48,13 @@ Excelと同じく候補の中から選びます（10点を超えるデータは�
 [chart](../../crates/yy-sheet/src/chart/mod.rs)は参照だけを持つグラフのモデル、
 [chart/layout](../../crates/yy-sheet/src/chart/layout.rs)は描く図形を求める計算で、描画は`yy-ui-win`の`grid`が行います。
 読んだグラフは元のXMLも持ち、書き戻すときは参照だけを置き換えます。
+[shape](../../crates/yy-sheet/src/shape/mod.rs)は図形・線・画像で、元のXML（関連は`yy:rel:`の印に置き換えたもの）を正とし、表示用の
+`View`はそこから作ります。書き戻すのは元のXMLなので、表示していない効果も残ります。
+[geom](../../crates/yy-sheet/src/geom.rs)は標準のフォント・既定の列幅と行高（`Base`）と、図の位置の計算です。Excelの既定の寸法は標準のフォントで
+決まるので、フォントとテーマを読んだまま書き戻さないと、図の位置と大きさがずれます。`workbookPr`の`defaultThemeVersion`は書きません
+（古い版を書くと、Excelがファイルのテーマを捨てて置き換えます）。列幅は余白を除いた文字数で持ちます。行・列の寸法を変えるときは
+`pin_objects`と`unpin_objects`で挟みます（セルに合わせて伸びる図も、角のセルの左上からの距離は変えないため）。
+90度に近い角度（45〜135度・225〜315度）の図形は、Excelが幅と高さを入れ替えた枠で置き場所を書きます。
 固定長の推定結果も編集可能なレイアウトとして扱い、COBOLの符号・桁数の処理はyy-cobolを利用します。
 操作と保存項目は[シートヘルプ](../../crates/yy-win/help/sheet.md)を参照します。
 

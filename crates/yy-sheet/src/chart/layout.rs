@@ -4,13 +4,16 @@
 
 use yy_numfmt::DateSystem;
 
-use super::{Chart, ChartKind, Legend, Points, Stacking, nice_scale};
+use super::{AxisRange, Bars, Chart, ChartKind, Legend, Points, Stacking, nice_scale};
 
 /// 系列の色（Office の既定のテーマ）。
 pub const COLORS: [u32; 6] = [0x4472C4, 0xED7D31, 0xA5A5A5, 0xFFC000, 0x5B9BD5, 0x70AD47];
 const TEXT: u32 = 0x404040;
 const AXIS: u32 = 0xBFBFBF;
 const TICK: u32 = 0xE3E3E3;
+
+/// 題名の文字の大きさ（目盛りの文字に対する。14 ポイントと 9 ポイント）。
+const TITLE: f32 = 14.0 / 9.0;
 
 /// 文字の寄せ方。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,14 +41,18 @@ pub enum Shape {
         at: Box4,
         text: String,
         anchor: Anchor,
-        bold: bool,
+        /// 目盛りなどの文字に対する大きさ
+        size: f32,
         color: u32,
     },
 }
 
 /// 配置に使う文字の大きさ。
 pub struct Metrics<'a> {
+    /// 目盛り・凡例の文字の 1 行の高さ
     pub line: f32,
+    /// 1 ポイントの長さ（横・縦。セルの寸法は Excel と少し違うので、図ごとに決まる）
+    pub point: (f32, f32),
     pub width: &'a dyn Fn(&str) -> f32,
     pub dates: DateSystem,
 }
@@ -73,24 +80,55 @@ struct Scale {
 }
 
 impl Scale {
-    /// `zero` なら 0 を含める。そうでなくても、値の幅が狭くなければ 0 から始める（Excel と同じ）。
-    fn new(values: impl Iterator<Item = f64>, zero: bool, ticks: usize) -> Scale {
+    /// 目盛りを決める（Excel と同じ決め方）。値の幅が狭くなければ 0 から始め、端に 5% の余裕を取り、
+    /// `n` 個以下になる一番細かい間隔にする。`zero` ならいつも 0 を含める。
+    fn new(values: impl Iterator<Item = f64>, zero: bool, n: usize, fixed: AxisRange) -> Scale {
         let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
         for v in values.filter(|v| v.is_finite()) {
             lo = lo.min(v);
             hi = hi.max(v);
         }
-        if lo > hi {
-            (lo, hi) = (0.0, 1.0);
+        if lo > hi || (lo == 0.0 && hi == 0.0) {
+            (lo, hi) = (0.0, 0.95);
         }
-        if lo > 0.0 && (zero || lo < hi * 5.0 / 6.0) {
-            lo = 0.0;
+        let wide = |far: f64| zero || lo == hi || (hi - lo) / far.abs() > 1.0 / 6.0;
+        let d = hi - lo;
+        if lo >= 0.0 {
+            let from = if wide(hi) { 0.0 } else { lo - d / 2.0 };
+            (lo, hi) = (from, hi + 0.05 * (hi - from));
+        } else if hi <= 0.0 {
+            let to = if wide(lo) { 0.0 } else { hi + d / 2.0 };
+            (lo, hi) = (lo - 0.05 * (to - lo), to);
+        } else {
+            (lo, hi) = (lo - 0.05 * d, hi + 0.05 * d);
         }
-        if hi < 0.0 && (zero || hi > lo * 5.0 / 6.0) {
-            hi = 0.0;
+        let finite = |v: f64| v.clamp(-f64::MAX, f64::MAX);
+        (lo, hi) = (finite(lo), finite(hi));
+        let (min, max) = (fixed.min, fixed.max);
+        if let Some(v) = min {
+            lo = v;
         }
-        let (lo, hi, step) = nice_scale(lo, hi, ticks);
-        Scale { lo, hi, step }
+        if let Some(v) = max {
+            hi = v;
+        }
+        if lo >= hi {
+            // 決めた端の外にしか値がない
+            let one = if lo == 0.0 { 1.0 } else { lo.abs() };
+            if max.is_none() {
+                hi = finite(lo + one);
+            } else {
+                lo = finite(hi - one);
+            }
+        }
+        let (mut a, mut b, mut step) = nice_scale(lo, hi, n);
+        if let Some(s) = fixed.major.filter(|s| (hi / s - lo / s) <= 1000.0) {
+            (a, b, step) = ((lo / s).floor() * s, (hi / s - 1e-9).ceil() * s, s);
+        }
+        Scale {
+            lo: min.map_or(a, |_| lo),
+            hi: max.map_or(b, |_| hi),
+            step,
+        }
     }
 
     /// 0〜1 の位置（範囲の外は端）。
@@ -105,7 +143,7 @@ impl Scale {
 
     fn ticks(self) -> Vec<f64> {
         let mut v = Vec::new();
-        for i in 0..=50 {
+        for i in 0..=1000 {
             let t = self.lo + self.step * f64::from(i);
             if !t.is_finite() || t > self.hi + self.step * 1e-6 || (i > 0 && self.step <= 0.0) {
                 break;
@@ -131,16 +169,16 @@ struct Out<'a> {
 
 impl Out<'_> {
     fn text(&mut self, at: Box4, text: &str, anchor: Anchor) {
-        self.styled(at, text, anchor, false);
+        self.styled(at, text, anchor, 1.0);
     }
 
-    fn styled(&mut self, at: Box4, text: &str, anchor: Anchor, bold: bool) {
+    fn styled(&mut self, at: Box4, text: &str, anchor: Anchor, size: f32) {
         if !text.is_empty() && at.2 > at.0 && at.3 > at.1 {
             self.shapes.push(Shape::Text {
                 at,
                 text: text.chars().take(200).collect(),
                 anchor,
-                bold,
+                size,
                 color: TEXT,
             });
         }
@@ -160,9 +198,16 @@ pub fn layout(c: &Chart, data: &[Points], (w, h): (f32, f32), m: &Metrics<'_>) -
     if !(w > 20.0 && h > 20.0) {
         return o.shapes;
     }
-    let pad = 8.0;
     let line = m.line;
-    let mut area = (pad, pad, w - pad, h - pad);
+    let (px, py) = m.point;
+    let pad = 6.0 * px;
+    // 軸のあるグラフは右を広めに空ける（Excel の既定の配置）
+    let right = if c.kind.is_round() || c.kind == ChartKind::Other || c.legend == Legend::Right {
+        pad
+    } else {
+        15.0 * px
+    };
+    let mut area = (pad, 6.0 * py, w - right, h - 6.0 * py);
     let title = if !c.title.is_empty() {
         c.title.to_string()
     } else if c.auto_title && data.len() == 1 {
@@ -171,13 +216,14 @@ pub fn layout(c: &Chart, data: &[Points], (w, h): (f32, f32), m: &Metrics<'_>) -
         String::new()
     };
     if !title.is_empty() && h > line * 4.0 {
+        let bottom = (28.0 * py).max(line * TITLE);
         o.styled(
-            (pad, area.1, w - pad, area.1 + line),
+            (pad, 2.0 * py, w - pad, bottom),
             &title,
             Anchor::Middle,
-            true,
+            TITLE,
         );
-        area.1 += line + 4.0;
+        area.1 = (33.0 * py - line / 2.0).max(bottom);
     }
     if c.kind == ChartKind::Other {
         o.text(area, "この種類のグラフは表示できません", Anchor::Middle);
@@ -416,9 +462,28 @@ fn axis_labels(s: Scale, format: Option<&str>, m: &Metrics<'_>) -> (Vec<(f64, St
     (v, w)
 }
 
-/// 高さ（幅）に合う目盛りの数。
-fn tick_count(len: f32, each: f32) -> usize {
-    ((len / each.max(1.0)) as usize).clamp(1, 10)
+/// 縦の軸の高さ（ポイント）に合う目盛りの数（Excel で測った値）。
+fn ticks_up(len: f32) -> usize {
+    ((len + 0.3) / 12.0).clamp(1.0, 10.0) as usize
+}
+
+/// 横の軸の幅（ポイント）に合う目盛りの数。数字の幅 `each`（ポイント）が広ければ減らす。
+fn ticks_across(len: f32, each: f32) -> usize {
+    (len / each.max(33.0) + 0.3).clamp(1.0, 10.0) as usize
+}
+
+/// 項目名を置く帯の高さ。
+fn strip(m: &Metrics<'_>) -> f32 {
+    m.line.max(21.0 * m.point.1)
+}
+
+/// 1 つの項目の幅 `slot` に `n` 本の棒を並べる（棒の幅・最初の棒の位置・次の棒までの間隔）。
+fn bar_places(slot: f32, n: usize, b: Bars) -> (f32, f32, f32) {
+    let n = n.max(1) as f32;
+    let step = 1.0 - f32::from(b.overlap.clamp(-100, 100)) / 100.0;
+    let gap = f32::from(b.gap.min(500)) / 100.0;
+    let w = slot / (1.0 + (n - 1.0) * step + gap);
+    (w, w * gap / 2.0, w * step)
 }
 
 /// 積み上げの途中（第 2 軸か・種類、正の側・負の側の今の高さ、項目ごとの絶対値の和）。
@@ -500,17 +565,17 @@ fn bars_and_lines(c: &Chart, data: &[Points], mut area: Box4, o: &mut Out<'_>) {
         (&c.x_title, &c.y_title)
     };
     axis_titles(bottom_title, left_title, &mut area, o);
-    let axis = |second: bool, len: f32, each: f32| {
+    let axis = |second: bool, ticks: usize| {
         let on = |i: &usize| !has2 || secondary(*i) == second;
-        let zero = c.stacking != Stacking::None
+        let zero = c.stacking == Stacking::Percent
             || (0..data.len())
                 .filter(on)
-                .any(|i| kind(i) != ChartKind::Line);
+                .any(|i| kind(i) == ChartKind::Area);
         let values = (0..data.len())
             .filter(on)
             .flat_map(|i| spans[i].iter().flatten())
             .map(|s| s.1);
-        let mut s = Scale::new(values, zero, tick_count(len, each));
+        let mut s = Scale::new(values, zero, ticks, c.ranges[usize::from(second)]);
         if c.stacking == Stacking::Percent {
             // 100% を超える目盛りは出さない
             (s.lo, s.hi) = (s.lo.max(-1.0), s.hi.min(1.0));
@@ -544,18 +609,22 @@ fn bars_and_lines(c: &Chart, data: &[Points], mut area: Box4, o: &mut Out<'_>) {
         .fold(0.0, f32::max);
     if horizontal {
         let lw = cat_w.min((area.2 - area.0) * 0.4) + 6.0;
-        let (_, _, tick_w) = axis(false, area.2 - area.0, 60.0);
-        let plot = (area.0 + lw, area.1, area.2 - tick_w / 2.0, area.3 - line);
+        let (_, _, tick_w) = axis(false, 10);
+        let under = strip(m);
+        let plot = (area.0 + lw, area.1, area.2, area.3 - under);
         if plot.2 - plot.0 < 5.0 || plot.3 - plot.1 < 5.0 {
             return;
         }
-        let (s, labels, _) = axis(false, plot.2 - plot.0, tick_w + 16.0);
+        let (s, labels, _) = axis(
+            false,
+            ticks_across((plot.2 - plot.0) / m.point.0, (tick_w + 6.0) / m.point.0),
+        );
         let x_at = |v: f64| plot.0 + s.at(v) * (plot.2 - plot.0);
         for (v, text) in &labels {
             let x = x_at(*v);
             o.line((x, plot.1), (x, plot.3), TICK);
             o.text(
-                (x - tick_w, plot.3 + 1.0, x + tick_w, plot.3 + line),
+                (x - tick_w, plot.3 + 1.0, x + tick_w, plot.3 + under),
                 text,
                 Anchor::Middle,
             );
@@ -566,14 +635,14 @@ fn bars_and_lines(c: &Chart, data: &[Points], mut area: Box4, o: &mut Out<'_>) {
         } else {
             1
         };
-        let bw = slot / (bars as f32 + 1.0);
+        let (bw, first, next) = bar_places(slot, bars, c.bars);
         let zero = x_at(0.0);
         for (i, sp) in spans.iter().enumerate() {
             let k = if c.stacking == Stacking::None { i } else { 0 };
             for (j, s) in sp.iter().enumerate() {
                 let Some((a, b)) = *s else { continue };
                 // 最初の項目・系列が下（Excel と同じ）
-                let y = plot.3 - slot * j as f32 - bw * (0.5 + k as f32);
+                let y = plot.3 - slot * j as f32 - first - next * k as f32;
                 let (xa, xb) = (x_at(a), x_at(b));
                 o.shapes.push(Shape::Rect(
                     (xa.min(xb), y - bw.max(1.0), xa.max(xb), y),
@@ -593,15 +662,16 @@ fn bars_and_lines(c: &Chart, data: &[Points], mut area: Box4, o: &mut Out<'_>) {
         }
         return;
     }
-    let height = area.3 - area.1 - line;
-    let (s1, labels1, w1) = axis(false, height, line * 1.8);
-    let second = has2.then(|| axis(true, height, line * 1.8));
+    let under = strip(m);
+    let ticks = ticks_up((area.3 - area.1 - line / 2.0 - under) / m.point.1);
+    let (s1, labels1, w1) = axis(false, ticks);
+    let second = has2.then(|| axis(true, ticks));
     let w2 = second.as_ref().map_or(0.0, |s| s.2 + 4.0);
     let plot = (
         area.0 + w1 + 4.0,
         area.1 + line / 2.0,
         area.2 - w2,
-        area.3 - line,
+        area.3 - under,
     );
     if plot.2 - plot.0 < 5.0 || plot.3 - plot.1 < 5.0 {
         return;
@@ -639,23 +709,31 @@ fn bars_and_lines(c: &Chart, data: &[Points], mut area: Box4, o: &mut Out<'_>) {
     let columns: Vec<usize> = (0..data.len())
         .filter(|i| kind(*i) == ChartKind::Column)
         .collect();
-    let bars = if c.stacking == Stacking::None {
-        columns.len()
-    } else {
-        1
-    };
-    let bw = slot / (bars as f32 + 1.0);
-    for (k, &i) in columns.iter().enumerate() {
-        let k = if c.stacking == Stacking::None { k } else { 0 };
-        let s = scale(i);
-        for (j, v) in spans[i].iter().enumerate() {
-            let Some((a, b)) = *v else { continue };
-            let x = plot.0 + slot * j as f32 + bw * (0.5 + k as f32);
-            let (ya, yb) = (y_at(s, a), y_at(s, b));
-            o.shapes.push(Shape::Rect(
-                (x, ya.min(yb), x + bw.max(1.0), ya.max(yb)),
-                series_color(c, i),
-            ));
+    // 第 1 軸と第 2 軸の棒は、別に並べて重ねる
+    for second in [false, true] {
+        let columns: Vec<usize> = columns
+            .iter()
+            .copied()
+            .filter(|i| (has2 && secondary(*i)) == second)
+            .collect();
+        let bars = if c.stacking == Stacking::None {
+            columns.len()
+        } else {
+            1
+        };
+        let (bw, first, next) = bar_places(slot, bars, c.bars);
+        for (k, &i) in columns.iter().enumerate() {
+            let k = if c.stacking == Stacking::None { k } else { 0 };
+            let s = scale(i);
+            for (j, v) in spans[i].iter().enumerate() {
+                let Some((a, b)) = *v else { continue };
+                let x = plot.0 + slot * j as f32 + first + next * k as f32;
+                let (ya, yb) = (y_at(s, a), y_at(s, b));
+                o.shapes.push(Shape::Rect(
+                    (x, ya.min(yb), x + bw.max(1.0), ya.max(yb)),
+                    series_color(c, i),
+                ));
+            }
         }
     }
     let zero = y_at(s1, 0.0);
@@ -677,7 +755,7 @@ fn bars_and_lines(c: &Chart, data: &[Points], mut area: Box4, o: &mut Out<'_>) {
     for j in (0..n).step_by(every) {
         let x = x_at(j);
         o.text(
-            (x - half, plot.3 + 1.0, x + half, plot.3 + line),
+            (x - half, plot.3 + 1.0, x + half, plot.3 + under),
             &cat(j),
             Anchor::Middle,
         );
@@ -717,23 +795,27 @@ fn scatter(c: &Chart, data: &[Points], mut area: Box4, o: &mut Out<'_>) {
         .collect();
     axis_titles(&c.x_title, &c.y_title, &mut area, o);
     let all_y = data.iter().flat_map(|d| d.vals.iter().flatten().copied());
-    let height = area.3 - area.1 - line;
-    let sy = Scale::new(all_y, false, tick_count(height, line * 1.8));
+    let under = strip(m);
+    let ticks = ticks_up((area.3 - area.1 - line / 2.0 - under) / m.point.1);
+    let sy = Scale::new(all_y, false, ticks, c.ranges[0]);
     let y_format = data.first().and_then(|d| d.format.as_deref());
     let (y_labels, yw) = axis_labels(sy, y_format, m);
     let x_format = data.first().and_then(|d| d.x_format.as_deref());
-    let sx = |ticks| Scale::new(xs.iter().flatten().copied(), false, ticks);
+    let sx = |ticks| Scale::new(xs.iter().flatten().copied(), false, ticks, c.ranges[2]);
     let xw = axis_labels(sx(5), x_format, m).1;
     let plot = (
         area.0 + yw + 4.0,
         area.1 + line / 2.0,
-        area.2 - xw / 2.0,
-        area.3 - line,
+        area.2,
+        area.3 - under,
     );
     if plot.2 - plot.0 < 5.0 || plot.3 - plot.1 < 5.0 {
         return;
     }
-    let sx = sx(tick_count(plot.2 - plot.0, xw + 16.0));
+    let sx = sx(ticks_across(
+        (plot.2 - plot.0) / m.point.0,
+        (xw + 6.0) / m.point.0,
+    ));
     let x_at = |v: f64| plot.0 + sx.at(v) * (plot.2 - plot.0);
     let y_at = |v: f64| plot.3 - sy.at(v) * (plot.3 - plot.1);
     value_axis(sy, &y_labels, plot, Some(area.0), false, o);
@@ -741,7 +823,7 @@ fn scatter(c: &Chart, data: &[Points], mut area: Box4, o: &mut Out<'_>) {
         let x = x_at(v);
         o.line((x, plot.1), (x, plot.3), TICK);
         o.text(
-            (x - xw, plot.3 + 1.0, x + xw, plot.3 + line),
+            (x - xw, plot.3 + 1.0, x + xw, plot.3 + under),
             &text,
             Anchor::Middle,
         );
@@ -779,6 +861,7 @@ mod tests {
     fn metrics<'a>() -> Metrics<'a> {
         Metrics {
             line: 16.0,
+            point: (96.0 / 72.0, 96.0 / 72.0),
             width: &|s| s.chars().count() as f32 * 7.0,
             dates: DateSystem::D1900,
         }

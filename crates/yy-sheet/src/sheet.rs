@@ -129,6 +129,10 @@ pub struct Sheet {
     pub tables: Arc<Vec<crate::tables::TableDef>>,
     /// グラフ（後ろのものが手前）
     pub charts: Arc<Vec<crate::chart::Chart>>,
+    /// 図形・線・画像
+    pub shapes: Arc<Vec<crate::shape::Object>>,
+    /// 既定の寸法（`.xlsx` から読んだもの。なければ日本語版 Excel の標準）
+    pub base: Option<Arc<crate::geom::Base>>,
 }
 
 impl Sheet {
@@ -218,11 +222,35 @@ impl Sheet {
     }
 
     /// 行・列の挿入と削除に、グラフの置き場所とテーブルを合わせる。
-    fn shift_objects(&mut self, edit: yy_formula::Edit) {
+    fn shift_objects(&mut self, edit: yy_formula::Edit, mut pins: crate::geom::Pins) {
         self.shift_tables(edit);
         if !self.charts.is_empty() {
-            Arc::make_mut(&mut self.charts).retain_mut(|c| c.shift(edit));
+            let mut kept = Vec::new();
+            let mut at = pins.charts.iter();
+            Arc::make_mut(&mut self.charts).retain_mut(|c| {
+                let at = at.next().copied().unwrap_or_default();
+                let keep = c.shift(edit);
+                if keep {
+                    kept.push(at);
+                }
+                keep
+            });
+            pins.charts = kept;
         }
+        if !self.shapes.is_empty() {
+            let mut kept = Vec::new();
+            let mut at = pins.shapes.iter();
+            Arc::make_mut(&mut self.shapes).retain_mut(|c| {
+                let at = at.next().copied().unwrap_or_default();
+                let keep = crate::geom::shift(edit, c.place, &mut c.from, &mut c.to);
+                if keep {
+                    kept.push(at);
+                }
+                keep
+            });
+            pins.shapes = kept;
+        }
+        self.repin_objects(&pins);
     }
 
     /// 格子の行の、絞り込み・並べ替えをしないときの行（行番号の表示・セルの名前に使う）。
@@ -733,11 +761,12 @@ impl Sheet {
             }
             self.table.rows += n;
         }
+        let pins = self.pin_objects();
         self.shift_cells(|r, c| (if r >= at { r + n } else { r }, c), |_, _| true);
         self.shift_heights(at, n, true);
         self.styles.insert_rows(at, n);
         self.formulas.shift(yy_formula::Edit::InsertRows(at, n));
-        self.shift_objects(yy_formula::Edit::InsertRows(at, n));
+        self.shift_objects(yy_formula::Edit::InsertRows(at, n), pins);
         Ok(())
     }
 
@@ -760,10 +789,11 @@ impl Sheet {
             |r, c| (if r >= end { r - n } else { r }, c),
             |r, _| r < at || r >= end,
         );
+        let pins = self.pin_objects();
         self.shift_heights(at, n, false);
         self.styles.delete_rows(at, n);
         self.formulas.shift(yy_formula::Edit::DeleteRows(at, n));
-        self.shift_objects(yy_formula::Edit::DeleteRows(at, n));
+        self.shift_objects(yy_formula::Edit::DeleteRows(at, n), pins);
         Ok(())
     }
 
@@ -784,13 +814,14 @@ impl Sheet {
             .remap_cols(|c| Some(if c >= at { c + n } else { c }));
         self.styles.insert_cols(at, n);
         self.formulas.shift(yy_formula::Edit::InsertCols(at, n));
-        self.shift_objects(yy_formula::Edit::InsertCols(at, n));
+        let pins = self.pin_objects();
         let w = std::mem::take(Arc::make_mut(&mut self.col_widths));
         self.col_widths = Arc::new(
             w.into_iter()
                 .map(|(c, x)| (if c >= at { c + n } else { c }, x))
                 .collect(),
         );
+        self.shift_objects(yy_formula::Edit::InsertCols(at, n), pins);
         Ok(())
     }
 
@@ -824,7 +855,7 @@ impl Sheet {
         }
         self.styles.delete_cols(at, n);
         self.formulas.shift(yy_formula::Edit::DeleteCols(at, n));
-        self.shift_objects(yy_formula::Edit::DeleteCols(at, n));
+        let pins = self.pin_objects();
         let w = std::mem::take(Arc::make_mut(&mut self.col_widths));
         self.col_widths = Arc::new(
             w.into_iter()
@@ -832,6 +863,7 @@ impl Sheet {
                 .map(|(c, x)| (if c >= end { c - n } else { c }, x))
                 .collect(),
         );
+        self.shift_objects(yy_formula::Edit::DeleteCols(at, n), pins);
     }
 
     /// 絞り込み・並べ替えに使う表（15 章 9）。表のデータのセルに数式があれば、その結果の値に置き換えた

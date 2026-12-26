@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use yy_formula::{Area, Edit, Expr};
 
 use crate::formula::Formula;
+use crate::geom::Placement;
 use crate::{Context, Value, Workbook};
 
 /// 1 枚のシートに置けるグラフの数。
@@ -150,6 +151,45 @@ pub struct RawChart {
     pub refs: Vec<Formula>,
 }
 
+/// 棒の間隔（棒の幅に対する %）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Bars {
+    /// 項目の間
+    pub gap: u16,
+    /// 同じ項目の棒の重なり（負なら間を空ける）
+    pub overlap: i16,
+}
+
+impl Default for Bars {
+    /// 指定がないときの Excel の値。
+    fn default() -> Bars {
+        Bars {
+            gap: 150,
+            overlap: 0,
+        }
+    }
+}
+
+impl Bars {
+    /// 新しいグラフに Excel が付ける値。
+    pub fn of(kind: ChartKind, stacking: Stacking) -> Bars {
+        let (gap, overlap) = match (kind, stacking) {
+            (_, Stacking::Stacked | Stacking::Percent) => (150, 100),
+            (ChartKind::Bar, _) => (182, 0),
+            _ => (219, -27),
+        };
+        Bars { gap, overlap }
+    }
+}
+
+/// 軸の範囲（決めていないものは自動）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct AxisRange {
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+    pub major: Option<f64>,
+}
+
 /// グラフ。
 #[derive(Clone, Debug, Default)]
 pub struct Chart {
@@ -166,6 +206,13 @@ pub struct Chart {
     pub series: Vec<Series>,
     pub from: Corner,
     pub to: Corner,
+    /// セルの寸法が変わったときの合わせ方
+    pub place: Placement,
+    /// 棒の間隔と、値の軸の範囲（第 1 軸・第 2 軸・散布図の横軸）
+    pub bars: Bars,
+    pub ranges: [AxisRange; 3],
+    /// 重なりの順（大きいほど手前）
+    pub z: u32,
     pub raw: Option<RawChart>,
 }
 
@@ -203,26 +250,7 @@ impl Chart {
 
     /// 行・列の挿入と削除に置き場所を合わせる。範囲ごと消えれば `false`。
     pub(crate) fn shift(&mut self, edit: Edit) -> bool {
-        let gone = match edit {
-            Edit::DeleteRows(at, n) => self.from.row >= at && self.to.row < at + n,
-            Edit::DeleteCols(at, n) => self.from.col >= at && self.to.col < at + n,
-            _ => false,
-        };
-        if gone {
-            return false;
-        }
-        for c in [&mut self.from, &mut self.to] {
-            match edit {
-                Edit::InsertRows(at, n) if c.row >= at => c.row += n,
-                Edit::InsertCols(at, n) if c.col >= at => c.col += n,
-                Edit::DeleteRows(at, n) if c.row >= at + n => c.row -= n,
-                Edit::DeleteRows(at, _) if c.row >= at => (c.row, c.y) = (at, 0.0),
-                Edit::DeleteCols(at, n) if c.col >= at + n => c.col -= n,
-                Edit::DeleteCols(at, _) if c.col >= at => (c.col, c.x) = (at, 0.0),
-                _ => {}
-            }
-        }
-        true
+        crate::geom::shift(edit, self.place, &mut self.from, &mut self.to)
     }
 }
 
@@ -295,6 +323,15 @@ fn shown(v: &Value, fmt: Option<&str>, book: &Workbook) -> String {
         (Value::Number(n), Some(f)) => yy_numfmt::format_number(f, *n, book.date_system),
         (v, _) => v.general_text(),
     }
+}
+
+/// 参照の先頭のセルの表示（参照でなければ `None`）。
+pub(crate) fn text_of(book: &Workbook, ctx: &Context, here: usize, f: &Formula) -> Option<String> {
+    let mut out = None;
+    read(book, ctx, here, f, &mut |v, fmt| {
+        out.get_or_insert_with(|| shown(&v, fmt.as_deref(), book));
+    });
+    out
 }
 
 /// 系列の値を読む（`here` はグラフのあるシート）。
@@ -460,6 +497,8 @@ pub fn from_selection(
             y: 0.0,
             x: 0.3,
         },
+        bars: Bars::of(kind, Stacking::None),
+        z: s.top_z(),
         ..Chart::default()
     })
 }
