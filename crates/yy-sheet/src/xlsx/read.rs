@@ -627,6 +627,10 @@ pub fn open(ctx: &Context, path: &Path, progress: Progress<'_>) -> io::Result<Lo
         }
     }
     book.exts = Arc::new(list);
+    let caches = book.slicer_caches();
+    if !caches.is_empty() {
+        Arc::make_mut(&mut book.names).retain(|n| !caches.iter().any(|c| **c == *n.name));
+    }
     for (i, target) in drawings {
         let mut input = objects::Input {
             zip: &zip,

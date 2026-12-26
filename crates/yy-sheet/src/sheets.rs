@@ -52,6 +52,7 @@ impl Workbook {
     /// シート `i` の名前を変え、参照を付け替える。
     pub fn rename_sheet(&mut self, i: usize, name: &str) {
         let old = std::mem::replace(&mut self.sheets[i].name, name.into());
+        crate::pivot::sheet_renamed(self, &old, name);
         self.map_sheets(&|s| {
             if eq_text(s, &old) {
                 Some(name.into())

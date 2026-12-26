@@ -109,7 +109,7 @@ impl Key {
 }
 
 /// `2024-01-19T00:00:00` の形にする。
-pub(super) fn iso(n: f64, sys: DateSystem) -> Option<String> {
+pub(crate) fn iso(n: f64, sys: DateSystem) -> Option<String> {
     let d = datetime_from_serial(sys, n)?;
     Some(format!(
         "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
@@ -117,7 +117,7 @@ pub(super) fn iso(n: f64, sys: DateSystem) -> Option<String> {
     ))
 }
 
-pub(super) fn from_iso(s: &str, sys: DateSystem) -> Option<f64> {
+pub(crate) fn from_iso(s: &str, sys: DateSystem) -> Option<f64> {
     let (d, t) = s.split_once('T').unwrap_or((s, "0:0:0"));
     let mut d = d.splitn(3, '-').map(|x| x.parse::<u32>().ok());
     let mut t = t
@@ -835,7 +835,7 @@ impl Data {
     }
 
     /// 列のすべての行の項目の番号。
-    pub(super) fn column(&self, f: usize) -> Vec<u32> {
+    pub(crate) fn column(&self, f: usize) -> Vec<u32> {
         let c = &self.cols[f];
         let Some(g) = &c.group else {
             return c.ix.clone();

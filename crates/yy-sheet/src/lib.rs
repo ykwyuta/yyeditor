@@ -47,6 +47,7 @@ pub mod shape;
 pub mod shared;
 pub mod sheet;
 pub mod sheets;
+pub mod slicer;
 pub mod spark;
 pub mod store;
 pub mod style;

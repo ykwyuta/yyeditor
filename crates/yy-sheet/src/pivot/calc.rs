@@ -255,6 +255,95 @@ fn custom(e: &Elem) -> Option<impl Fn(f64) -> bool> {
     })
 }
 
+type Columns = HashMap<usize, Vec<u32>>;
+/// 集計の値での絞り込み（列・種類・定義）。
+type Measured<'a> = Vec<(usize, String, &'a Elem)>;
+
+/// 項目の絞り込みで残す行と、使う列の項目の番号。
+pub(super) fn kept<'a>(t: &'a Table, d: &Data) -> io::Result<(Vec<bool>, Columns, Measured<'a>)> {
+    let mut keep = vec![true; d.rows];
+    let columns: HashMap<usize, Vec<u32>> = {
+        let mut need: Vec<usize> = t
+            .rows
+            .iter()
+            .chain(&t.cols)
+            .filter_map(|&f| usize::try_from(f).ok())
+            .collect();
+        need.extend(t.pages.iter().map(|p| p.field));
+        need.extend((0..t.fields.len()).filter(|&f| t.fields[f].items.iter().any(|i| i.hidden)));
+        need.into_iter().map(|f| (f, d.column(f))).collect()
+    };
+    for (&f, col) in &columns {
+        let fd = &t.fields[f];
+        let page = t.pages.iter().find(|p| p.field == f);
+        let mut on = vec![true; d.cols[f].keys().len().max(1)];
+        for (i, x) in fd.items.iter().enumerate() {
+            if let Some(o) = on.get_mut(x.x as usize) {
+                *o = match page.and_then(|p| p.item) {
+                    Some(p) => p as usize == i,
+                    None => !x.hidden,
+                };
+            }
+        }
+        if on.iter().any(|o| !o) {
+            for (k, &x) in keep.iter_mut().zip(col) {
+                *k &= on.get(x as usize).copied().unwrap_or(true);
+            }
+        }
+    }
+    let mut measured = Vec::new();
+    for e in &t.filters {
+        let kind = e.str("type");
+        let Some(f) = e
+            .str("fld")
+            .parse::<usize>()
+            .ok()
+            .filter(|f| *f < t.fields.len())
+        else {
+            continue;
+        };
+        if kind.starts_with("caption") {
+            let on: Vec<Option<bool>> = (0..t.fields[f].items.len() as u32)
+                .map(|i| caption_test(&kind, e, &t.item_name(d, f, i)))
+                .collect();
+            if on.contains(&None) {
+                return err(&format!("絞り込みの条件（{kind}）には対応していません"));
+            }
+            let mut by = vec![true; d.cols[f].keys().len()];
+            for (i, on) in t.fields[f].items.iter().zip(on) {
+                if let Some(b) = by.get_mut(i.x as usize) {
+                    *b = on == Some(true);
+                }
+            }
+            for (k, x) in keep.iter_mut().zip(d.column(f)) {
+                *k &= by.get(x as usize).copied().unwrap_or(true);
+            }
+        } else if kind.starts_with("value") || matches!(&*kind, "count" | "percent" | "sum") {
+            measured.push((f, kind, e));
+        } else {
+            // 日付の範囲（決まった期間は、書かれている始まりと終わりで比べる）
+            let range = descend(e, "dynamicFilter").and_then(|x| {
+                let a: f64 = x.str("val").parse().ok()?;
+                Some((a, x.str("maxVal").parse::<f64>().ok()?))
+            });
+            let test: Box<dyn Fn(f64) -> bool> = match (custom(e), range) {
+                (Some(t), _) => Box::new(t),
+                (_, Some((a, b))) => Box::new(move |x| x >= a && x < b),
+                _ => return err(&format!("絞り込みの条件（{kind}）には対応していません")),
+            };
+            let base = d.cols[f].group.as_ref().map_or(f, |g| g.base);
+            let whole = descend(e, "pivotFilter").is_some_and(|p| p.on("useWholeDay"));
+            let c = &d.cols[base];
+            for (r, k) in keep.iter_mut().enumerate() {
+                let n = c.key(r).number();
+                let n = if whole { n.map(f64::floor) } else { n };
+                *k = *k && n.is_some_and(&test);
+            }
+        }
+    }
+    Ok((keep, columns, measured))
+}
+
 impl Cube {
     pub(super) fn new(t: &Table, d: &Data) -> io::Result<Cube> {
         if let Some(c) = d.cols.iter().find(|c| c.formula.is_some())
@@ -262,86 +351,7 @@ impl Cube {
         {
             return err(&format!("計算フィールド「{}」には対応していません", c.name));
         }
-        // 残す行
-        let mut keep = vec![true; d.rows];
-        let columns: HashMap<usize, Vec<u32>> = {
-            let mut need: Vec<usize> = t
-                .rows
-                .iter()
-                .chain(&t.cols)
-                .filter_map(|&f| usize::try_from(f).ok())
-                .collect();
-            need.extend(t.pages.iter().map(|p| p.field));
-            need.extend(
-                (0..t.fields.len()).filter(|&f| t.fields[f].items.iter().any(|i| i.hidden)),
-            );
-            need.into_iter().map(|f| (f, d.column(f))).collect()
-        };
-        for (&f, col) in &columns {
-            let fd = &t.fields[f];
-            let page = t.pages.iter().find(|p| p.field == f);
-            let mut on = vec![true; d.cols[f].keys().len().max(1)];
-            for (i, x) in fd.items.iter().enumerate() {
-                if let Some(o) = on.get_mut(x.x as usize) {
-                    *o = match page.and_then(|p| p.item) {
-                        Some(p) => p as usize == i,
-                        None => !x.hidden,
-                    };
-                }
-            }
-            if on.iter().any(|o| !o) {
-                for (k, &x) in keep.iter_mut().zip(col) {
-                    *k &= on.get(x as usize).copied().unwrap_or(true);
-                }
-            }
-        }
-        let mut measured = Vec::new();
-        for e in &t.filters {
-            let kind = e.str("type");
-            let Some(f) = e
-                .str("fld")
-                .parse::<usize>()
-                .ok()
-                .filter(|f| *f < t.fields.len())
-            else {
-                continue;
-            };
-            if kind.starts_with("caption") {
-                let on: Vec<Option<bool>> = (0..t.fields[f].items.len() as u32)
-                    .map(|i| caption_test(&kind, e, &t.item_name(d, f, i)))
-                    .collect();
-                if on.contains(&None) {
-                    return err(&format!("絞り込みの条件（{kind}）には対応していません"));
-                }
-                let mut by = vec![true; d.cols[f].keys().len()];
-                for (i, on) in t.fields[f].items.iter().zip(on) {
-                    if let Some(b) = by.get_mut(i.x as usize) {
-                        *b = on == Some(true);
-                    }
-                }
-                for (k, x) in keep.iter_mut().zip(d.column(f)) {
-                    *k &= by.get(x as usize).copied().unwrap_or(true);
-                }
-            } else if kind.starts_with("value") || matches!(&*kind, "count" | "percent" | "sum") {
-                measured.push((f, kind, e));
-            } else {
-                // 日付の範囲（決まった期間は、書かれている始まりと終わりで比べる）
-                let range = descend(e, "dynamicFilter").and_then(|x| {
-                    let a: f64 = x.str("val").parse().ok()?;
-                    Some((a, x.str("maxVal").parse::<f64>().ok()?))
-                });
-                let test: Box<dyn Fn(f64) -> bool> = match (custom(e), range) {
-                    (Some(t), _) => Box::new(t),
-                    (_, Some((a, b))) => Box::new(move |x| x >= a && x < b),
-                    _ => return err(&format!("絞り込みの条件（{kind}）には対応していません")),
-                };
-                let base = d.cols[f].group.as_ref().map_or(f, |g| g.base);
-                let c = &d.cols[base];
-                for (r, k) in keep.iter_mut().enumerate() {
-                    *k = *k && c.key(r).number().is_some_and(&test);
-                }
-            }
-        }
+        let (keep, columns, measured) = kept(t, d)?;
         // 項目の番号 → 並びの位置
         let real = |v: &[i32]| -> Vec<usize> {
             v.iter().filter_map(|&f| usize::try_from(f).ok()).collect()
@@ -862,9 +872,10 @@ impl Table {
                 .map_or_else(|| "".into(), |v| v.name.clone())
         };
         // 見出し
+        let heads = t.heads();
         for (i, &f) in t.rows.iter().enumerate() {
             let (c, indent) = places[i];
-            if indent > 0 {
+            if indent > 0 || !heads {
                 continue;
             }
             let v = match i == 0 && t.compact {
@@ -881,7 +892,8 @@ impl Table {
             if !many && !t.rows.is_empty() && !t.values.is_empty() {
                 out.push(text((0, 0), name(0)));
             }
-            if t.compact {
+            if !heads {
+            } else if t.compact {
                 out.push(text(
                     (0, width),
                     t.root_text("colHeaderCaption", "列ラベル"),

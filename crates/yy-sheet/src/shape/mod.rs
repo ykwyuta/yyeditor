@@ -14,6 +14,7 @@ mod view;
 
 use std::sync::Arc;
 
+pub(crate) use compose::object;
 pub use compose::{
     MAX_IMAGE, Member, Spot, can_group, group, image_type, is_group, join_sites, leaves_upright,
     picture, route, ungroup,

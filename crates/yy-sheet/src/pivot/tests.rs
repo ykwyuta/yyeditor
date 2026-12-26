@@ -279,3 +279,117 @@ fn writes_for_excel() {
     }
     xlsx::save(&ctx, &book, 0, std::path::Path::new(&out), &mut |_, _| true).unwrap();
 }
+
+/// Excel のスライサー・タイムラインを読み、選び直して書く（`YY_SLICERS` のブック、`YY_SLICERS_OUT` へ）。
+#[test]
+fn slicers_of_excel() {
+    let (Ok(path), Ok(out)) = (std::env::var("YY_SLICERS"), std::env::var("YY_SLICERS_OUT")) else {
+        return;
+    };
+    let ctx = Context::new(1 << 30, std::env::temp_dir());
+    let mut book = xlsx::open(&ctx, std::path::Path::new(&path), &mut |_, _| true)
+        .unwrap()
+        .book;
+    let mut n = 0;
+    for i in 0..book.sheets.len() {
+        for o in book.sheets[i].shapes.clone().iter() {
+            let Some(s) = book.slicer(i, o) else { continue };
+            n += 1;
+            let items = book.slicer_items(&ctx, &s);
+            println!("{} {:?} {:?}", s.name, s.source, s.time);
+            println!("   {} 個", items.len());
+            if s.time.is_some() {
+                let a = s.time.unwrap().from;
+                book.timeline_choose(&ctx, &s, Some((a, a + 90.0)), true)
+                    .unwrap();
+            } else {
+                let on: Vec<bool> = (0..items.len()).map(|i| i % 2 == 0).collect();
+                book.slicer_choose(&ctx, &s, &on, true).unwrap();
+                let now = book.slicer_items(&ctx, &s);
+                let mut texts: Vec<_> = now.iter().filter(|e| e.on).map(|e| &e.text).collect();
+                let mut want: Vec<_> = items.iter().step_by(2).map(|e| &e.text).collect();
+                texts.sort();
+                want.sort();
+                assert_eq!(texts, want);
+            }
+        }
+    }
+    assert!(n > 0);
+    book.tidy_slicers();
+    xlsx::save(&ctx, &book, 0, std::path::Path::new(&out), &mut |_, _| true).unwrap();
+}
+
+#[test]
+fn makes_slicers() {
+    use crate::slicer::On;
+    let (ctx, mut book) = sample();
+    let from = Source::Area("表".into(), Rect::new(0, 0, 6, 3));
+    let k = create(&mut book, &ctx, &from, 1, (2, 0)).unwrap();
+    edit(&mut book, &ctx, (1, k), false, &mut |t, d| {
+        t.rows.push(0);
+        add_value(t, d, 3, None);
+        Ok(())
+    })
+    .unwrap();
+    crate::tableedit::create_table(&mut book, &ctx, 0, Rect::new(0, 0, 6, 3), true, None).unwrap();
+    crate::tables::sync(&mut book, &ctx).unwrap();
+    for (i, (at, sheet, f, time)) in [
+        (On::Pivot(1, k), 1, "商品", false),
+        (On::Pivot(1, k), 1, "日付", true),
+        (On::Table(0, 0), 0, "地域", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut o = book
+            .add_slicer(&ctx, sheet, at, f, time)
+            .unwrap_or_else(|e| panic!("{f}: {e}"));
+        o.from.col = 6;
+        o.from.row = 1 + 10 * (i as u64 % 2);
+        o.to.col = 9;
+        o.to.row = o.from.row + 8;
+        std::sync::Arc::make_mut(&mut book.sheets[sheet].shapes).push(o);
+    }
+    let get =
+        |b: &Workbook, sheet: usize, i: usize| b.slicer(sheet, &b.sheets[sheet].shapes[i]).unwrap();
+    let s = get(&book, 1, 0);
+    let items = book.slicer_items(&ctx, &s);
+    let names: Vec<&str> = items.iter().map(|e| &*e.text).collect();
+    assert_eq!(names, ["なし", "みかん", "りんご"]);
+    assert!(items.iter().all(|e| e.on && e.live));
+    book.slicer_choose(&ctx, &s, &[false, false, true], false)
+        .unwrap();
+    assert_eq!(
+        show(&book, &ctx),
+        ["行ラベル|合計 / 金額", "西|30", "東|120", "総計|150"]
+    );
+    // 2025 年だけ
+    let t = get(&book, 1, 1);
+    let time = t.time.unwrap();
+    assert_eq!((time.from, time.to), (45292.0, 46023.0));
+    book.timeline_choose(&ctx, &t, Some((45658.0, 46022.0)), false)
+        .unwrap();
+    assert_eq!(show(&book, &ctx)[3], "総計|50");
+    let items = book.slicer_items(&ctx, &get(&book, 1, 0));
+    assert_eq!(items[2].text, "みかん");
+    assert!(!items[2].live && !items[2].on);
+    // テーブルの行を隠す
+    let s = get(&book, 0, 0);
+    let items = book.slicer_items(&ctx, &s);
+    let on: Vec<bool> = items.iter().map(|e| e.text == "南").collect();
+    book.slicer_choose(&ctx, &s, &on, false).unwrap();
+    assert!(book.sheets[0].row_hidden(1) && !book.sheets[0].row_hidden(6));
+    if let Ok(out) = std::env::var("YY_PIVOT_OUT") {
+        let out = out.replace(".xlsx", "_s.xlsx");
+        xlsx::save(&ctx, &book, 0, std::path::Path::new(&out), &mut |_, _| true).unwrap();
+    }
+    // 図を写すと別の名前になり、もとを消すと消える
+    let copy = book.sheets[1].shapes[0].clone();
+    std::sync::Arc::make_mut(&mut book.sheets[1].shapes).push(copy);
+    book.tidy_slicers();
+    assert_eq!(get(&book, 1, 2).name, "商品 2");
+    remove(&mut book, &ctx, 1, k).unwrap();
+    book.tidy_slicers();
+    assert!(book.sheets[1].shapes.is_empty() && book.sheets[1].extra.exts.is_empty());
+    assert_eq!(book.exts.len(), 1);
+}

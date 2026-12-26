@@ -603,15 +603,54 @@ fn place(x: f32, y: f32) -> Matrix {
     }
 }
 
-type Box4 = (f32, f32, f32, f32);
+pub(crate) type Box4 = (f32, f32, f32, f32);
 
-struct Draw {
-    out: Vec<Item>,
+pub(crate) struct Draw {
+    pub(crate) out: Vec<Item>,
     zoom: f32,
 }
 
 impl Draw {
-    fn poly(&mut self, points: Vec<(f32, f32)>, color: u32) {
+    pub(crate) fn new(zoom: f32) -> Draw {
+        Draw {
+            out: Vec::new(),
+            zoom,
+        }
+    }
+
+    /// 1 行の文字（大きさ・色・太字）。`align` は 0: 左、1: 中央、2: 右。
+    pub(crate) fn text(
+        &mut self,
+        t: &str,
+        b: Box4,
+        (size, color, bold): (f32, u32, bool),
+        align: u8,
+    ) {
+        if t.is_empty() {
+            return;
+        }
+        let run = Run {
+            text: t.to_owned(),
+            size,
+            color,
+            bold,
+            font: "Yu Gothic UI".into(),
+            ..Run::default()
+        };
+        let body = Body {
+            paras: vec![Para {
+                align,
+                runs: vec![run],
+            }],
+            anchor: 1,
+            inset: (2.0, 0.0, 1.0, 0.0),
+            wrap: false,
+            ..Body::default()
+        };
+        self.body(Some(body), b, 1);
+    }
+
+    pub(crate) fn poly(&mut self, points: Vec<(f32, f32)>, color: u32) {
         self.out.push(Item::Fill {
             paths: vec![points],
             color,
@@ -619,16 +658,16 @@ impl Draw {
         });
     }
 
-    fn fill(&mut self, (l, t, r, b): Box4, color: u32) {
+    pub(crate) fn fill(&mut self, (l, t, r, b): Box4, color: u32) {
         self.poly(vec![(l, t), (r, t), (r, b), (l, b)], color);
     }
 
-    fn panel(&mut self, b: Box4, back: u32, edge: u32) {
+    pub(crate) fn panel(&mut self, b: Box4, back: u32, edge: u32) {
         self.fill(b, edge);
         self.fill((b.0 + 1.0, b.1 + 1.0, b.2 - 1.0, b.3 - 1.0), back);
     }
 
-    fn line(&mut self, points: Vec<(f32, f32)>, width: f32, color: u32) {
+    pub(crate) fn line(&mut self, points: Vec<(f32, f32)>, width: f32, color: u32) {
         self.out.push(Item::Line {
             points,
             closed: false,
@@ -648,7 +687,7 @@ impl Draw {
     }
 
     /// 矢印のボタン（0: 上、1: 右、2: 下、3: 左）。
-    fn arrow(&mut self, b: Box4, to: u8) {
+    pub(crate) fn arrow(&mut self, b: Box4, to: u8) {
         self.panel(b, 0xF0_F0F0, 0xB4_B4B4);
         let (x, y) = ((b.0 + b.2) / 2.0, (b.1 + b.3) / 2.0);
         let s = (b.2 - b.0).min(b.3 - b.1).min(14.0 * self.zoom) * 0.25;

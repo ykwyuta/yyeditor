@@ -3,6 +3,7 @@
 mod calc;
 pub mod data;
 pub mod look;
+pub mod pick;
 pub mod table;
 
 use std::io;
@@ -515,7 +516,7 @@ fn write(
 }
 
 /// 同じデータを使うピボットテーブル（シート・番号）。
-fn users(book: &Workbook, id: u32) -> Vec<(usize, usize)> {
+pub(crate) fn users(book: &Workbook, id: u32) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     for (i, s) in book.sheets.iter().enumerate() {
         let all = s.extra.pivots.iter().enumerate();
@@ -579,6 +580,8 @@ fn commit(
         let id = book.caches[k].id;
         Arc::make_mut(&mut book.caches)[k] = d.cache(id);
     }
+    let id = book.caches[k].id;
+    book.sync_slicers(id, d);
     Ok(())
 }
 
@@ -644,6 +647,7 @@ pub fn edit(
         let id = book.caches[at].id;
         Arc::make_mut(&mut book.caches)[at] = d.cache(id);
     }
+    book.sync_slicers(old.cache, &d);
     Ok(())
 }
 
@@ -697,6 +701,99 @@ pub fn set_source(
     refresh(book, ctx, id, force)
 }
 
+/// もとの範囲の書き方（`ref`・`sheet`）を変える。
+fn map_places(book: &mut Workbook, f: &dyn Fn(&str, Rect) -> Option<(String, Rect)>) {
+    let mut new = Vec::new();
+    for (k, c) in book.caches.iter().enumerate() {
+        // 大きいデータの定義を読まずに済むよう、範囲で指すものだけを見る
+        let Some(i) = c.def.xml.find("<worksheetSource ") else {
+            continue;
+        };
+        let Some(n) = c.def.xml[i..].find('>') else {
+            continue;
+        };
+        let end = i + n + 1;
+        let old = &c.def.xml[i..end];
+        let closed = old.ends_with("/>");
+        let text = if closed {
+            old.to_owned()
+        } else {
+            format!("{}/>", &old[..old.len() - 1])
+        };
+        let Ok(mut e) = Elem::parse(text.as_bytes()) else {
+            continue;
+        };
+        let (sheet, area) = (e.str("sheet"), e.str("ref"));
+        let Some(r) = crate::xlsx::cond::range(&area) else {
+            continue;
+        };
+        if let Some((s, r)) = f(&sheet, r)
+            && let Some(r) = crate::xlsx::cond::range_name(&r)
+        {
+            e.set("sheet", &s);
+            e.set("ref", &r);
+            let mut t = e.text();
+            if !closed {
+                t.truncate(t.len() - 2);
+                t.push('>');
+            }
+            let xml = &c.def.xml;
+            new.push((k, format!("{}{t}{}", &xml[..i], &xml[end..])));
+        }
+    }
+    if !new.is_empty() {
+        let list = Arc::make_mut(&mut book.caches);
+        for (k, xml) in new {
+            list[k].def.xml = xml.into();
+        }
+    }
+}
+
+pub(crate) fn sheet_renamed(book: &mut Workbook, old: &str, new: &str) {
+    map_places(book, &|s, r| {
+        yy_formula::eq_text(s, old).then(|| (new.to_owned(), r))
+    });
+}
+
+/// 行・列の挿入と削除で、もとの範囲を動かす。
+pub(crate) fn cells_moved(book: &mut Workbook, sheet: usize, edit: yy_formula::Edit) {
+    if book.caches.is_empty() {
+        return;
+    }
+    let name = book.sheets[sheet].name.clone();
+    map_places(book, &|s, r| {
+        let to = yy_formula::eq_text(s, &name)
+            .then(|| r.shifted(edit))
+            .flatten()?;
+        Some((s.to_owned(), to))
+    });
+}
+
+impl crate::Sheet {
+    /// 行・列の挿入・削除が、ピボットテーブルを途中で切るか。
+    pub(crate) fn pivot_cut(&self, edit: yy_formula::Edit) -> bool {
+        use yy_formula::Edit;
+        self.extra.pivots.iter().any(|p| {
+            let w = p.whole();
+            let (a, b) = match edit {
+                Edit::InsertRows(..) | Edit::DeleteRows(..) => (w.top, w.bottom),
+                _ => (u64::from(w.left), u64::from(w.right)),
+            };
+            match edit {
+                Edit::InsertRows(at, _) => at > a && at <= b,
+                Edit::InsertCols(at, _) => u64::from(at) > a && u64::from(at) <= b,
+                Edit::DeleteRows(at, n) => cut(at, at + n - 1, a, b),
+                Edit::DeleteCols(at, n) => cut(at.into(), u64::from(at) + u64::from(n) - 1, a, b),
+            }
+        })
+    }
+}
+
+/// 消す `x..=y` が `a..=b` に、全部でなく掛かるか。
+fn cut(x: u64, y: u64, a: u64, b: u64) -> bool {
+    x <= b && y >= a && !(x <= a && y >= b)
+}
+
 /// ピボットテーブルを作る（列はまだ置かない）。シートの中の番号を返す。
 pub fn create(
     book: &mut Workbook,
@@ -730,6 +827,24 @@ pub fn create(
     let k = book.sheets[sheet].extra.pivots.len();
     write(book, ctx, sheet, k, None, &mut t, &d, false)?;
     Ok(k)
+}
+
+/// 項目の絞り込みで残す行。
+pub(crate) fn kept(t: &Table, d: &Data) -> io::Result<Vec<bool>> {
+    Ok(calc::kept(t, d)?.0)
+}
+
+/// スライサーが指す番号（なければ付ける）。
+pub(crate) fn ensure_wide_id(book: &mut Workbook, id: u32) -> io::Result<u32> {
+    let k = cache_at(book, id)?;
+    let mut d = Data::read(&book.caches[k], book.date_system, true)?;
+    if let Some(w) = d.wide_id() {
+        return Ok(w);
+    }
+    let w = new_wide_id(book);
+    d.set_wide_id(w);
+    Arc::make_mut(&mut book.caches)[k] = d.cache(id);
+    Ok(w)
 }
 
 /// ほかと重ならない番号（スライサーが指す）。

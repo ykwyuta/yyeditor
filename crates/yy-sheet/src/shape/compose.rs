@@ -81,7 +81,7 @@ pub fn picture(ext: &str, bytes: Vec<u8>, size: (f64, f64), look: &Look) -> Obje
     }
 }
 
-fn object(name: &str, xml: String, links: Vec<Link>, look: &Look) -> Object {
+pub(crate) fn object(name: &str, xml: String, links: Vec<Link>, look: &Look) -> Object {
     Object {
         name: name.into(),
         from: Corner::default(),

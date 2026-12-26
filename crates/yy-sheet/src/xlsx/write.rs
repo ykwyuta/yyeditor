@@ -59,6 +59,12 @@ pub fn save(
     progress: Progress<'_>,
 ) -> io::Result<Report> {
     let tmp = path.with_extension("yysheet-xlsx.tmp");
+    let tidy = {
+        let mut b = book.clone();
+        b.tidy_slicers();
+        b
+    };
+    let book = &tidy;
     let r = save_to(ctx, book, active, &tmp, progress)
         .and_then(|r| std::fs::rename(&tmp, path).map(|()| r));
     if r.is_err() {
@@ -1198,6 +1204,14 @@ impl Saver<'_> {
                     );
                 }
             }
+        }
+        // スライサーのもとの一覧には、同じ名前の定義が要る（ないと Excel が開けない）
+        for n in self.book.slicer_caches() {
+            let _ = write!(
+                names,
+                "<definedName name=\"{}\">#N/A</definedName>",
+                esc(&n)
+            );
         }
         self.lost.add_n("定義された名前の一部", lost);
         if !names.is_empty() {

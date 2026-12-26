@@ -1287,6 +1287,11 @@ impl Workbook {
         sheet: usize,
         edit: yy_formula::Edit,
     ) -> io::Result<()> {
+        if self.sheets[sheet].pivot_cut(edit) {
+            return Err(io::Error::other(
+                "ピボットテーブルの途中には、行・列を入れたり消したりできません",
+            ));
+        }
         if let yy_formula::Edit::DeleteRows(at, n) = edit {
             // テーブルのデータの行をすべて消すときは、Excel と同じく空の行を 1 行残す
             let kept = self.sheets[sheet].emptied_tables(at, n);
@@ -1326,6 +1331,7 @@ impl Workbook {
             yy_formula::Edit::DeleteCols(at, n) => s.delete_cols(at, n),
         }
         crate::formula::adjust_refs(self, sheet, edit);
+        crate::pivot::cells_moved(self, sheet, edit);
         Ok(())
     }
 }
