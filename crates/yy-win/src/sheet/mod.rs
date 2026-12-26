@@ -27,14 +27,18 @@ mod frame;
 mod look;
 mod multiui;
 mod nav;
+mod pageui;
 mod paint;
 mod palette;
 mod picui;
+mod previewui;
+mod printui;
 mod remotefile;
 mod richui;
 mod ruleui;
 mod shapeui;
 mod sheetui;
+mod sparkui;
 mod styleui;
 mod tableui;
 mod tabsui;
@@ -322,6 +326,8 @@ struct App {
     last_fill: Option<fillhandle::LastFill>,
     /// グラフの選択・表示
     charts: chartui::Charts,
+    /// 印刷・プレビュー
+    pages: printui::State,
     /// 最後に使った固定長ファイルの設定（ダイアログの文字コード・区切りの初期値）
     fixed_last: Option<yy_sheet::fixed::FixedSpec>,
     /// シート → 取り込んだ固定長ファイル（固定長のまま上書きする先。レイアウトはシートごと）
@@ -519,6 +525,10 @@ fn create_menu() -> Result<HMENU> {
         );
         add(file, ID_EXPORT_FIXED, "固定長ファイルに書き出し(&L)...");
         sep(file);
+        for (id, t) in pageui::FILE_MENU {
+            add(file, id, t);
+        }
+        sep(file);
         add(file, ID_EXIT, "終了(&X)");
         let edit = CreatePopupMenu()?;
         add(edit, ID_UNDO, "元に戻す(&U)\tCtrl+Z");
@@ -567,6 +577,20 @@ fn create_menu() -> Result<HMENU> {
         add(insert, picui::ID_PICTURE, "画像(&I)...");
         add(insert, picui::ID_GROUP, "図をグループ化(&B)");
         add(insert, picui::ID_UNGROUP, "図のグループ解除(&N)");
+        let spark = CreatePopupMenu()?;
+        for (id, t) in sparkui::MENU {
+            if id == 0 {
+                sep(spark);
+            } else {
+                add(spark, id, t);
+            }
+        }
+        AppendMenuW(
+            insert,
+            MF_POPUP,
+            spark.0 as usize,
+            &HSTRING::from("スパークライン(&V)"),
+        )?;
         sep(insert);
         for (id, t) in cellui::INSERT_MENU {
             if id == 0 {
@@ -590,6 +614,20 @@ fn create_menu() -> Result<HMENU> {
             MF_POPUP,
             sheetui::freeze_menu()?.0 as usize,
             &HSTRING::from("ウィンドウ枠の固定(&F)"),
+        )?;
+        let page = CreatePopupMenu()?;
+        for (id, t) in pageui::MENU {
+            if id == 0 {
+                sep(page);
+            } else {
+                add(page, id, t);
+            }
+        }
+        AppendMenuW(
+            view,
+            MF_POPUP,
+            page.0 as usize,
+            &HSTRING::from("ページ設定・改ページ(&P)"),
         )?;
         let fmt = CreatePopupMenu()?;
         add(fmt, ID_FORMAT_CELLS, "セルの書式設定(&E)...\tCtrl+1");
@@ -793,7 +831,7 @@ fn create(ssh: Option<yy_remote::ConnectorFactory>) -> Result<HWND> {
         if RegisterClassExW(&assist_class) == 0 {
             return Err(windows::core::Error::from_thread());
         }
-        if !sheetui::register(instance, arrow) {
+        if !sheetui::register(instance, arrow) || !previewui::register(instance, arrow) {
             return Err(windows::core::Error::from_thread());
         }
         let (config, config_error) = Config::load();
@@ -992,6 +1030,7 @@ fn create(ssh: Option<yy_remote::ConnectorFactory>) -> Result<HWND> {
             home: None,
             last_fill: None,
             charts: Default::default(),
+            pages: Default::default(),
             fixed_last: None,
             fixed_paths: Default::default(),
             sidebar,
@@ -1410,6 +1449,9 @@ impl App {
 
     /// 固定した枠の行・列の数。
     fn frozen(&self) -> (u64, u32) {
+        if self.pages.on {
+            return (0, 0);
+        }
         let f = self.sheet().frozen;
         (u64::from(f.0), f.1)
     }
@@ -1555,6 +1597,7 @@ impl App {
             .collect();
         let font = self.sheet_font().map(|f| (f.0.to_owned(), f.1));
         let tips = self.tips();
+        let breaks = self.break_marks();
         let scene = Scene {
             col_types: &col_types,
             row_labels: &row_labels,
@@ -1590,6 +1633,8 @@ impl App {
             split: self.split,
             pick: self.pick_button(),
             tips: &tips,
+            breaks: &breaks,
+            pen: 0.0,
         };
         let (w, h) = self.size_px;
         for h in self.outline {
@@ -1622,6 +1667,7 @@ impl App {
         unsafe {
             let _ = InvalidateRect(Some(self.grid), None, false);
         }
+        self.pages.preview.touch();
         self.bar_later();
     }
 
@@ -3878,6 +3924,8 @@ fn command(id: u16) {
         || tabsui::command(id)
         || sheetui::command(id)
         || cellui::command(id)
+        || sparkui::command(id)
+        || pageui::command(id)
         || tableui::command(id)
         || styleui::command(id)
         || ruleui::command(id)
@@ -4204,6 +4252,9 @@ fn key_hook(msg: &MSG) -> bool {
         command(ID_HELP);
         return true;
     }
+    if let Some(used) = previewui::key(msg) {
+        return used;
+    }
     let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
     let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
     // 式の入力（候補の一覧・F4・矢印での参照）
@@ -4339,6 +4390,7 @@ fn key_hook(msg: &MSG) -> bool {
             VK_F3 if shift => tableui::ID_NAMES_FROM,
             VK_F3 => tableui::ID_NAMES,
             VK_F2 if grid && shift && !ctrl => cellui::ID_NOTE,
+            VK_F2 if ctrl && !shift => pageui::ID_PREVIEW,
             VK_F5 if !ctrl && !shift => ID_GOTO,
             VK_F11 if shift && !ctrl => ID_ADD_SHEET,
             VK_F12 if !ctrl && !shift => ID_SAVE_AS,
@@ -4402,6 +4454,7 @@ fn shortcut(msg: &MSG, vk: VIRTUAL_KEY, shift: bool) -> bool {
         (VK_N, false) => ID_NEW,
         (VK_O, false) => ID_OPEN,
         (VK_S, false) => ID_SAVE,
+        (VK_P, false) => pageui::ID_PRINT,
         (VK_S, true) => ID_SAVE_AS,
         (VK_Z, false) => ID_UNDO,
         (VK_Y, false) => ID_REDO,

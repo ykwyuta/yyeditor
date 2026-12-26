@@ -8,7 +8,7 @@ use windows::core::{HSTRING, Interface, Result, w};
 use windows_numerics::{Matrix3x2, Vector2};
 use yy_sheet::style::{Gradient, HAlign, LineStyle, NO_COLOR, Pattern, Script, Underline, VAlign};
 
-use super::{BG, Cell, FG, GRID, GridPainter, Scene, TABLE_HEAD_BG, rect, rgb_f};
+use super::{BG, Cell, FG, GRID, GridPainter, PLAIN, Scene, TABLE_HEAD_BG, rect, rgb_f};
 
 /// 上付き・下付きの文字の大きさと、文字の大きさに対するずらす量。
 const SCRIPT_SIZE: f32 = 0.66;
@@ -17,14 +17,8 @@ const SUB_DOWN: f32 = 0.1;
 /// 折り返さないときの幅。
 const WIDE: f32 = 1.0e5;
 
-const PLAIN: Matrix3x2 = Matrix3x2 {
-    M11: 1.0,
-    M12: 0.0,
-    M21: 0.0,
-    M22: 1.0,
-    M31: 0.0,
-    M32: 0.0,
-};
+/// 印刷した格子の線の色。
+const PRINT_GRID: (u8, u8, u8) = (128, 128, 128);
 
 /// 左・上・幅・高さ（DIP）。
 type Place = (f32, f32, f32, f32);
@@ -267,7 +261,11 @@ impl GridPainter {
 
     /// 画面の 1 点の長さ（DIP）。Excel の格子の線と罫線は、拡大していても 1〜3 点で描く。
     fn unit(&self, s: &Scene) -> f32 {
-        if s.excel { 96.0 / self.dpi } else { 1.0 }
+        match s.excel {
+            _ if s.pen > 0.0 => s.pen,
+            true => 96.0 / self.dpi,
+            false => 1.0,
+        }
     }
 
     /// セルの文字の 1 行の、基準線の上と下の高さ（DIP）と、下に揃えるときに空ける分。
@@ -829,14 +827,17 @@ impl GridPainter {
             rt.PushAxisAlignedClip(&l.clip, D2D1_ANTIALIAS_MODE_ALIASED);
             if let Some((a, cx, cy)) = l.turn {
                 let (sin, cos) = a.sin_cos();
-                rt.SetTransform(&Matrix3x2 {
-                    M11: cos,
-                    M12: sin,
-                    M21: -sin,
-                    M22: cos,
-                    M31: cx - cx * cos + cy * sin,
-                    M32: cy - cx * sin - cy * cos,
-                });
+                self.turn(
+                    rt,
+                    Matrix3x2 {
+                        M11: cos,
+                        M12: sin,
+                        M21: -sin,
+                        M22: cos,
+                        M31: cx - cx * cos + cy * sin,
+                        M32: cy - cx * sin - cy * cos,
+                    },
+                );
             }
             brush.SetColor(&rgb_f(l.color));
             let at = |dy: f32| Vector2 {
@@ -859,7 +860,7 @@ impl GridPainter {
             for (r, u) in &l.lines {
                 self.under(rt, brush, l, *r, *u);
             }
-            rt.SetTransform(&PLAIN);
+            self.turn(rt, PLAIN);
             rt.PopAxisAlignedClip();
         }
         Ok(())
@@ -1159,6 +1160,15 @@ impl GridPainter {
         (x, y, w, h): Place,
     ) {
         let k = self.size_pt / 11.0;
+        if let Some(sp) = &c.spark {
+            unsafe {
+                rt.PushAxisAlignedClip(&rect(x, y, x + w, y + h), D2D1_ANTIALIAS_MODE_ALIASED)
+            };
+            for p in sp.shapes(w, h, k, k * 96.0 / 72.0) {
+                self.shape(rt, brush, (x, y), &p);
+            }
+            unsafe { rt.PopAxisAlignedClip() };
+        }
         if let Some(b) = &c.bar {
             // 格子の線から 1 点ずつ離す
             let u = self.unit(s);
@@ -1364,13 +1374,14 @@ impl GridPainter {
             }
         }
         // 格子の線（続く分をまとめて引く）
+        let line = if s.pen > 0.0 { PRINT_GRID } else { GRID };
         if !s.no_grid && nr > 0 && nc > 0 {
             for ci in 0..nc {
                 let (x, _, w, _) = place(0, ci);
                 let x = x + w;
                 let runs = (0..nr).map(|ri| (gone[ri * nc + ci][0], place(ri, ci)));
                 segments(runs.map(|(g, (_, y, _, h))| (g, y, y + h)), |a, b| {
-                    self.fill(rt, brush, rect(x - u, a, x, b), GRID)
+                    self.fill(rt, brush, rect(x - u, a, x, b), line)
                 });
             }
             for ri in 0..nr {
@@ -1378,7 +1389,7 @@ impl GridPainter {
                 let y = y + h;
                 let runs = (0..nc).map(|ci| (gone[ri * nc + ci][1], place(ri, ci)));
                 segments(runs.map(|(g, (x, _, w, _))| (g, x, x + w)), |a, b| {
-                    self.fill(rt, brush, rect(a, y - u, b, y), GRID)
+                    self.fill(rt, brush, rect(a, y - u, b, y), line)
                 });
             }
         }
@@ -1397,9 +1408,7 @@ impl GridPainter {
         tint();
         for ri in 0..nr {
             for ci in 0..nc {
-                if let Some(c) =
-                    cell(ri, ci).filter(|c| (c.bar.is_some() || c.icon.is_some()) && !c.covered)
-                {
+                if let Some(c) = cell(ri, ci).filter(|c| c.marked() && !c.covered) {
                     self.marks_of(rt, brush, s, c, place(ri, ci));
                 }
             }

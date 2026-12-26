@@ -963,6 +963,7 @@ impl App {
             (ID_RIGHT, align == HAlign::Right),
             (ID_MERGE_CENTER, merged),
             (ID_GRIDLINES, !s.no_grid),
+            (super::pageui::ID_BREAK_SHOW, self.pages.show_breaks),
         ];
         let kinds = self.shape_kinds();
         let n = self.doc.book.sheets.len();

@@ -5,6 +5,7 @@
 
 mod cells;
 mod objects;
+mod print;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -15,9 +16,10 @@ use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::core::{HSTRING, Result, w};
-use windows_numerics::Vector2;
+use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::util::Context;
+pub use print::{Band, Heads, PageArt, PrintJob};
 use yy_sheet::chart::layout::{Anchor, Shape};
 use yy_sheet::cond::{BarOut, Icon};
 use yy_sheet::shape::layout::Item;
@@ -28,6 +30,14 @@ use yy_sheet::style::{Diagonal, Pattern, Script, Style, Underline, VAlign};
 const D2DERR_RECREATE_TARGET: windows::core::HRESULT =
     windows::core::HRESULT(0x8899000C_u32 as i32);
 
+const PLAIN: Matrix3x2 = Matrix3x2 {
+    M11: 1.0,
+    M12: 0.0,
+    M21: 0.0,
+    M22: 1.0,
+    M31: 0.0,
+    M32: 0.0,
+};
 const BG: (u8, u8, u8) = (255, 255, 255);
 const FG: (u8, u8, u8) = (0, 0, 0);
 const GRID: (u8, u8, u8) = (218, 220, 224);
@@ -46,6 +56,8 @@ const VIEW_ROW_FG: (u8, u8, u8) = (0, 84, 166);
 const BUTTON_BG: (u8, u8, u8) = (252, 252, 252);
 /// 固定した枠の境目
 const FREEZE: (u8, u8, u8) = (128, 128, 128);
+/// 改ページの線
+const BREAK: (u8, u8, u8) = (47, 84, 150);
 const CHART_EDGE: (u8, u8, u8) = (191, 191, 191);
 const BUTTON_ON_BG: (u8, u8, u8) = (0, 84, 166);
 
@@ -103,6 +115,8 @@ pub struct Cell {
     pub stretch: Option<(usize, char)>,
     pub bar: Option<BarOut>,
     pub icon: Option<Icon>,
+    /// スパークライン
+    pub spark: Option<Arc<yy_sheet::spark::Spark>>,
     /// メモ（`Some(true)` はコメント）の印
     pub note: Option<bool>,
     /// オートフィルターのボタン
@@ -110,6 +124,11 @@ pub struct Cell {
 }
 
 impl Cell {
+    /// 文字の下に描くもの（データバー・アイコン・スパークライン）があるか。
+    fn marked(&self) -> bool {
+        self.bar.is_some() || self.icon.is_some() || self.spark.is_some()
+    }
+
     /// 書式のないセル。左寄せの文字は、右の空のセルへはみ出す。
     pub fn plain(text: String, align: HAlign) -> Cell {
         Cell {
@@ -188,6 +207,10 @@ pub struct Scene<'a> {
     pub indent: f32,
     /// 格子の線を出さない
     pub no_grid: bool,
+    /// 罫線・格子の線の太さの単位（印刷用。0 なら画面の点に合わせる）
+    pub pen: f32,
+    /// 改ページの位置（行か・番号・手動か。この前で分かれる）
+    pub breaks: &'a [(bool, u64, bool)],
     /// 格子・見出しを描かず、図だけを出す（グラフだけのシート）
     pub only_pictures: bool,
     pub spans: &'a [Span],
@@ -325,6 +348,8 @@ pub struct GridPainter {
     /// 大きさを変えている途中（点の多いグラフを、縁の滑らかさより速さを優先して描く）
     pub rough: bool,
     target: Option<(ID2D1HwndRenderTarget, ID2D1SolidColorBrush)>,
+    /// 傾けて描いたあとに戻す、全体の座標の変換（印刷のページの位置と拡大・縮小）
+    base: std::cell::Cell<Matrix3x2>,
 }
 
 impl GridPainter {
@@ -359,6 +384,7 @@ impl GridPainter {
                 shots: Vec::new(),
                 rough: false,
                 target: None,
+                base: std::cell::Cell::new(PLAIN),
             };
             p.make_formats()?;
             let stroke = |dash: D2D1_DASH_STYLE| {
@@ -585,6 +611,55 @@ impl GridPainter {
         Ok(())
     }
 
+    /// 座標を変える（`base` に重ねる）。
+    fn turn(&self, rt: &ID2D1RenderTarget, m: Matrix3x2) {
+        let b = self.base.get();
+        let m = Matrix3x2 {
+            M11: m.M11 * b.M11 + m.M12 * b.M21,
+            M12: m.M11 * b.M12 + m.M12 * b.M22,
+            M21: m.M21 * b.M11 + m.M22 * b.M21,
+            M22: m.M21 * b.M12 + m.M22 * b.M22,
+            M31: m.M31 * b.M11 + m.M32 * b.M21 + b.M31,
+            M32: m.M31 * b.M12 + m.M32 * b.M22 + b.M32,
+        };
+        unsafe { rt.SetTransform(&m) };
+    }
+
+    /// 改ページの線（自動の改ページは点線）。
+    fn break_lines(
+        &self,
+        rt: &ID2D1RenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        s: &Scene,
+        area: D2D_RECT_F,
+    ) {
+        for &(row, at, manual) in s.breaks {
+            let pos = if row {
+                s.rows.iter().find(|r| r.0 == at).map(|r| r.1)
+            } else {
+                s.cols.iter().find(|c| u64::from(c.0) == at).map(|c| c.1)
+            };
+            let Some(p) = pos else { continue };
+            let (a, b) = if row {
+                let y = area.top + p - 0.5;
+                ((area.left, y), (area.right, y))
+            } else {
+                let x = area.left + p - 0.5;
+                ((x, area.top), (x, area.bottom))
+            };
+            unsafe {
+                brush.SetColor(&rgb_f(BREAK));
+                rt.DrawLine(
+                    Vector2 { X: a.0, Y: a.1 },
+                    Vector2 { X: b.0, Y: b.1 },
+                    brush,
+                    1.0,
+                    self.dash.as_ref().filter(|_| !manual),
+                );
+            }
+        }
+    }
+
     fn text(
         &self,
         rt: &ID2D1RenderTarget,
@@ -721,7 +796,7 @@ impl GridPainter {
         h: f32,
     ) {
         if s.only_pictures {
-            self.draw_charts(rt, brush, rect(0.0, 0.0, w, h));
+            self.draw_charts(rt, brush, &self.charts, rect(0.0, 0.0, w, h));
             return;
         }
         let hh = self.row_h;
@@ -941,7 +1016,8 @@ impl GridPainter {
                 rt.DrawRectangle(&r, brush, 2.0, None);
             }
         }
-        self.draw_charts(rt, brush, rect(hw, hh, w, h));
+        self.break_lines(rt, brush, s, rect(hw, hh, w, h));
+        self.draw_charts(rt, brush, &self.charts, rect(hw, hh, w, h));
         for t in s.tips {
             let _ = self.tip(rt, brush, t, (w, h));
         }
@@ -1166,8 +1242,14 @@ impl GridPainter {
     }
 
     /// 図を描く（見出しの上には出さない）。
-    fn draw_charts(&self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, area: D2D_RECT_F) {
-        for c in &self.charts {
+    fn draw_charts(
+        &self,
+        rt: &ID2D1RenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        charts: &[ChartBox],
+        area: D2D_RECT_F,
+    ) {
+        for c in charts {
             let (l, t, r, b) = c.at;
             let frame = rect(l, t, r, b);
             let own = c.clip.map_or(area, |(l, t, r, b)| rect(l, t, r, b));
@@ -1213,7 +1295,7 @@ impl GridPainter {
         }
         // 枠とつまみは、ほかの図に隠れないように一番上に
         unsafe { rt.PushAxisAlignedClip(&area, D2D1_ANTIALIAS_MODE_ALIASED) };
-        for c in &self.charts {
+        for c in charts {
             if let Some(m) = &c.marks {
                 let edge = matches!(c.content, Picture::Chart(_));
                 self.marks(rt, brush, m, if edge { 2.0 } else { 1.0 });

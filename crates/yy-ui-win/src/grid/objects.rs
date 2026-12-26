@@ -16,7 +16,7 @@ use windows_numerics::{Matrix3x2, Vector2};
 use yy_sheet::shape::layout::{Item, Matrix};
 use yy_sheet::shape::{Body, Dash, Media, Para};
 
-use super::{GridPainter, rect};
+use super::{GridPainter, PLAIN, rect};
 
 /// 画像を持つ大きさ（長い辺のピクセル）と、合計の上限。
 const MAX_SIDE: u32 = 2048;
@@ -272,15 +272,6 @@ fn matrix(m: &Matrix, (ox, oy): (f32, f32)) -> Matrix3x2 {
     }
 }
 
-const PLAIN: Matrix3x2 = Matrix3x2 {
-    M11: 1.0,
-    M12: 0.0,
-    M21: 0.0,
-    M22: 1.0,
-    M31: 0.0,
-    M32: 0.0,
-};
-
 impl GridPainter {
     /// 図形を描く（`at` は図の枠の左上。`zoom` は 1 ポイントの DIP）。
     pub(super) fn items(
@@ -374,7 +365,7 @@ impl GridPainter {
                     let (hw, hh) = (size.0 / 2.0, size.1 / 2.0);
                     let turn = matrix(m, at);
                     if clip.is_empty() {
-                        rt.SetTransform(&turn);
+                        self.turn(rt, turn);
                         rt.DrawBitmap(
                             b,
                             Some(&rect(-hw, -hh, hw, hh)),
@@ -382,7 +373,7 @@ impl GridPainter {
                             D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                             Some(&src),
                         );
-                        rt.SetTransform(&PLAIN);
+                        self.turn(rt, PLAIN);
                         return Ok(());
                     }
                     // 画像を形の中に塗る
@@ -412,9 +403,9 @@ impl GridPainter {
                     size,
                     matrix: m,
                 } => {
-                    rt.SetTransform(&matrix(m, at));
+                    self.turn(rt, matrix(m, at));
                     let r = self.body(rt, brush, body, *size, zoom);
-                    rt.SetTransform(&PLAIN);
+                    self.turn(rt, PLAIN);
                     r?;
                 }
             }
@@ -433,7 +424,7 @@ impl GridPainter {
     ) -> Result<()> {
         let (hw, hh) = (size.0 / 2.0, size.1 / 2.0);
         unsafe {
-            rt.SetTransform(&matrix(m, at));
+            self.turn(rt, matrix(m, at));
             brush.SetColor(&color(0xF3_F3F3, 1.0));
             rt.FillRectangle(&rect(-hw, -hh, hw, hh), brush);
             brush.SetColor(&color(0xA6_A6A6, 1.0));
@@ -442,7 +433,7 @@ impl GridPainter {
                 let (a, b) = (Vector2 { X: -hw, Y: y }, Vector2 { X: hw, Y: -y });
                 rt.DrawLine(a, b, brush, 1.0, None);
             }
-            rt.SetTransform(&PLAIN);
+            self.turn(rt, PLAIN);
         }
         Ok(())
     }

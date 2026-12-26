@@ -36,6 +36,7 @@ pub(super) struct Looks {
     tables: HashMap<String, Option<Arc<TableLook>>>,
     view: Option<(Stamp, View)>,
     busy: bool,
+    sparks: Option<(Stamp, usize, yy_sheet::spark::Cache)>,
 }
 
 /// 描くテーブル。
@@ -268,7 +269,8 @@ impl App {
         }
         let (missing, n) = view.missing(&area);
         if !missing.is_empty() {
-            if n <= READ_NOW {
+            // 印刷は、読み終わるまで待つ
+            if n <= READ_NOW || self.pages.on {
                 let list = view.read(&self.ctx, &missing);
                 view.put(list);
             } else if !self.looks.busy {
@@ -291,6 +293,23 @@ impl App {
             }
         }
         view.fill(&self.ctx, &area, cells.iter().copied());
+    }
+
+    /// 見えているスパークラインの値を読んでおく。
+    fn refresh_sparks(&mut self, cells: impl Iterator<Item = (u64, u32)>) {
+        if self.sheet().extra.sparks.is_empty() {
+            self.looks.sparks = None;
+            return;
+        }
+        let (stamp, sheet) = (self.doc.stamp(), self.sheet);
+        let mut cache = match self.looks.sparks.take() {
+            Some((s, i, c)) if s == stamp && i == sheet => c,
+            _ => yy_sheet::spark::Cache::new(&self.sheet().extra.sparks),
+        };
+        for at in cells {
+            cache.load(&self.doc.book, &self.ctx, sheet, at);
+        }
+        self.looks.sparks = Some((stamp, sheet, cache));
     }
 
     /// 条件付き書式の範囲を調べ終わった。
@@ -337,7 +356,14 @@ impl App {
     }
 
     /// 描くセルを作る。`width` は幅（DIP）、`tall` は高くした行か（Excel の寸法でないシートで折り返す）。
-    fn compose(&self, row: u64, col: u32, width: f32, tall: bool, tables: &Tables<'_>) -> Cell {
+    pub(super) fn compose(
+        &self,
+        row: u64,
+        col: u32,
+        width: f32,
+        tall: bool,
+        tables: &Tables<'_>,
+    ) -> Cell {
         let s = self.sheet();
         let sys = self.sys();
         let v = s
@@ -377,6 +403,9 @@ impl App {
             ..Cell::default()
         };
         let src = s.source_row(row);
+        if let Some((_, _, c)) = &self.looks.sparks {
+            cell.spark = c.get((src, col)).cloned();
+        }
         cell.note = s.extra.notes.get(&(src, col)).map(|n| !n.posts.is_empty());
         cell.drop = s
             .filter_button(src, col)
@@ -480,6 +509,16 @@ impl App {
         } else {
             self.looks.view = None;
         }
+        let at: Vec<(u64, u32)> = if self.sheet().extra.sparks.is_empty() {
+            Vec::new()
+        } else {
+            let s = self.sheet();
+            let own = rows.iter().map(|r| s.source_row(r.0));
+            own.flat_map(|r| cols.iter().map(move |c| (r, c.0)))
+                .chain(merges.iter().map(|m| (m.top, m.left)))
+                .collect()
+        };
+        self.refresh_sparks(at.into_iter());
         self.table_looks(&area);
         let tables = self.tables_in(&area);
         let tall = |h: f32| h > self.painter.row_h * 1.2;
@@ -607,13 +646,18 @@ impl App {
         (w / 3.0).round() * 3.0
     }
 
+    /// 文字の大きさを測る場面（インデントの幅も入れる）。
+    pub(super) fn fit_scene(&self) -> Scene<'_> {
+        Scene {
+            indent: self.indent_px(),
+            ..self.blank_scene()
+        }
+    }
+
     /// 行の中身が入る高さ（既定の何倍か）。
     pub(super) fn fit_lines(&self, row: u64) -> f32 {
         let cols = self.sheet().extent().1.min(512);
-        let scene = Scene {
-            indent: self.indent_px(),
-            ..self.blank_scene()
-        };
+        let scene = self.fit_scene();
         let mut high = 0.0f32;
         for col in 0..cols {
             if self.sheet().col_hidden(col) || self.merged(row, col).is_some() {
