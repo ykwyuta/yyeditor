@@ -129,6 +129,8 @@ pub struct Item {
     pub name: Option<Arc<str>>,
     /// もとのデータにもうない
     pub missing: bool,
+    /// 計算アイテム
+    pub made: bool,
 }
 
 /// 列の設定。
@@ -324,6 +326,16 @@ impl Field {
         }
     }
 
+    /// 計算フィールドの列（行・列・フィルターには置けない）。
+    pub(super) fn calculated(t: &Table) -> Field {
+        let mut f = Field::new(t);
+        f.subtotal = false;
+        for n in ["dragToRow", "dragToCol", "dragToPage"] {
+            f.elem.set(n, "0");
+        }
+        f
+    }
+
     fn read(e: &Elem) -> Field {
         let flag = |n: &str, d: bool| e.tag().flag(n).unwrap_or(d);
         let items = e.kid("items").map_or(&[][..], |i| &i.kids);
@@ -349,6 +361,7 @@ impl Field {
                         closed: i.tag().flag("sd") == Some(false),
                         name: opt(i.str("n")),
                         missing: i.on("m"),
+                        made: i.on("f"),
                     })
                 })
                 .collect(),
@@ -440,6 +453,7 @@ impl Field {
                     put(&mut e, "h", x.hidden, false);
                     put(&mut e, "sd", !x.closed, true);
                     put(&mut e, "m", x.missing, false);
+                    put(&mut e, "f", x.made, false);
                     e.set("x", &x.x.to_string());
                     e
                 })

@@ -2,6 +2,7 @@
 
 mod calc;
 pub mod data;
+pub mod formula;
 pub mod look;
 pub mod pick;
 pub mod table;
@@ -158,11 +159,19 @@ pub fn data(book: &Workbook, id: u32, rows: bool) -> io::Result<Data> {
 }
 
 impl Table {
+    /// 列の設定を、もとのデータの列の数に合わせる。
+    fn grow(&mut self, d: &Data) {
+        for c in d.cols.iter().skip(self.fields.len()) {
+            self.fields.push(match c.formula.is_some() {
+                true => table::Field::calculated(self),
+                false => table::Field::new(self),
+            });
+        }
+    }
+
     /// 項目の一覧を、もとのデータに合わせる。
     fn settle(&mut self, d: &mut Data) {
-        while self.fields.len() < d.cols.len() {
-            self.fields.push(table::Field::new(self));
-        }
+        self.grow(d);
         for f in 0..self.fields.len() {
             if self.fields[f].axis == Axis::None && self.fields[f].items.is_empty() {
                 continue;
@@ -176,7 +185,10 @@ impl Table {
                 .collect();
             // まとめた列の組は、決まった順のまま
             if d.cols[f].group.is_none() {
-                new.sort_by(|a, b| keys[*a as usize].cmp(&keys[*b as usize]));
+                new.sort_by(|a, b| {
+                    let made = d.is_made(f, *a).cmp(&d.is_made(f, *b));
+                    made.then_with(|| keys[*a as usize].cmp(&keys[*b as usize]))
+                });
             }
             // 1 つだけ選んでいる絞り込みでは、新しい項目は出さない
             let narrow = old.iter().any(|i| i.hidden)
@@ -192,7 +204,7 @@ impl Table {
                 .chain(new.into_iter().map(|x| {
                     let item = table::Item {
                         x,
-                        hidden: narrow,
+                        hidden: narrow && !d.is_made(f, x),
                         ..table::Item::default()
                     };
                     (usize::MAX, item)
@@ -204,6 +216,12 @@ impl Table {
                     false => keys[a.x as usize].cmp(&keys[b.x as usize]),
                 };
                 items.sort_by(|a, b| {
+                    // 計算アイテムは、いつも後ろ
+                    let made = |i: &table::Item| d.is_made(f, i.x);
+                    let by_made = made(&a.1).cmp(&made(&b.1));
+                    if by_made.is_ne() {
+                        return by_made;
+                    }
                     let o = sorted(&a.1, &b.1);
                     // 集計の順に並べるときも、項目の一覧は昇順にしておく
                     if desc && self.fields[f].sort_by.is_none() {
@@ -240,6 +258,10 @@ impl Table {
                 for i in &mut items {
                     i.1.missing = !group && !used[i.1.x as usize];
                 }
+            }
+            for i in &mut items {
+                i.1.made = d.is_made(f, i.1.x);
+                i.1.missing &= !i.1.made;
             }
             self.fields[f].items = items.into_iter().map(|i| i.1).collect();
         }
@@ -620,9 +642,7 @@ pub fn edit(
             o.1.remap(&m, d.cols.len());
         }
     }
-    while t.fields.len() < d.cols.len() {
-        t.fields.push(table::Field::new(&t));
-    }
+    t.grow(&d);
     f(&mut t, &mut d)?;
     let moved = d.moved.take();
     if let Some(m) = &moved {
@@ -630,10 +650,21 @@ pub fn edit(
     }
     t.tidy();
     t.settle(&mut d);
+    let blend = |t: &Table| {
+        use Func::{Average, StdDev, StdDevP, Var, VarP};
+        let mut placed = t.rows.iter().chain(&t.cols);
+        placed.any(|f| d.made.iter().any(|m| m.field as i32 == *f))
+            && (t.values.iter()).any(|v| matches!(v.func, Average | StdDev | StdDevP | Var | VarP))
+    };
+    if blend(&t) {
+        return err(
+            "計算アイテムのある列を置いているときは、平均・標準偏差・分散では集計できません",
+        );
+    }
     let n = d.cols.len();
     write(book, ctx, (sheet, k), Some(&old), &mut t, &d, force)?;
     // ほかのピボットテーブルは、列の数が変わったときだけ書き直す
-    others.retain(|o| moved.is_some() || o.1.fields.len() != n);
+    others.retain(|o| d.recalc || moved.is_some() || o.1.fields.len() != n);
     for (at, old) in others {
         let mut t = old.clone();
         if let Some(m) = &moved {
@@ -919,13 +950,108 @@ pub fn value_name(t: &Table, d: &Data, f: usize, func: Func) -> Arc<str> {
         .into()
 }
 
+/// 計算フィールドの名前・計算アイテムの名前として使えるか。
+fn new_name(n: &str, mut used: impl Iterator<Item = String>) -> io::Result<&str> {
+    let n = n.trim();
+    if n.is_empty() {
+        return err("名前を入れてください");
+    }
+    if n.chars().count() > 255 || n.contains(['[', ']']) {
+        return err("その名前は使えません（[ ] を除く 255 文字まで）");
+    }
+    if used.any(|u| yy_formula::eq_text(&u, n)) {
+        return err(&format!("「{n}」は、もう使われています"));
+    }
+    Ok(n)
+}
+
+/// 計算フィールドを作る・式を変える（`own` は変える列）。作ったものは集計に足す。
+pub fn set_calc_field(
+    t: &mut Table,
+    d: &mut Data,
+    own: Option<usize>,
+    name: &str,
+    text: &str,
+) -> io::Result<()> {
+    if own.is_none() {
+        let cols = d.cols.iter().map(|c| c.name.to_string());
+        new_name(
+            name,
+            cols.chain(t.values.iter().map(|v| v.name.to_string())),
+        )?;
+    }
+    let file = formula::check_field(d, own, text)?;
+    let f = d.set_formula(own, name.trim(), &file);
+    if own.is_none() {
+        t.grow(d);
+        add_value(t, d, f, Some(Func::Sum));
+    }
+    Ok(())
+}
+
+/// 計算フィールドを消す。
+pub fn drop_calc_field(d: &mut Data, f: usize) -> io::Result<()> {
+    if let Some(u) = formula::field_user(d, f) {
+        return err(&format!("「{u}」の式で使っているため、消せません"));
+    }
+    d.drop_formula(f);
+    Ok(())
+}
+
+/// 計算アイテムを作る・式を変える（`own` は変える項目の番号）。
+pub fn set_calc_item(
+    t: &mut Table,
+    d: &mut Data,
+    f: usize,
+    own: Option<u32>,
+    name: &str,
+    text: &str,
+) -> io::Result<()> {
+    let c = &d.cols[f];
+    if d.cols.iter().any(|c| c.group.is_some()) {
+        // Excel は、1 つのデータでグループと計算アイテムをいっしょに使えない
+        return err(
+            "グループにした列があるデータには、計算アイテムを作れません（同じデータのほかのピボットテーブルのグループも含みます）。先にグループを解除してください",
+        );
+    }
+    let name = match own {
+        Some(x) => (c.keys().get(x as usize))
+            .map_or_else(String::new, |k| k.value().general_text().to_string()),
+        None => {
+            let live = t.fields[f].items.iter().filter(|i| !i.missing);
+            let used = live.filter_map(|i| {
+                Some(
+                    c.keys()
+                        .get(i.x as usize)?
+                        .value()
+                        .general_text()
+                        .to_string(),
+                )
+            });
+            new_name(name, used)?.to_owned()
+        }
+    };
+    let file = formula::check_item(t, d, f, own, text)?;
+    d.set_made(f, &name, &file);
+    Ok(())
+}
+
+/// 計算アイテムを消す。
+pub fn drop_calc_item(d: &mut Data, f: usize, x: u32) {
+    d.drop_made(f, x);
+}
+
 /// 集計を足す（数だけの列は合計、それ以外は個数）。
 pub fn add_value(t: &mut Table, d: &Data, f: usize, func: Option<Func>) {
     let c = &d.cols[f];
     let func = func.unwrap_or_else(|| {
         let numbers =
             c.group.is_none() && (0..d.rows).all(|r| matches!(c.key(r), Key::Num(_))) && d.rows > 0;
-        if numbers { Func::Sum } else { Func::Count }
+        if numbers || c.formula.is_some() {
+            Func::Sum
+        } else {
+            Func::Count
+        }
     });
     let name = value_name(t, d, f, func);
     t.values.push(table::Value::new(name, f, func));
@@ -973,6 +1099,11 @@ pub fn group(t: &mut Table, d: &mut Data, f: usize, by: &[By], step: f64) -> io:
     if by.is_empty() {
         return err("まとめ方を選んでください");
     }
+    if !d.made.is_empty() {
+        return err(
+            "計算アイテムのあるデータは、グループにできません。先に計算アイテムを消してください",
+        );
+    }
     // 細かい順に、始めの単位は列そのものに、残りは新しい列にする
     d.set_group(base, Some(make(by[0])));
     t.fields[base].items.clear();
@@ -997,9 +1128,7 @@ pub fn group(t: &mut Table, d: &mut Data, f: usize, by: &[By], step: f64) -> io:
             false => name,
         };
         let new = d.add_group(&name, make(*b)) as i32;
-        while t.fields.len() < d.cols.len() {
-            t.fields.push(table::Field::new(t));
-        }
+        t.grow(d);
         if let (Some(a), Some(at)) = (axis, at) {
             let list = if a == 0 { &mut t.rows } else { &mut t.cols };
             // 粗い単位ほど外側

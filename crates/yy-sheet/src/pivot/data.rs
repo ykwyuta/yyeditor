@@ -205,6 +205,8 @@ pub struct Data {
     pub cols: Vec<Col>,
     pub rows: usize,
     pub sys: DateSystem,
+    /// 計算アイテム
+    pub made: Vec<Made>,
     root: Elem,
     /// 行ごとの値をまだ読んでいない
     pub empty: bool,
@@ -212,6 +214,45 @@ pub struct Data {
     pub(super) dirty: bool,
     /// 列の番号の変わり方（古い番号 → 新しい番号）
     pub(super) moved: Option<Vec<Option<usize>>>,
+    /// 式が変わった（同じデータのピボットテーブルを、すべて計算し直す）
+    pub(super) recalc: bool,
+}
+
+/// 計算アイテム。
+#[derive(Clone, Debug)]
+pub struct Made {
+    pub field: usize,
+    /// 項目の番号
+    pub x: u32,
+    pub formula: String,
+}
+
+impl Made {
+    fn read(e: &Elem) -> Option<Made> {
+        let refs = e.kid("pivotArea")?.kid("references")?;
+        let [r] = &refs.kids[..] else { return None };
+        let [x] = &r.kids[..] else { return None };
+        Some(Made {
+            field: r.str("field").parse().ok()?,
+            x: x.str("v").parse().ok()?,
+            formula: e.str("formula"),
+        })
+    }
+
+    fn elem(&self) -> Elem {
+        let mut r = Elem::with("reference", "field", &self.field);
+        r.set("count", "1");
+        r.kids.push(Elem::with("x", "v", &self.x));
+        let mut refs = Elem::with("references", "count", "1");
+        refs.kids.push(r);
+        let mut a = Elem::with("pivotArea", "cacheIndex", "1");
+        a.set("outline", "0");
+        a.set("fieldPosition", "0");
+        a.kids.push(refs);
+        let mut e = Elem::with("calculatedItem", "formula", &self.formula);
+        e.kids.push(a);
+        e
+    }
 }
 
 impl Col {
@@ -565,7 +606,7 @@ fn key_elem(k: &Key, sys: DateSystem) -> Elem {
 }
 
 /// 項目の一覧の要素（値の種類の属性を付ける）。
-fn shared(c: &Col, sys: DateSystem) -> Elem {
+fn shared(c: &Col, sys: DateSystem, made: &[u32]) -> Elem {
     let mut e = Elem::named("sharedItems");
     let n = c.ix.len().max(c.raw.len());
     let used: Box<dyn Iterator<Item = &Key>> = match &c.items {
@@ -631,6 +672,11 @@ fn shared(c: &Col, sys: DateSystem) -> Elem {
     if let Some(i) = c.items.as_ref().filter(|_| c.raw.is_empty()) {
         e.set("count", &i.len().to_string());
         e.kids = i.iter().map(|k| key_elem(k, sys)).collect();
+        for x in made {
+            if let Some(k) = e.kids.get_mut(*x as usize) {
+                k.set("f", "1");
+            }
+        }
     }
     if long {
         e.set("longText", "1");
@@ -681,10 +727,20 @@ impl Data {
                 return err("ピボットテーブルのデータが壊れています");
             }
         }
+        let mut made: Vec<Made> = Vec::new();
+        if let Some(l) = root.kid("calculatedItems") {
+            made.extend(l.kids.iter().take(10_000).filter_map(Made::read));
+        }
+        made.retain(|m| {
+            cols.get(m.field)
+                .is_some_and(|c| c.group.is_none() && (m.x as usize) < c.keys().len())
+        });
         let mut d = Data {
             cols,
             rows: 0,
             sys,
+            made,
+            recalc: false,
             root,
             empty: true,
             dirty: false,
@@ -770,6 +826,8 @@ impl Data {
             cols: Vec::new(),
             rows: 0,
             sys,
+            made: Vec::new(),
+            recalc: false,
             root,
             empty: true,
             dirty: false,
@@ -883,7 +941,7 @@ impl Data {
         }
         let mut f = Elem::named("cacheFields");
         f.set("count", &self.cols.len().to_string());
-        for c in &self.cols {
+        for (i, c) in self.cols.iter().enumerate() {
             let mut e = c.elem.clone();
             e.set("name", &c.name);
             e.set("numFmtId", &super::code_attr(c.fmt.as_deref()));
@@ -896,7 +954,9 @@ impl Data {
                 }
             }
             if c.real {
-                e.kids.insert(0, shared(c, self.sys));
+                let made = self.made.iter().filter(|m| m.field == i);
+                let made: Vec<u32> = made.map(|m| m.x).collect();
+                e.kids.insert(0, shared(c, self.sys, &made));
             }
             f.kids.push(e);
         }
@@ -906,6 +966,25 @@ impl Data {
                 let at = 1.min(root.kids.len());
                 root.kids.insert(at, f);
             }
+        }
+        // 1 つの項目の式でないもの（読めないもの）は、そのまま残す
+        let at = root.kids.iter().position(|k| k.name == "calculatedItems");
+        let old = at.map(|i| root.kids.remove(i));
+        let odd = old.into_iter().flat_map(|e| e.kids);
+        let mut list = Elem::named("calculatedItems");
+        list.kids = odd.filter(|e| Made::read(e).is_none()).collect();
+        list.kids.extend(self.made.iter().map(Made::elem));
+        if !list.kids.is_empty() {
+            list.set("count", &list.kids.len().to_string());
+            let after = [
+                "cacheSource",
+                "cacheFields",
+                "cacheHierarchies",
+                "kpis",
+                "tupleCache",
+            ];
+            let at = root.kids.iter().rposition(|k| after.contains(&&*k.name));
+            root.kids.insert(at.map_or(0, |i| i + 1), list);
         }
         let mut links = Vec::new();
         if keep {
@@ -1032,11 +1111,110 @@ impl Data {
             }
         }
         self.cols = cols;
+        self.move_made(&map);
         self.rows = rows;
         self.empty = false;
         self.dirty = true;
         self.moved = Some(map);
         Ok(())
+    }
+
+    fn move_made(&mut self, map: &[Option<usize>]) {
+        self.made
+            .retain_mut(|m| match map.get(m.field).copied().flatten() {
+                Some(f) => {
+                    m.field = f;
+                    true
+                }
+                None => false,
+            });
+    }
+
+    /// 計算アイテムか。
+    pub fn is_made(&self, f: usize, x: u32) -> bool {
+        self.made.iter().any(|m| (m.field, m.x) == (f, x))
+    }
+
+    /// 計算フィールドを足す・式を変える。
+    pub(super) fn set_formula(&mut self, own: Option<usize>, name: &str, formula: &str) -> usize {
+        self.dirty = true;
+        self.recalc = true;
+        let i = own.unwrap_or_else(|| {
+            let mut c = Col::new(name.into());
+            c.real = false;
+            c.elem.set("databaseField", "0");
+            self.cols.push(c);
+            self.cols.len() - 1
+        });
+        let c = &mut self.cols[i];
+        c.elem.set("formula", formula);
+        c.formula = Some(formula.to_owned());
+        i
+    }
+
+    /// 計算フィールドを消す（後ろの列の番号は詰める）。
+    pub(super) fn drop_formula(&mut self, f: usize) {
+        self.dirty = true;
+        self.recalc = true;
+        let map: Vec<Option<usize>> = (0..self.cols.len())
+            .map(|i| match i.cmp(&f) {
+                std::cmp::Ordering::Less => Some(i),
+                std::cmp::Ordering::Equal => None,
+                std::cmp::Ordering::Greater => Some(i - 1),
+            })
+            .collect();
+        self.cols.remove(f);
+        self.renumber(&map);
+        self.moved = Some(map);
+    }
+
+    /// 列の番号が変わった分、ほかの列を指す番号を直す。
+    fn renumber(&mut self, map: &[Option<usize>]) {
+        self.move_made(map);
+        for c in &mut self.cols {
+            if let Some(g) = &mut c.group {
+                g.base = map[g.base].unwrap_or(0);
+            }
+            for e in c.elem.kids.iter_mut().filter(|k| k.name == "fieldGroup") {
+                if let Ok(p) = e.str("par").parse::<usize>() {
+                    match map.get(p).copied().flatten() {
+                        Some(p) => e.set("par", &p.to_string()),
+                        None => e.unset("par"),
+                    }
+                }
+            }
+        }
+    }
+
+    /// 計算アイテムを足す・式を変える。
+    pub(super) fn set_made(&mut self, f: usize, name: &str, formula: &str) {
+        self.list(f);
+        self.dirty = true;
+        self.recalc = true;
+        let keys = self.cols[f].items.get_or_insert_with(Vec::new);
+        // 前に消した同じ名前の項目があれば、それを使う
+        let old = keys
+            .iter()
+            .position(|k| matches!(k, Key::Text(t) if yy_formula::eq_text(t, name)));
+        let x = old.unwrap_or_else(|| {
+            keys.push(Key::Text(name.into()));
+            keys.len() - 1
+        }) as u32;
+        let formula = formula.to_owned();
+        match self.made.iter_mut().find(|m| (m.field, m.x) == (f, x)) {
+            Some(m) => m.formula = formula,
+            None => self.made.push(Made {
+                field: f,
+                x,
+                formula,
+            }),
+        }
+    }
+
+    pub(super) fn drop_made(&mut self, f: usize, x: u32) {
+        self.dirty = true;
+        self.recalc = true;
+        self.made.retain(|m| (m.field, m.x) != (f, x));
     }
 
     /// まとめた列を足す（`base` が自分なら、その列をまとめたものに変える）。足した列の番号を返す。
@@ -1089,7 +1267,8 @@ impl Data {
             })
             .collect();
         self.cols.retain(|c| !gone(c));
-        self.set_group(base, None);
+        self.renumber(&map);
+        self.set_group(map[base].unwrap_or(0), None);
         self.moved = Some(map);
     }
 }

@@ -30,9 +30,11 @@ const ID_CLOSE_ALL: u16 = 835;
 const ID_DROP: u16 = 836;
 /// ダブルクリック（開く・閉じる、もとのデータを出す）
 pub(super) const ID_DOUBLE: u16 = 837;
-pub(super) const ID_LAST: u16 = ID_DOUBLE;
+const ID_CALC_FIELD: u16 = 838;
+const ID_CALC_ITEM: u16 = 839;
+pub(super) const ID_LAST: u16 = ID_CALC_ITEM;
 
-pub(super) const MENU: [(u16, &str); 22] = [
+pub(super) const MENU: [(u16, &str); 24] = [
     (ID_NEW, "ピボットテーブルを作る(&N)..."),
     (ID_FIELDS, "フィールドの配置(&F)..."),
     (0, ""),
@@ -42,6 +44,8 @@ pub(super) const MENU: [(u16, &str); 22] = [
     (ID_FIELD, "フィールドの設定(&S)..."),
     (ID_GROUP, "日付・数をグループにする(&G)..."),
     (ID_UNGROUP, "グループを解除(&U)"),
+    (ID_CALC_FIELD, "計算フィールド（式の列）(&N)..."),
+    (ID_CALC_ITEM, "計算アイテム（式の項目）(&I)..."),
     (ID_TOGGLE, "項目を開く・閉じる(&T)"),
     (ID_OPEN_ALL, "この段をすべて開く(&E)"),
     (ID_CLOSE_ALL, "この段をすべて閉じる(&L)"),
@@ -72,6 +76,148 @@ pub(super) const CELL_MENU: [(u16, &str); 9] = [
 
 /// 編集の対象（シートと、その中の番号）。
 type At = (usize, usize);
+
+/// 式の画面で、作るか、どれを変えるかを選ぶ（やめたら `None`）。
+fn pick_calc(frame: HWND, title: &str, names: &[String]) -> Option<Option<usize>> {
+    if names.is_empty() {
+        return Some(None);
+    }
+    let mut all = vec!["（新しく作る）".to_owned()];
+    all.extend(names.iter().cloned());
+    let mut f = Form::new(title);
+    let k = f.list("作る・変えるもの:", &all, 0, 8);
+    let a = f.show(frame, &|_| Ok(()))?;
+    Some(a.pick(k).checked_sub(1))
+}
+
+/// 名前と式を尋ねる。`Ok(None)` は「消す」。
+fn ask_calc(
+    frame: HWND,
+    title: &str,
+    now: Option<(&str, &str)>,
+    notes: &[String],
+    check: &dyn Fn(&str, &str) -> io::Result<()>,
+) -> Option<Option<(String, String)>> {
+    let mut f = Form::new(title);
+    let name = match now {
+        Some((n, _)) => {
+            f.note(&format!("名前: {n}"), 1);
+            None
+        }
+        None => Some(f.text("名前:", "")),
+    };
+    let formula = f.text("式:", &now.map_or(String::new(), |n| format!("={}", n.1)));
+    for n in notes {
+        f.note(n, n.chars().count().div_ceil(56).clamp(1, 5) as i16);
+    }
+    let drop = now.map(|_| f.button("消す"));
+    let get = |a: &super::form::Answers| {
+        let n = name.map_or(now.map_or("", |n| n.0), |i| a.text(i).trim());
+        (n.to_owned(), a.text(formula).to_owned())
+    };
+    let a = f.show(frame, &|a| {
+        if drop.is_some() && a.button.is_some() {
+            return Ok(());
+        }
+        let (n, t) = get(a);
+        check(&n, &t).map_err(|e| format!("{e}。"))
+    })?;
+    Some((a.button.is_none()).then(|| get(&a)))
+}
+
+fn calc_field() {
+    let Some(n) = now() else { return };
+    let title = "計算フィールド";
+    let all: Vec<usize> = (0..n.d.cols.len())
+        .filter(|&i| n.d.cols[i].formula.is_some())
+        .collect();
+    let names: Vec<String> = (all.iter())
+        .map(|&i| {
+            let c = &n.d.cols[i];
+            format!("{} = {}", c.name, c.formula.as_deref().unwrap_or_default())
+        })
+        .collect();
+    let Some(k) = pick_calc(n.frame, title, &names) else {
+        return;
+    };
+    let own = k.map(|k| all[k]);
+    let cols: Vec<String> = (n.d.cols.iter().enumerate())
+        .filter(|(i, c)| c.group.is_none() && Some(*i) != own)
+        .map(|(_, c)| pivot::formula::name_text(&c.name))
+        .collect();
+    let notes = [
+        "列の名前を使った式を入れます。例: =金額*0.1　=金額/数量".to_owned(),
+        "行ごとではなく、集計した合計どうしを計算します。".to_owned(),
+        format!("使える列: {}", cols.join("、")),
+    ];
+    let now = own.map(|i| {
+        let c = &n.d.cols[i];
+        (&*c.name, c.formula.as_deref().unwrap_or_default())
+    });
+    let check = |name: &str, text: &str| {
+        let (mut t, mut d) = (n.t.clone(), n.d.clone());
+        pivot::set_calc_field(&mut t, &mut d, own, name, text)
+    };
+    let Some(a) = ask_calc(n.frame, title, now, &notes, &check) else {
+        return;
+    };
+    change(n.at, &|t, d| match (&a, own) {
+        (Some((name, text)), _) => pivot::set_calc_field(t, d, own, name, text),
+        (None, Some(f)) => pivot::drop_calc_field(d, f),
+        _ => Ok(()),
+    });
+}
+
+fn calc_item() {
+    let Some(n) = now() else { return };
+    let Some(f) = target(&n, &[]) else { return };
+    let title = format!("計算アイテム（{}）", n.t.caption(f as i32, &n.d));
+    let items = &n.t.fields[f].items;
+    let name = |x: u32| {
+        let i = items.iter().position(|i| i.x == x);
+        i.map_or("".into(), |i| n.t.item_name(&n.d, f, i as u32))
+    };
+    let all: Vec<&pivot::data::Made> = n.d.made.iter().filter(|m| m.field == f).collect();
+    let names: Vec<String> = (all.iter())
+        .map(|m| format!("{} = {}", name(m.x), m.formula))
+        .collect();
+    let Some(k) = pick_calc(n.frame, &title, &names) else {
+        return;
+    };
+    let own = k.map(|k| all[k]);
+    let some: Vec<String> = (items.iter())
+        .filter(|i| !i.missing && Some(i.x) != own.map(|m| m.x))
+        .take(40)
+        .map(|i| pivot::formula::name_text(&name(i.x)))
+        .collect();
+    let example = match &some[..] {
+        [a, b, ..] => format!("例: ={a}+{b}"),
+        _ => String::new(),
+    };
+    let notes = [
+        format!("同じ列の項目の名前を使った式を入れます。{example}"),
+        "総計には、計算アイテムの値も足されます（Excel と同じ）。".to_owned(),
+        format!("使える項目: {}", some.join("、")),
+    ];
+    let own_name = own.map(|m| name(m.x));
+    let now = own.map(|m| (own_name.as_deref().unwrap_or_default(), &*m.formula));
+    let x = own.map(|m| m.x);
+    let check = |name: &str, text: &str| {
+        let (mut t, mut d) = (n.t.clone(), n.d.clone());
+        pivot::set_calc_item(&mut t, &mut d, f, x, name, text)
+    };
+    let Some(a) = ask_calc(n.frame, &title, now, &notes, &check) else {
+        return;
+    };
+    change(n.at, &|t, d| {
+        match (&a, x) {
+            (Some((name, text)), _) => pivot::set_calc_item(t, d, f, x, name, text)?,
+            (None, Some(x)) => pivot::drop_calc_item(d, f, x),
+            _ => {}
+        }
+        Ok(())
+    });
+}
 
 /// 対象の、今の状態。
 struct Now {
@@ -442,6 +588,9 @@ fn fields() {
             change(n.at, &|t, d| {
                 match i {
                     2 => pivot::add_value(t, d, field, None),
+                    _ if d.cols[field].formula.is_some() => {
+                        return Err(io::Error::other("計算フィールドは、値にだけ置けます"));
+                    }
                     _ => {
                         unplace(t, field);
                         match i {
@@ -1331,6 +1480,8 @@ pub(super) fn command(id: u16) -> bool {
         ID_CLOSE_ALL => toggle_all(true),
         ID_DROP => remove(),
         ID_DOUBLE => toggle(true),
+        ID_CALC_FIELD => calc_field(),
+        ID_CALC_ITEM => calc_item(),
         _ => return false,
     }
     true

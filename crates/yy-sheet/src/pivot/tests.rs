@@ -211,7 +211,7 @@ fn writes_for_excel() {
     let (ctx, mut book) = sample();
     let from = Source::Area("表".into(), Rect::new(0, 0, 6, 3));
     type Make = fn(&mut Table, &mut Data) -> io::Result<()>;
-    let makes: [Make; 9] = [
+    let makes: [Make; 11] = [
         |_, _| Ok(()),
         |t, d| {
             t.rows = vec![0, 1];
@@ -266,6 +266,18 @@ fn writes_for_excel() {
             t.cols = vec![0, 1];
             Ok(())
         },
+        |t, d| {
+            t.rows = vec![0, 1];
+            add_value(t, d, 3, None);
+            set_calc_field(t, d, None, "税 込", "=金額*1.1")?;
+            set_calc_field(t, d, None, "差", "'税 込'-金額")
+        },
+        |t, d| {
+            t.rows = vec![0];
+            t.cols = vec![1];
+            add_value(t, d, 3, None);
+            set_calc_item(t, d, 0, None, "東 西", "=東+西")
+        },
     ];
     for (i, m) in makes.iter().enumerate() {
         if i > 0 {
@@ -274,6 +286,11 @@ fn writes_for_excel() {
                 ..crate::Sheet::default()
             });
         }
+        // グループのあるデータには計算アイテムを作れないので、別のデータにする
+        let from = match i {
+            10 => Source::Area("表".into(), Rect::new(0, 0, 5, 3)),
+            _ => from.clone(),
+        };
         let k = create(&mut book, &ctx, &from, i + 1, (3, 1)).unwrap();
         edit(&mut book, &ctx, (i + 1, k), false, &mut |t, d| m(t, d)).unwrap();
     }
@@ -427,4 +444,95 @@ fn missing_item_lists_do_not_panic() {
         (c.items, c.ix, c.raw) = (None, Vec::new(), vec![Key::Blank; d.rows]);
     }
     assert!(calc::Cube::new(&t, &d).is_ok());
+}
+
+/// 計算フィールドは合計から、計算アイテムはほかの項目から計算する（値は Excel と確かめたもの）。
+#[test]
+fn formulas_in_pivots() {
+    let (ctx, mut book) = sample();
+    let from = Source::Area("表".into(), Rect::new(0, 0, 6, 3));
+    let k = create(&mut book, &ctx, &from, 1, (2, 0)).unwrap();
+    let at = (1, k);
+    edit(&mut book, &ctx, at, false, &mut |t, d| {
+        t.rows.push(0);
+        add_value(t, d, 3, None);
+        set_calc_field(t, d, None, "税", "=金額*0.1")?;
+        set_calc_field(t, d, None, "判定", "=IF(税>10,1/0,税+金額)")
+    })
+    .unwrap();
+    let was = [
+        "行ラベル|合計 / 金額|合計 / 税|合計 / 判定",
+        "西|230|23|#DIV/0!",
+        "東|170|17|#DIV/0!",
+        "南|5|0.5|5.5",
+        "総計|405|40.5|#DIV/0!",
+    ];
+    assert_eq!(show(&book, &ctx), was);
+    // 保存して読み直し、計算し直しても同じ
+    let dir = tempfile::tempdir().unwrap();
+    let again = |b: &Workbook| {
+        let p = dir.path().join("a.xlsx");
+        xlsx::save(&ctx, b, 0, &p, &mut |_, _| true).unwrap();
+        let mut b = xlsx::open(&ctx, &p, &mut |_, _| true).unwrap().book;
+        let id = b.sheets[1].extra.pivots[0].cache;
+        refresh(&mut b, &ctx, id, false).unwrap();
+        b
+    };
+    let mut book = again(&book);
+    assert_eq!(show(&book, &ctx), was);
+    let bad = |book: &mut Workbook, f: &mut dyn FnMut(&mut Table, &mut Data) -> io::Result<()>| {
+        edit(book, &ctx, at, false, f).unwrap_err().to_string()
+    };
+    let e = bad(&mut book, &mut |t, d| {
+        set_calc_field(t, d, Some(4), "", "判定+1")
+    });
+    assert!(e.contains("自分自身"), "{e}");
+    let e = bad(&mut book, &mut |t, d| {
+        set_calc_field(t, d, None, "x", "単価*2")
+    });
+    assert!(e.contains("単価"), "{e}");
+    let e = bad(&mut book, &mut |_, d| drop_calc_field(d, 4));
+    assert!(e.contains("判定"), "{e}");
+    edit(&mut book, &ctx, at, false, &mut |_, d| {
+        drop_calc_field(d, 5)
+    })
+    .unwrap();
+    edit(&mut book, &ctx, at, false, &mut |_, d| {
+        drop_calc_field(d, 4)
+    })
+    .unwrap();
+    edit(&mut book, &ctx, at, false, &mut |t, d| {
+        t.cols.push(1);
+        set_calc_item(t, d, 0, None, "東 西", "=東+西*2")?;
+        t.settle(d);
+        set_calc_item(t, d, 0, None, "差", "地域[1]-'東 西'")
+    })
+    .unwrap();
+    let was = [
+        "合計 / 金額|列ラベル|||",
+        "行ラベル|なし|みかん|りんご|総計",
+        "西||200|30|230",
+        "東||50|120|170",
+        "南|5|||5",
+        "東 西|0|450|180|630",
+        "差|0|-250|-150|-400",
+        "総計|5|450|180|635",
+    ];
+    assert_eq!(show(&book, &ctx), was);
+    let mut book = again(&book);
+    assert_eq!(show(&book, &ctx), was);
+    let e = bad(&mut book, &mut |t, _| {
+        t.values[0].func = Func::Average;
+        Ok(())
+    });
+    assert!(e.contains("平均"), "{e}");
+    edit(&mut book, &ctx, at, false, &mut |t, d| {
+        let x = t.fields[0].items.iter().find(|i| i.made).unwrap().x;
+        drop_calc_item(d, 0, x);
+        Ok(())
+    })
+    .unwrap();
+    assert!(
+        show(&book, &ctx)[5].starts_with("差|#NAME?") || show(&book, &ctx)[5].starts_with("差|")
+    );
 }

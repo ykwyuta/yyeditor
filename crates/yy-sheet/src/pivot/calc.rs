@@ -8,6 +8,7 @@ use yy_formula::wildcard_match;
 
 use super::data::Data;
 use super::err;
+use super::formula::{ItemPlan, Plan};
 use super::table::{Func, Item, Kind, Line, NEXT, PREV, SKIP, Show, Table, VALUES};
 use crate::value::{CellError, Value};
 use crate::xlsx::xml::Elem;
@@ -22,42 +23,46 @@ const NONE: u32 = u32::MAX;
 #[derive(Clone, Copy, Debug)]
 struct Acc {
     /// 空でない値の数
-    n: u64,
-    nums: u64,
+    n: f64,
+    nums: f64,
     sum: f64,
     mean: f64,
     m2: f64,
     min: f64,
     max: f64,
     prod: f64,
-    err: bool,
+    err: Option<CellError>,
 }
 
 const ZERO: Acc = Acc {
-    n: 0,
-    nums: 0,
+    n: 0.0,
+    nums: 0.0,
     sum: 0.0,
     mean: 0.0,
     m2: 0.0,
     min: f64::INFINITY,
     max: f64::NEG_INFINITY,
     prod: 1.0,
-    err: false,
+    err: None,
 };
 
 impl Acc {
     fn add(&mut self, k: &super::Key) {
         match k {
             super::Key::Blank => return,
-            super::Key::Err(_) => self.err = true,
+            super::Key::Err(e) => {
+                let known = CellError::ALL.iter().find(|c| c.text() == &**e);
+                let e = *known.unwrap_or(&CellError::Value);
+                self.err = self.err.or(Some(e));
+            }
             _ => {}
         }
-        self.n += 1;
+        self.n += 1.0;
         if let Some(x) = k.number() {
-            self.nums += 1;
+            self.nums += 1.0;
             self.sum += x;
             let d = x - self.mean;
-            self.mean += d / self.nums as f64;
+            self.mean += d / self.nums;
             self.m2 += d * (x - self.mean);
             self.min = self.min.min(x);
             self.max = self.max.max(x);
@@ -66,12 +71,12 @@ impl Acc {
     }
 
     fn merge(&mut self, o: &Acc) {
-        self.err |= o.err;
+        self.err = self.err.or(o.err);
         self.n += o.n;
-        if o.nums == 0 {
+        if o.nums == 0.0 {
             return;
         }
-        let (a, b) = (self.nums as f64, o.nums as f64);
+        let (a, b) = (self.nums, o.nums);
         let d = o.mean - self.mean;
         self.mean += d * b / (a + b);
         self.m2 += o.m2 + d * d * a * b / (a + b);
@@ -82,14 +87,41 @@ impl Acc {
         self.prod *= o.prod;
     }
 
+    /// 計算した値（どの集計方法でも、そのまま出る）。
+    fn of(v: &Value, f: Func) -> Acc {
+        let (x, err) = match v {
+            Value::Number(x) => (*x, None),
+            Value::Error(e) => (0.0, Some(*e)),
+            _ => (0.0, Some(CellError::Value)),
+        };
+        let n = match f {
+            Func::Count | Func::CountNums => x,
+            _ => 1.0,
+        };
+        Acc {
+            n,
+            nums: n,
+            sum: x,
+            mean: x,
+            m2: 0.0,
+            min: x,
+            max: x,
+            prod: x,
+            err,
+        }
+    }
+
     fn value(&self, f: Func) -> Value {
-        if self.n == 0 {
+        if self.n == 0.0 && self.err.is_none() {
             return Value::Empty;
         }
-        if self.err && !matches!(f, Func::Count | Func::CountNums) {
-            return Value::Error(CellError::Value);
+        if let Some(e) = self
+            .err
+            .filter(|_| !matches!(f, Func::Count | Func::CountNums))
+        {
+            return Value::Error(e);
         }
-        let n = self.nums as f64;
+        let n = self.nums;
         let per = |x: f64, d: f64| match d > 0.0 {
             true => Value::Number(x / d),
             false => Value::Error(CellError::Div0),
@@ -100,10 +132,10 @@ impl Acc {
         };
         match f {
             Func::Sum => Value::Number(self.sum),
-            Func::Count => Value::Number(self.n as f64),
+            Func::Count => Value::Number(self.n),
             Func::CountNums => Value::Number(n),
             Func::Average => per(self.sum, n),
-            Func::Max | Func::Min | Func::Product if self.nums == 0 => Value::Number(0.0),
+            Func::Max | Func::Min | Func::Product if self.nums == 0.0 => Value::Number(0.0),
             Func::Max => Value::Number(self.max),
             Func::Min => Value::Number(self.min),
             Func::Product => Value::Number(self.prod),
@@ -187,6 +219,10 @@ pub(super) struct Cube {
     rows: Tree,
     cols: Tree,
     cells: HashMap<(u32, u32), Vec<Acc>>,
+    /// 計算フィールドの列（集計ごと。計算フィールドでなければ `None`）
+    made: Vec<Option<usize>>,
+    plan: Plan,
+    sys: yy_numfmt::DateSystem,
 }
 
 /// 行・列（定義に書く形と、木の場所）。
@@ -346,11 +382,10 @@ pub(super) fn kept<'a>(t: &'a Table, d: &Data) -> io::Result<(Vec<bool>, Columns
 
 impl Cube {
     pub(super) fn new(t: &Table, d: &Data) -> io::Result<Cube> {
-        if let Some(c) = d.cols.iter().find(|c| c.formula.is_some())
-            && t.values.iter().any(|v| d.cols[v.field].formula.is_some())
-        {
-            return err(&format!("計算フィールド「{}」には対応していません", c.name));
-        }
+        let made: Vec<Option<usize>> = (t.values.iter())
+            .map(|v| d.cols[v.field].formula.is_some().then_some(v.field))
+            .collect();
+        let plan = Plan::new(d, made.iter().copied().flatten());
         let (keep, columns, measured) = kept(t, d)?;
         // 項目の番号 → 並びの位置
         let real = |v: &[i32]| -> Vec<usize> {
@@ -360,6 +395,9 @@ impl Cube {
             rows: Tree::new(real(&t.rows)),
             cols: Tree::new(real(&t.cols)),
             cells: HashMap::new(),
+            made,
+            plan,
+            sys: d.sys,
         };
         let place = |f: usize| -> Vec<u32> {
             let n = d.cols[f].keys().len();
@@ -381,7 +419,10 @@ impl Cube {
                 (i != NONE).then(|| tree.down(at, i))
             })
         };
-        let values: Vec<&super::data::Col> = t.values.iter().map(|v| &d.cols[v.field]).collect();
+        // 計算フィールドの使う列の合計は、集計の後ろに続ける
+        let more = cube.plan.sums.iter().map(|f| &d.cols[*f]);
+        let own = t.values.iter().map(|v| &d.cols[v.field]);
+        let values: Vec<&super::data::Col> = own.chain(more).collect();
         // まとめた列の集計は、もとの列の値で
         let values: Vec<&super::data::Col> = values
             .into_iter()
@@ -407,6 +448,7 @@ impl Cube {
         // 足す順を決めておく（小数の端数が、実行のたびに変わらないように）
         let mut leaves: Vec<_> = leaves.into_iter().collect();
         leaves.sort_unstable_by_key(|l| l.0);
+        cube.made_items(t, d, &mut leaves)?;
         cube.roll(&leaves)?;
         for (f, kind, e) in measured {
             let on_rows = cube.rows.fields.contains(&f);
@@ -423,6 +465,91 @@ impl Cube {
             cube.roll(&leaves)?;
         }
         Ok(cube)
+    }
+
+    /// 計算アイテムの行・列を足す（書いてある順に。後の式は、前の式の結果も使う）。
+    fn made_items(
+        &mut self,
+        t: &Table,
+        d: &Data,
+        leaves: &mut Vec<((u32, u32), Vec<Acc>)>,
+    ) -> io::Result<()> {
+        for m in &d.made {
+            let on_rows = self.rows.fields.contains(&m.field);
+            let tree = if on_rows {
+                &mut self.rows
+            } else {
+                &mut self.cols
+            };
+            let Some(level) = tree.fields.iter().position(|f| *f == m.field) else {
+                continue;
+            };
+            let items = &t.fields[m.field].items;
+            let place = |x: u32| items.iter().position(|i| i.x == x).map(|i| i as u32);
+            let Some(own) = place(m.x).filter(|i| !items[*i as usize].hidden) else {
+                continue;
+            };
+            let plan = ItemPlan::new(t, d, m);
+            let used: Vec<u32> = plan
+                .used
+                .iter()
+                .map(|x| place(*x).unwrap_or(NONE))
+                .collect();
+            let at: HashMap<(u32, u32), usize> =
+                leaves.iter().enumerate().map(|(i, l)| (l.0, i)).collect();
+            // ほかの列の項目の組み合わせごとに 1 つ
+            let mut seen = std::collections::HashSet::new();
+            let mut new: Vec<((u32, u32), Vec<Acc>)> = Vec::new();
+            for ((a, b), v) in leaves.iter() {
+                let (n, other) = if on_rows { (*a, *b) } else { (*b, *a) };
+                let mut path: Vec<u32> = tree.up(n).map(|n| tree.nodes[n as usize].item).collect();
+                path.pop();
+                path.reverse();
+                path[level] = own;
+                let to = path.iter().fold(0, |at, i| tree.down(at, *i));
+                let key = if on_rows { (to, other) } else { (other, to) };
+                if !seen.insert(key) || at.contains_key(&key) {
+                    continue;
+                }
+                let from: Vec<Option<usize>> = used
+                    .iter()
+                    .map(|i| {
+                        let n = tree.swap(to, level, *i);
+                        let key = if on_rows { (n, other) } else { (other, n) };
+                        at.get(&key).copied()
+                    })
+                    .collect();
+                let accs = (0..v.len()).map(|k| {
+                    if self.made.get(k).is_some_and(Option::is_some) {
+                        return ZERO;
+                    }
+                    let func = t.values.get(k).map_or(Func::Sum, |v| v.func);
+                    let vals: Vec<Value> = from
+                        .iter()
+                        .map(|i| i.map_or(Value::Empty, |i| leaves[i].1[k].value(func)))
+                        .collect();
+                    Acc::of(&plan.value(&vals, self.sys), func)
+                });
+                new.push((key, accs.collect()));
+                if leaves.len() + new.len() > MAX_CELLS {
+                    return err("項目の組み合わせが多すぎます。置く列を減らしてください");
+                }
+            }
+            leaves.extend(new);
+        }
+        Ok(())
+    }
+
+    /// 集計 `v` の値（表示方法は合わせない）。
+    fn own(&self, cell: &[Acc], v: usize, func: Func) -> Value {
+        match self.made.get(v).copied().flatten() {
+            Some(f) => {
+                let sums = &cell[self.made.len()..];
+                let sums: Vec<Value> = sums.iter().map(|a| a.value(Func::Sum)).collect();
+                self.plan.value(f, &sums, self.sys)
+            }
+            None => cell[v].value(func),
+        }
     }
 
     fn roll(&mut self, leaves: &[((u32, u32), Vec<Acc>)]) -> io::Result<()> {
@@ -456,10 +583,13 @@ impl Cube {
         let tree = if on_rows { &self.rows } else { &self.cols };
         let level = tree.fields.iter().position(|x| *x == f).unwrap_or(0);
         let m = e.str("iMeasureFld").parse::<usize>().unwrap_or(0);
+        if m >= t.values.len() {
+            return err("絞り込みに使う集計がありません");
+        }
         let func = t.values.get(m).map_or(Func::Sum, |v| v.func);
         let num = |n: u32| {
             let k = if on_rows { (n, 0) } else { (0, n) };
-            match self.cells.get(&k).map(|c| c[m].value(func)) {
+            match self.cells.get(&k).map(|c| self.own(c, m, func)) {
                 Some(Value::Number(x)) => Some(x),
                 _ => None,
             }
@@ -515,15 +645,11 @@ impl Cube {
         Ok(off)
     }
 
-    fn acc(&self, r: u32, c: u32, v: usize) -> Option<&Acc> {
-        self.cells.get(&(r, c))?.get(v)
-    }
-
     /// 値の表示方法も合わせた値。
     pub(super) fn value(&self, t: &Table, r: u32, c: u32, v: usize, func: Option<Func>) -> Value {
         let vf = &t.values[v];
         let func = func.unwrap_or(vf.func);
-        let get = |r: u32, c: u32| match self.acc(r, c, v).map(|a| a.value(func)) {
+        let get = |r: u32, c: u32| match self.cells.get(&(r, c)).map(|a| self.own(a, v, func)) {
             Some(v) => v,
             None => Value::Empty,
         };
@@ -638,8 +764,9 @@ impl Cube {
         {
             let of = |k: &u32| {
                 let (r, c) = key(*k);
-                self.acc(r, c, by as usize)
-                    .map_or(Value::Empty, |a| a.value(v.func))
+                self.cells
+                    .get(&(r, c))
+                    .map_or(Value::Empty, |a| self.own(a, by as usize, v.func))
             };
             let mut list: Vec<(Value, u32)> = kids.iter().map(|k| (of(k), *k)).collect();
             list.sort_by(|a, b| {
