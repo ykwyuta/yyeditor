@@ -19,6 +19,7 @@ pub use compose::{
     MAX_IMAGE, Member, Spot, can_group, group, image_type, is_group, join_sites, leaves_upright,
     picture, route, ungroup,
 };
+pub(crate) use edit::next_id;
 pub use edit::{Edit, Joins, KINDS, Kind, create, edit, joins, keeps_aspect, look, renumber, text};
 pub use layout::{handle_drag, handle_points, hit, is_line, layout, sideways, text_box};
 pub use view::Look;

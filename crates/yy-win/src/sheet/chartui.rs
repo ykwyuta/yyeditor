@@ -974,7 +974,11 @@ impl App {
         match m.how {
             How::Thumb => {}
             How::Draw => {
-                let line = self.charts.draft.is_some_and(|k| shape::KINDS[k].line);
+                let line = self
+                    .charts
+                    .draft
+                    .and_then(|k| shape::KINDS.get(k))
+                    .is_some_and(|k| k.line);
                 self.show_sites(line.then_some(m.now), None);
             }
             How::Move => {
@@ -1469,6 +1473,10 @@ pub(super) fn context_menu(hwnd: HWND, x: i32, y: i32) -> bool {
                 item(ID_SERIES, "系列の設定(&I)...")?;
                 item(ID_LOOKS, "グラフの設定(&F)...")?;
                 item(ID_RANGE, "選んでいるセルをデータにする(&D)")?;
+                AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
+            }
+            if with(|a| a.picked_part().is_some()) == Some(true) {
+                item(super::ctlui::ID_SETUP, "部品の設定(&P)...")?;
                 AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
             }
             if with(|a| a.picked_slicer().is_some()) == Some(true) {

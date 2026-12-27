@@ -921,6 +921,11 @@ pub fn keeps_aspect(o: &Object) -> bool {
 }
 
 /// 図形の番号の、一番大きいもの。
+/// 次に作る図形の番号。
+pub(crate) fn next_id(list: &[Object]) -> u64 {
+    top_id(list) + 1
+}
+
 pub(super) fn top_id(list: &[Object]) -> u64 {
     let ids = list.iter().filter_map(|o| El::parse(&o.xml)).map(|mut r| {
         let mut top = 1;

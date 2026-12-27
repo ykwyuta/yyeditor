@@ -460,6 +460,9 @@ pub(crate) fn each_formula(
         if s.extra.has_formulas() {
             Arc::make_mut(&mut s.extra).each_formula(&mut |spot, x| f(i, spot, x));
         }
+        if s.extra.controls.iter().any(|c| !c.ole) {
+            crate::ctlmake::each_formula(Arc::make_mut(&mut s.extra), &mut |x| f(i, Spot::One, x));
+        }
         if !s.tables.is_empty() {
             Arc::make_mut(&mut s.tables)
                 .iter_mut()

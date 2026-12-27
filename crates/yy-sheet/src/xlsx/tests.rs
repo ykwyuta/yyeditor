@@ -1580,3 +1580,140 @@ fn adds_header_pictures() {
     x.print.heads[0].0 = "&L&G".into();
     save(&ctx, &b, 0, &dir.join("one2.xlsx"), &mut |_, _| true).unwrap();
 }
+
+/// コントロールを作り、設定・写し・行の挿入を、保存しても残す（`YY_FORM` のフォルダーに、Excel で確かめる
+/// ブックも書く）。
+#[test]
+fn makes_form_controls() {
+    use crate::chart::Corner;
+    use crate::controls::Kind;
+    let kinds = [
+        Kind::Button,
+        Kind::Check,
+        Kind::Radio,
+        Kind::Radio,
+        Kind::List(true),
+        Kind::List(false),
+        Kind::Spin,
+        Kind::Scroll,
+        Kind::Group,
+        Kind::Label,
+    ];
+    let ctx = Context::new(1 << 30, std::env::temp_dir());
+    let build = |b: &mut Workbook| -> Vec<usize> {
+        let look = crate::shape::look(b);
+        let mut at = Vec::new();
+        for (n, k) in kinds.into_iter().enumerate() {
+            let c = |row, col| Corner {
+                row,
+                col,
+                x: 0.25,
+                y: 0.5,
+            };
+            let r = 2 + 3 * n as u64;
+            let i = b.add_control(0, k, (c(r, 8), c(r + 2, 10)), &look).unwrap();
+            let o = b.sheets[0].shapes[i].clone();
+            let (kind, mut s) = b.control_setup(&ctx, 0, &o).unwrap();
+            assert_eq!(kind, k);
+            if s.text.is_some() {
+                s.text = Some(format!("名前 {n}\n<2>"));
+            }
+            match k {
+                Kind::Check | Kind::Radio => s.link = format!("$F${}", n + 10),
+                Kind::List(_) => {
+                    (s.link, s.range) = (format!("$F${}", n + 10), "$A$1:$A$6".into());
+                }
+                Kind::Spin | Kind::Scroll => {
+                    s.link = format!("$F${}", n + 10);
+                    (s.min, s.max, s.step, s.page, s.wide) = (3, 50, 2, 7, k == Kind::Scroll);
+                }
+                _ => {}
+            }
+            b.set_control_setup(&ctx, 0, i, &s, &look);
+            at.push(i);
+        }
+        at
+    };
+    let check = |b: &Workbook, at: &[usize]| {
+        for (n, (k, i)) in kinds.iter().zip(at).enumerate() {
+            let o = &b.sheets[0].shapes[*i];
+            let (kind, s) = b.control_setup(&ctx, 0, o).unwrap();
+            assert_eq!(kind, *k);
+            assert_eq!(
+                s.text.is_some(),
+                !matches!(k, Kind::List(_) | Kind::Spin | Kind::Scroll)
+            );
+            if let Some(t) = s.text {
+                assert_eq!(t, format!("名前 {n}\n<2>"));
+            }
+            match k {
+                // 後から決めたほう（組で 1 つ）。1 行目の前に 1 行足してある
+                Kind::Radio => assert_eq!(s.link, "$F$14"),
+                Kind::Check | Kind::List(_) | Kind::Spin | Kind::Scroll => {
+                    assert_eq!(s.link, format!("$F${}", n + 11));
+                }
+                _ => assert_eq!(s.link, ""),
+            }
+            if matches!(k, Kind::List(_)) {
+                assert_eq!(s.range, "$A$2:$A$7");
+            }
+            if matches!(k, Kind::Spin | Kind::Scroll) {
+                assert_eq!((s.min, s.max, s.step, s.page), (3, 50, 2, 7));
+                assert_eq!(s.wide, *k == Kind::Scroll);
+            }
+        }
+    };
+    let mut src = Book::new("");
+    src.sheet("S", "<sheetData/>");
+    let mut books = vec![(src.open().1.book, None)];
+    if let Ok(dir) = std::env::var("YY_FORM") {
+        let dir = std::path::PathBuf::from(dir);
+        for (f, to) in [("ctl", "one1"), ("end", "one2")] {
+            let l = open(&ctx, &dir.join(format!("{f}.xlsx")), &mut |_, _| true).unwrap();
+            books.push((l.book, Some(dir.join(format!("{to}.xlsx")))));
+        }
+    }
+    for (mut b, out) in books {
+        let had = b.sheets[0].shapes.len();
+        // 元からあるオプション ボタンとは、組になる
+        let alone = b.sheets[0].extra.controls.is_empty();
+        let at = build(&mut b);
+        b.edit_rows_cols(&ctx, 0, yy_formula::Edit::InsertRows(0, 1))
+            .unwrap();
+        if alone {
+            check(&b, &at);
+        }
+        // 写しは、自分の設定を持つ
+        let mut copy = b.sheets[0].shapes[at[1]].clone();
+        copy.from.col += 4;
+        copy.to.col += 4;
+        copy.z = b.sheets[0].top_z();
+        Arc::make_mut(&mut b.sheets[0].shapes).push(copy);
+        b.tidy_controls();
+        let ids: std::collections::HashSet<u32> =
+            b.sheets[0].extra.controls.iter().map(|c| c.id).collect();
+        assert_eq!(ids.len(), b.sheets[0].extra.controls.len());
+        let last = b.sheets[0].shapes.len() - 1;
+        assert_eq!(last, had + kinds.len());
+        let look = crate::shape::look(&b);
+        let o = b.sheets[0].shapes[last].clone();
+        let (_, mut s) = b.control_setup(&ctx, 0, &o).unwrap();
+        assert_eq!(s.link, "$F$12");
+        s.link = "$F$30".into();
+        b.set_control_setup(&ctx, 0, last, &s, &look);
+        b.set_control(&ctx, 0, last, 1).unwrap();
+        b.set_control(&ctx, 0, at[7], 21).unwrap();
+
+        let path = out.unwrap_or_else(|| {
+            std::env::temp_dir().join(format!("yysheet-form-{}.xlsx", std::process::id()))
+        });
+        save(&ctx, &b, 0, &path, &mut |_, _| true).unwrap();
+        let again = open(&ctx, &path, &mut |_, _| true).unwrap();
+        assert_eq!(again.book.sheets[0].shapes.len(), last + 1);
+        let o = &again.book.sheets[0].shapes[last];
+        assert_eq!(again.book.control_props(&ctx, 0, o).unwrap().value, 1);
+        if alone {
+            check(&again.book, &at);
+        }
+    }
+}

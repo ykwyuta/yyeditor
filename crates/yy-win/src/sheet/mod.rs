@@ -5031,7 +5031,8 @@ extern "system" fn grid_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 None if a
                     .charts
                     .draft
-                    .is_some_and(|k| yy_sheet::shape::KINDS[k].line) =>
+                    .and_then(|k| yy_sheet::shape::KINDS.get(k))
+                    .is_some_and(|k| k.line) =>
                 {
                     let at = (a.painter.to_dip(x), a.painter.to_dip(y));
                     a.show_sites(Some(at), None);

@@ -11,7 +11,7 @@ use crate::formula::Formula;
 use crate::shape::layout::{Item, Matrix};
 use crate::shape::{Blob, Body, Dash, Object, Para, Run, Sort, Target};
 use crate::value::Value;
-use crate::xlsx::xml::{attrs_of, esc, unescape};
+use crate::xlsx::xml::{attrs_of, unescape};
 use crate::{Context, Workbook};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,7 +65,7 @@ pub enum Hit {
 
 const SCROLL: f32 = 13.0;
 
-fn blob(c: &Control) -> Option<&Arc<Blob>> {
+pub(crate) fn blob(c: &Control) -> Option<&Arc<Blob>> {
     c.frag.links.iter().find_map(|l| match &l.to {
         Target::Part(b) if b.name.contains("ctrlProp") => Some(b),
         _ => None,
@@ -73,7 +73,7 @@ fn blob(c: &Control) -> Option<&Arc<Blob>> {
 }
 
 /// `formControlPr` のタグの範囲。
-fn tag(xml: &str) -> Option<(usize, usize)> {
+pub(crate) fn tag(xml: &str) -> Option<(usize, usize)> {
     let i = xml.find("formControlPr")?;
     let start = xml[..i].rfind('<')?;
     let end = i + xml[i..].find('>')?;
@@ -81,7 +81,7 @@ fn tag(xml: &str) -> Option<(usize, usize)> {
 }
 
 impl Props {
-    fn read(c: &Control) -> Option<Props> {
+    pub(crate) fn read(c: &Control) -> Option<Props> {
         let mut p = Props {
             kind: Kind::Ole,
             link: None,
@@ -240,7 +240,7 @@ impl Workbook {
     }
 
     /// 同じ組のオプション ボタン（図形の番号。シートの中の順）。
-    fn radios(&self, sheet: usize, o: &Object) -> Vec<usize> {
+    pub(crate) fn radios(&self, sheet: usize, o: &Object) -> Vec<usize> {
         let s = &self.sheets[sheet];
         let mid = |o: &Object| {
             let (l, t, w, h) = s.object_box(&o.from, &o.to);
@@ -389,44 +389,7 @@ impl Workbook {
     fn put_prop(&mut self, sheet: usize, o: &Object, name: &str, value: Option<String>) {
         let Sort::Control(id) = o.sort() else { return };
         let x = Arc::make_mut(&mut self.sheets[sheet].extra);
-        let Some(c) = x.controls.iter_mut().find(|c| c.id == id) else {
-            return;
-        };
-        for l in &mut c.frag.links {
-            let Target::Part(b) = &mut l.to else { continue };
-            if !b.name.contains("ctrlProp") {
-                continue;
-            }
-            let Ok(xml) = std::str::from_utf8(&b.bytes) else {
-                continue;
-            };
-            let Some((start, end)) = tag(xml) else {
-                continue;
-            };
-            let body = xml[start..end].trim_end_matches('/').trim_end();
-            let head = body
-                .split(|c: char| c.is_ascii_whitespace())
-                .next()
-                .unwrap_or("");
-            let mut new = head.to_owned();
-            for (k, v) in attrs_of(body).filter(|a| a.0 != name) {
-                new.push_str(&format!(" {k}=\"{}\"", v.replace('"', "&quot;")));
-            }
-            if let Some(v) = &value {
-                new.push_str(&format!(" {name}=\"{}\"", esc(v)));
-            }
-            if body.len() < end - start {
-                new.push('/');
-            }
-            let bytes = format!("{}{new}{}", &xml[..start], &xml[end..]).into_bytes();
-            *b = Arc::new(Blob {
-                name: b.name.clone(),
-                ext: b.ext.clone(),
-                ctype: b.ctype.clone(),
-                links: b.links.clone(),
-                bytes,
-            });
-        }
+        crate::ctlmake::put(x, id, name, value.as_deref());
     }
 
     /// コントロールを `w` × `h` DIP の枠に描く（コントロールでなければ `None`）。

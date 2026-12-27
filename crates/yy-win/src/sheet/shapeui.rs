@@ -91,7 +91,7 @@ impl App {
     }
 
     /// 表の左・上へはみ出した図を、大きさを変えずに端へ寄せる量。
-    fn inside(&self, list: &[Frame]) -> (f32, f32) {
+    pub(super) fn inside(&self, list: &[Frame]) -> (f32, f32) {
         let o = self.chart_corner(&Corner::default());
         let min = list
             .iter()
@@ -109,6 +109,8 @@ impl App {
             if b.sheets[sheet].shapes.len() > before {
                 // 写したスライサーに、自分の設定を付ける
                 b.tidy_slicers();
+                // 写したコントロールにも
+                b.tidy_controls();
             }
             Ok(())
         });
@@ -233,11 +235,17 @@ impl App {
 
     /// 引いている大きさの、新しい図形。
     pub(super) fn drafted(&self, m: &Moving) -> Option<(Object, Frame, Vec<Edit>)> {
-        let k = KINDS.get(self.charts.draft?)?;
+        // コントロールは、引いている間は四角で見せる
+        let k = match self.charts.draft? {
+            d if super::ctlui::kind(d).is_some() => KINDS.iter().find(|k| k.preset() == "rect"),
+            d => KINDS.get(d),
+        }?;
         let point = self.painter.point();
         let (a, mut b) = (m.start, m.now);
         if !m.moved {
-            b = (a.0 + SIZE * point, a.1 + SIZE * point);
+            let size = self.charts.draft.and_then(super::ctlui::kind);
+            let (w, h) = size.map_or((SIZE, SIZE), yy_sheet::ctlmake::default_size);
+            b = (a.0 + w * point, a.1 + h * point);
         }
         let shift = held(VK_SHIFT) && m.moved;
         let mut after = Vec::new();
@@ -293,6 +301,10 @@ impl App {
         let made = self.drafted(m);
         let kind = self.charts.draft.take();
         let Some((o, f, after)) = made else { return };
+        if let Some(k) = kind.and_then(super::ctlui::kind) {
+            self.control_add(k, f);
+            return;
+        }
         if !self.add_items(vec![(Item::Shape(Box::new(o)), f)], "図形を作れ", &after) {
             return;
         }
@@ -452,6 +464,10 @@ impl App {
     /// 文書を替えた: 写した図形は使えるが、セルを見るグラフは貼り付けられない。
     pub(super) fn clip_kept(&mut self) -> Option<Clip> {
         let mut c = self.charts.clip.take()?;
+        // コントロールの設定は、元のブックにある
+        let part =
+            |i: &Item| matches!(i, Item::Shape(o) if matches!(o.sort(), shape::Sort::Control(_)));
+        c.items.retain(|(i, _)| !part(i));
         for (i, _) in &mut c.items {
             if let Item::Shape(o) = i {
                 self.unlink(o, c.sheet);
@@ -899,6 +915,18 @@ pub(super) fn insert_menu() -> Result<HMENU> {
                 &HSTRING::from(name),
             )?;
         }
+        AppendMenuW(m, MF_SEPARATOR, 0, None)?;
+        let h = CreatePopupMenu()?;
+        for (i, (_, name)) in super::ctlui::KINDS.iter().enumerate() {
+            let id = usize::from(super::ctlui::ID_NEW) + i;
+            AppendMenuW(h, MF_STRING, id, &HSTRING::from(*name))?;
+        }
+        AppendMenuW(
+            m,
+            MF_POPUP,
+            h.0 as usize,
+            &HSTRING::from("フォームの部品(&O)"),
+        )?;
         Ok(m)
     }
 }
@@ -968,9 +996,16 @@ pub(super) fn command(id: u16) -> bool {
     if super::picui::command(id) {
         return true;
     }
-    if let Some(i) = id.checked_sub(ID_KIND).map(usize::from)
-        && i < KINDS.len()
-    {
+    if id == super::ctlui::ID_SETUP {
+        super::ctlui::setup();
+        return true;
+    }
+    let part = id.checked_sub(super::ctlui::ID_NEW).map(usize::from);
+    let part = part.filter(|i| *i < super::ctlui::KINDS.len());
+    if let Some(i) = part.map(|i| i + super::ctlui::DRAFT).or_else(|| {
+        let i = id.checked_sub(ID_KIND).map(usize::from)?;
+        (i < KINDS.len()).then_some(i)
+    }) {
         with(|a| {
             a.end_edit(true);
             a.charts.draft = Some(i);

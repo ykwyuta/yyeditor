@@ -383,7 +383,23 @@ fn save_to(
         let shapes = x.vml.iter().filter(|v| live.contains(&v.0));
         let mut own = Rels::default();
         let shapes = shapes
-            .map(|v| own.frag(&v.1, &mut out))
+            .map(|v| {
+                let o = s.shapes.iter().find(|o| control_id(&o.xml) == Some(v.0));
+                // 文字は、枠の図形で変える
+                match o.and_then(|o| crate::ctlmake::sync_text(&v.1.xml, o)) {
+                    Some(xml) => {
+                        let links = v.1.links.clone();
+                        own.frag(
+                            &crate::extra::Frag {
+                                xml: xml.into(),
+                                links,
+                            },
+                            &mut out,
+                        )
+                    }
+                    None => own.frag(&v.1, &mut out),
+                }
+            })
             .collect::<io::Result<Vec<_>>>()?;
         if !x.notes.is_empty() || !shapes.is_empty() {
             let kept: Vec<&str> = shapes.iter().map(String::as_str).collect();
