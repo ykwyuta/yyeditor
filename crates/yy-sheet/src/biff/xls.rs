@@ -135,7 +135,7 @@ fn reading(b: &[u8], whole: usize, o: &mut String) -> Option<()> {
     for _ in 0..n {
         runs.push([r.u16()?, r.u16()?, r.u16()?]);
     }
-    if runs.is_empty() {
+    if runs.is_empty() && !t.is_empty() {
         // 範囲がなければ、文字列の全体に振る
         runs.push([0, 0, whole as u16]);
     }

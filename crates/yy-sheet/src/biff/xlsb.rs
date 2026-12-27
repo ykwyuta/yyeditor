@@ -415,7 +415,7 @@ fn string_item(r: &mut Rd<'_>, fonts: &[Font]) -> Option<String> {
             // 読みの始め・もとの字の始めと数
             list.push([r.u16()?, r.u16()?, r.u16()?]);
         }
-        if list.is_empty() {
+        if list.is_empty() && !read.is_empty() {
             // 範囲がなければ、文字列の全体に振る
             list.push([0, 0, s.encode_utf16().count() as u16]);
         }

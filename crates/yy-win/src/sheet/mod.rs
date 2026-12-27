@@ -3286,7 +3286,7 @@ fn extension(p: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// Excel のファイル（`.xls`・`.xlsb` は、開けないことを知らせるために含める）。
+/// Excel のファイル（保存できるのは `.xlsx` だけ）。
 fn is_excel_path(p: &Path) -> bool {
     matches!(
         extension(p).as_str(),
