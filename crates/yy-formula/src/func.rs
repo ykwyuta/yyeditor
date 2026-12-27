@@ -458,7 +458,8 @@ fn sum(args: &[Expr], cx: &Context<'_>) -> Val {
         return Val::Err(Error::Value);
     }
     let mut total = 0.0;
-    for e in args {
+    for (i, e) in args.iter().enumerate() {
+        let first = i == 0;
         let a = resolve(e, cx).firsts(cx).arg(cx);
         match &a {
             Arg::V(v) if !matches!(v, Val::Array(_)) => {
@@ -472,11 +473,21 @@ fn sum(args: &[Expr], cx: &Context<'_>) -> Val {
             }
             _ => {
                 let mut err = None;
-                each_cell_any_order(&a, cx, &mut |c| match c {
+                let mut add = |c: Cell<'_>| match c {
                     Cell::Num(n) => total += n,
                     Cell::Err(e) if err.is_none() => err = Some(e),
                     _ => {}
-                });
+                };
+                match &a {
+                    // 累計（`SUM(A$1:A9)`・`SUM(A$1:A10)`…）は、前の合計の続きから足す
+                    Arg::R(sheet, Some(area)) if first && area.cols() == 1 => {
+                        match cx.cache.and_then(|m| m.running_sum(cx.grid, *sheet, area)) {
+                            Some((sum, e)) => (total, err) = (sum, e),
+                            None => each_cell_any_order(&a, cx, &mut add),
+                        }
+                    }
+                    _ => each_cell_any_order(&a, cx, &mut add),
+                }
                 if let Some(e) = err {
                     return Val::Err(e);
                 }

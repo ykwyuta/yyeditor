@@ -31,6 +31,7 @@ use crate::store::{Region, Store};
 use crate::style::{Layer, Styles};
 use crate::tables::{ColumnInfo, TableDef};
 use crate::value::Value;
+use crate::yysmore::{Ext14, Ext15, ext14, ext15, put14, put15, uses_parts};
 
 pub const MAGIC: &[u8; 8] = b"YYSHEET\0";
 pub const END_MAGIC: &[u8; 8] = b"YYSEND01";
@@ -138,10 +139,10 @@ struct NameDir {
 }
 
 /// 式と、計算できない式の値。
-type RefDir = (String, Option<crate::formula::Kept>);
+pub(crate) type RefDir = (String, Option<crate::formula::Kept>);
 
 #[derive(Serialize, Deserialize)]
-struct ChartDir {
+pub(crate) struct ChartDir {
     name: String,
     kind: ChartKind,
     stacking: Stacking,
@@ -170,18 +171,38 @@ struct SeriesDir {
     lines: bool,
 }
 
-fn ref_dir(f: &Formula) -> RefDir {
+pub(crate) fn ref_dir(f: &Formula) -> RefDir {
     (f.text.to_string(), f.kept.as_deref().cloned())
 }
 
-fn dir_ref(d: RefDir) -> Formula {
+pub(crate) fn dir_ref(d: RefDir) -> Formula {
     let mut f = Formula::parse_kept(&d.0);
     f.kept = d.1.map(Arc::new);
     f
 }
 
+/// 9 つ目・12 個目の記録に置くグラフ。
+fn old_charts(s: &Sheet) -> impl Iterator<Item = &Chart> {
+    s.charts.iter().filter(|c| !crate::yysmore::new_chart(c))
+}
+
+impl ChartMore {
+    pub(crate) fn of(c: &Chart) -> ChartMore {
+        ChartMore {
+            place: c.place,
+            bars: c.bars,
+            ranges: c.ranges,
+            z: c.z,
+        }
+    }
+
+    pub(crate) fn put(self, c: &mut Chart) {
+        (c.place, c.bars, c.ranges, c.z) = (self.place, self.bars, self.ranges, self.z);
+    }
+}
+
 impl ChartDir {
-    fn of(c: &Chart) -> ChartDir {
+    pub(crate) fn of(c: &Chart) -> ChartDir {
         ChartDir {
             name: c.name.to_string(),
             kind: c.kind,
@@ -221,7 +242,7 @@ impl ChartDir {
         }
     }
 
-    fn chart(self) -> Chart {
+    pub(crate) fn chart(self) -> Chart {
         Chart {
             name: self.name.into(),
             kind: self.kind,
@@ -253,8 +274,13 @@ impl ChartDir {
                     color: s.color,
                     markers: s.markers,
                     lines: s.lines,
+                    sizes: None,
+                    labels: None,
+                    label_code: None,
+                    trends: Vec::new(),
                 })
                 .collect(),
+            ..Chart::default()
         }
     }
 }
@@ -276,6 +302,262 @@ struct Ext11 {
     rubies: Vec<crate::ruby::Ruby>,
     /// シートの番号と、セル
     cells: Vec<(u32, Vec<RubyCell>)>,
+}
+
+/// 12 個目の追加の記録: 既定の寸法と、図の置き方。
+#[derive(Serialize, Deserialize, Default)]
+struct Ext12 {
+    fonts: Vec<crate::geom::BaseFont>,
+    /// （シートの番号, フォントの番号, 既定の寸法）
+    bases: Vec<(u32, u32, crate::geom::Base)>,
+    /// 9 つ目の記録のグラフと同じ順
+    charts: Vec<ChartMore>,
+    /// 画像（拡張子と中身）
+    media: Vec<(String, Vec<u8>)>,
+    /// （シートの番号, 図形）
+    shapes: Vec<(u32, ShapeDir)>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ShapeDir {
+    name: String,
+    from: Corner,
+    to: Corner,
+    place: crate::geom::Placement,
+    z: u32,
+    xml: String,
+    client: String,
+    text_links: Vec<String>,
+    links: Vec<(String, TargetDir)>,
+}
+
+#[derive(Serialize, Deserialize)]
+enum TargetDir {
+    Media(u32),
+    Url(String, bool),
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ChartMore {
+    place: crate::geom::Placement,
+    bars: crate::chart::Bars,
+    ranges: [crate::chart::AxisRange; 3],
+    z: u32,
+}
+
+fn ext12(book: &Workbook) -> Ext12 {
+    use crate::shape::Target;
+    let sheets = || book.sheets.iter().enumerate();
+    let mut fonts: Vec<crate::geom::BaseFont> = Vec::new();
+    let mut bases = Vec::new();
+    for (i, s) in sheets() {
+        let Some(b) = &s.base else { continue };
+        let k = fonts.iter().position(|f| *f == *b.font).unwrap_or_else(|| {
+            fonts.push((*b.font).clone());
+            fonts.len() - 1
+        });
+        bases.push((i as u32, k as u32, (**b).clone()));
+    }
+    let mut media = Vec::new();
+    let mut index: HashMap<*const crate::shape::Media, u32> = HashMap::new();
+    let mut shapes = Vec::new();
+    for (i, s) in sheets() {
+        for c in s.shapes.iter().filter(|c| !uses_parts(c)) {
+            let links = c.links.iter().map(|l| {
+                let to = match &l.to {
+                    Target::Media(m) => {
+                        TargetDir::Media(*index.entry(Arc::as_ptr(m)).or_insert_with(|| {
+                            media.push((m.ext.clone(), m.bytes.clone()));
+                            media.len() as u32 - 1
+                        }))
+                    }
+                    Target::Url { target, external } => TargetDir::Url(target.clone(), *external),
+                    // 上で除いている
+                    Target::Part(_) => TargetDir::Url(String::new(), true),
+                };
+                (l.kind.clone(), to)
+            });
+            let links = links.collect();
+            let dir = ShapeDir {
+                name: c.name.to_string(),
+                from: c.from,
+                to: c.to,
+                place: c.place,
+                z: c.z,
+                xml: c.xml.to_string(),
+                client: c.client.clone(),
+                text_links: c.text_links.iter().map(|f| f.text.to_string()).collect(),
+                links,
+            };
+            shapes.push((i as u32, dir));
+        }
+    }
+    Ext12 {
+        fonts,
+        bases,
+        media,
+        shapes,
+        charts: sheets()
+            .flat_map(|(_, s)| s.charts.iter())
+            .filter(|c| !crate::yysmore::new_chart(c))
+            .map(ChartMore::of)
+            .collect(),
+    }
+}
+
+/// 13 個目の追加の記録: 書式の残り・結合・非表示・文字ごとの書式・条件付き書式・テーブルの見た目。
+#[derive(Serialize, Deserialize, Default)]
+struct Ext13 {
+    /// （シートの番号, 層の番号, 残りの項目, 横の配置, 罫線）。横の配置と罫線は、前の版で読めない種類が
+    /// あるときだけ
+    layers: Vec<(u32, u32, LayerMore)>,
+    sheets: Vec<(u32, SheetMore)>,
+    /// ブックに書かれていたテーブルの見た目（`styles.xml` の形）
+    looks: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct LayerMore {
+    more: crate::style::More,
+    align: Option<crate::style::HAlign>,
+    border: Option<[Option<crate::style::Line>; 4]>,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct SheetMore {
+    merges: Vec<crate::style::Rect>,
+    hidden_rows: crate::ranges::Ranges,
+    filtered_rows: crate::ranges::Ranges,
+    hidden_cols: crate::ranges::Ranges,
+    rich: Vec<(u64, u32, crate::rich::RichDir)>,
+    no_grid: bool,
+    tab: Option<u32>,
+    /// 条件付き書式（`.xlsx` と同じ形の XML）
+    conds: String,
+}
+
+/// 前の版でも読める形にした層と、失われる分。
+fn plain_layer(l: &crate::style::Layer) -> (crate::style::Layer, Option<LayerMore>) {
+    use crate::style::{HAlign, LineStyle};
+    let mut out = l.clone();
+    let mut more = LayerMore {
+        more: l.style.more.clone(),
+        align: None,
+        border: None,
+    };
+    if let Some(a) = l.style.align
+        && !matches!(
+            a,
+            HAlign::General | HAlign::Left | HAlign::Center | HAlign::Right
+        )
+    {
+        more.align = Some(a);
+        out.style.align = Some(match a {
+            HAlign::Fill | HAlign::Justify => HAlign::Left,
+            _ => HAlign::Center,
+        });
+    }
+    for x in out.style.border.iter_mut().flatten() {
+        let old = match x.style {
+            LineStyle::Hair => LineStyle::Dotted,
+            LineStyle::DashDot | LineStyle::DashDotDot => LineStyle::Dashed,
+            LineStyle::MediumDashed
+            | LineStyle::MediumDashDot
+            | LineStyle::MediumDashDotDot
+            | LineStyle::SlantDashDot => LineStyle::Medium,
+            _ => continue,
+        };
+        x.style = old;
+        more.border = Some(l.style.border);
+    }
+    let empty = more.more.is_empty() && more.align.is_none() && more.border.is_none();
+    (out, (!empty).then_some(more))
+}
+
+fn ext13(book: &Workbook) -> Ext13 {
+    let mut out = Ext13::default();
+    for (i, s) in book.sheets.iter().enumerate() {
+        for (k, l) in s.styles.layers().iter().enumerate() {
+            if let Some(m) = plain_layer(l).1 {
+                out.layers.push((i as u32, k as u32, m));
+            }
+        }
+        let more = SheetMore {
+            merges: s.merges.to_vec(),
+            hidden_rows: s.hidden_rows.clone(),
+            filtered_rows: s.filtered_rows.clone(),
+            hidden_cols: s.hidden_cols.clone(),
+            rich: s.rich.iter().map(|(&(r, c), x)| (r, c, x.dir())).collect(),
+            no_grid: s.no_grid,
+            tab: s.tab,
+            conds: if s.conds.is_empty() {
+                String::new()
+            } else {
+                crate::xlsx::cond::to_text(&s.conds)
+            },
+        };
+        let empty = more.merges.is_empty()
+            && more.hidden_rows.is_empty()
+            && more.filtered_rows.is_empty()
+            && more.hidden_cols.is_empty()
+            && more.rich.is_empty()
+            && !more.no_grid
+            && more.tab.is_none()
+            && more.conds.is_empty();
+        if !empty {
+            out.sheets.push((i as u32, more));
+        }
+    }
+    if !book.table_looks.is_empty() {
+        out.looks = crate::xlsx::styles::looks_text(&book.table_looks);
+    }
+    out
+}
+
+/// 13 個目の記録をブックに入れる（壊れた値は使わない）。
+fn put13(book: &mut Workbook, ext: Ext13) {
+    for (i, k, m) in ext.layers {
+        let Some(s) = book.sheets.get_mut(i as usize) else {
+            continue;
+        };
+        if let Some(l) = s.styles.layer_mut(k as usize) {
+            l.style.more = m.more;
+            if m.align.is_some() {
+                l.style.align = m.align;
+            }
+            if let Some(b) = m.border {
+                l.style.border = b;
+            }
+        }
+    }
+    for (i, m) in ext.sheets {
+        let Some(s) = book.sheets.get_mut(i as usize) else {
+            continue;
+        };
+        s.merges = Arc::new(
+            m.merges
+                .into_iter()
+                .filter(|r| r.top <= r.bottom && r.left <= r.right)
+                .collect(),
+        );
+        s.hidden_rows = m.hidden_rows;
+        s.filtered_rows = m.filtered_rows;
+        s.hidden_cols = m.hidden_cols;
+        s.rich = Arc::new(
+            m.rich
+                .into_iter()
+                .map(|(r, c, x)| ((r, c), Arc::new(x.rich())))
+                .collect(),
+        );
+        s.no_grid = m.no_grid;
+        s.tab = m.tab;
+        if !m.conds.is_empty() {
+            s.conds = Arc::new(crate::xlsx::cond::from_text(&m.conds).unwrap_or_default());
+        }
+    }
+    if !ext.looks.is_empty() {
+        book.table_looks = Arc::new(crate::xlsx::styles::looks_from(&ext.looks));
+    }
 }
 
 fn ext11(book: &Workbook) -> Ext11 {
@@ -329,12 +611,17 @@ impl TableDir {
                 .columns
                 .into_iter()
                 .map(|(_, total, formula)| ColumnInfo {
+                    id: 0,
                     total: total.map(Arc::from),
                     formula: formula.map(|f| Formula::parse_kept(&f)),
                 })
                 .collect(),
             style: self.style,
             filter: self.filter,
+            tests: Vec::new(),
+            sort: Vec::new(),
+            id: 0,
+            query: None,
         })
     }
 }
@@ -356,6 +643,7 @@ impl LinkDir {
         Link {
             name: self.name.into(),
             target: self.target.into(),
+            raw: None,
             sheets: self
                 .sheets
                 .into_iter()
@@ -458,7 +746,7 @@ fn ext9(book: &Workbook) -> Ext9 {
             }
         }
         out.charts
-            .extend(s.charts.iter().map(|c| (i as u32, ChartDir::of(c))));
+            .extend(old_charts(s).map(|c| (i as u32, ChartDir::of(c))));
     }
     out
 }
@@ -765,7 +1053,10 @@ fn write_into(
             .iter()
             .enumerate()
             .filter(|(_, s)| !s.styles.is_empty())
-            .map(|(i, s)| (i as u32, s.styles.layers().to_vec()))
+            .map(|(i, s)| {
+                let layers = s.styles.layers().iter();
+                (i as u32, layers.map(|l| plain_layer(l).0).collect())
+            })
             .collect(),
     };
     bytes.extend(postcard::to_allocvec(&ext2).map_err(|e| invalid(&e.to_string()))?);
@@ -876,6 +1167,10 @@ fn write_into(
     bytes.extend(postcard::to_allocvec(&ext9(book)).map_err(|e| invalid(&e.to_string()))?);
     bytes.extend(postcard::to_allocvec(&ext10(book)).map_err(|e| invalid(&e.to_string()))?);
     bytes.extend(postcard::to_allocvec(&ext11(book)).map_err(|e| invalid(&e.to_string()))?);
+    bytes.extend(postcard::to_allocvec(&ext12(book)).map_err(|e| invalid(&e.to_string()))?);
+    bytes.extend(postcard::to_allocvec(&ext13(book)).map_err(|e| invalid(&e.to_string()))?);
+    bytes.extend(postcard::to_allocvec(&ext14(book)).map_err(|e| invalid(&e.to_string()))?);
+    bytes.extend(postcard::to_allocvec(&ext15(book)).map_err(|e| invalid(&e.to_string()))?);
     let dir_off = store.append(&bytes)?;
     let mut trailer = Vec::with_capacity(TRAILER as usize);
     trailer.extend_from_slice(&dir_off.to_le_bytes());
@@ -905,6 +1200,10 @@ type Exts = (
     Ext9,
     Ext10,
     Ext11,
+    Ext12,
+    Ext13,
+    Ext14,
+    Ext15,
 );
 
 fn read_dir(store: &Store) -> io::Result<(Dir, Exts, u64)> {
@@ -948,11 +1247,16 @@ fn read_dir(store: &Store) -> io::Result<(Dir, Exts, u64)> {
         let (ext8, rest): (Ext8, &[u8]) = postcard::take_from_bytes(rest).unwrap_or_default();
         let (ext9, rest): (Ext9, &[u8]) = postcard::take_from_bytes(rest).unwrap_or_default();
         let (ext10, rest): (Ext10, &[u8]) = postcard::take_from_bytes(rest).unwrap_or_default();
-        let (ext11, _): (Ext11, &[u8]) = postcard::take_from_bytes(rest).unwrap_or_default();
+        let (ext11, rest): (Ext11, &[u8]) = postcard::take_from_bytes(rest).unwrap_or_default();
+        let (ext12, rest): (Ext12, &[u8]) = postcard::take_from_bytes(rest).unwrap_or_default();
+        let (ext13, rest): (Ext13, &[u8]) = postcard::take_from_bytes(rest).unwrap_or_default();
+        let (ext14, rest): (Ext14, &[u8]) = postcard::take_from_bytes(rest).unwrap_or_default();
+        let (ext15, _): (Ext15, &[u8]) = postcard::take_from_bytes(rest).unwrap_or_default();
         Some((
             d,
             (
-                ext, ext2, ext3, ext4, ext5, ext6, ext7, ext8, ext9, ext10, ext11,
+                ext, ext2, ext3, ext4, ext5, ext6, ext7, ext8, ext9, ext10, ext11, ext12, ext13,
+                ext14, ext15,
             ),
             off,
         ))
@@ -993,8 +1297,27 @@ fn read_dir(store: &Store) -> io::Result<(Dir, Exts, u64)> {
 /// 開く。
 pub fn open(ctx: Arc<Context>, path: &Path) -> io::Result<Document> {
     let store = Store::open(path)?;
-    let (dir, (ext, ext2, ext3, ext4, ext5, ext6, ext7, ext8, ext9, ext10, ext11), dir_off) =
-        read_dir(&store)?;
+    let (
+        dir,
+        (
+            ext,
+            ext2,
+            ext3,
+            ext4,
+            ext5,
+            ext6,
+            ext7,
+            ext8,
+            ext9,
+            ext10,
+            ext11,
+            ext12,
+            ext13,
+            ext14,
+            ext15,
+        ),
+        dir_off,
+    ) = read_dir(&store)?;
     let chunks: Vec<Arc<Chunk>> = dir
         .chunks
         .iter()
@@ -1136,10 +1459,82 @@ pub fn open(ctx: Arc<Context>, path: &Path) -> io::Result<Document> {
             f.kept = Some(Arc::new(k));
         }
     }
+    let mut more = ext12.charts.into_iter();
     for (i, c) in ext9.charts {
+        let more = more.next();
         if let Some(s) = sheets.get_mut(i as usize) {
-            Arc::make_mut(&mut s.charts).push(c.chart());
+            let mut c = c.chart();
+            match more {
+                Some(m) => m.put(&mut c),
+                None => {
+                    // 前の版のファイル
+                    c.bars = crate::chart::Bars::of(c.kind, c.stacking);
+                    c.z = s.charts.len() as u32;
+                }
+            }
+            Arc::make_mut(&mut s.charts).push(c);
         }
+    }
+    let fonts: Vec<Arc<crate::geom::BaseFont>> = ext12.fonts.into_iter().map(Arc::new).collect();
+    for (i, f, mut b) in ext12.bases {
+        if let Some(s) = sheets.get_mut(i as usize)
+            && let Some(f) = fonts.get(f as usize)
+            && b.usable()
+        {
+            b.font = f.clone();
+            s.base = Some(Arc::new(b));
+        }
+    }
+    let look = fonts
+        .iter()
+        .find(|f| !f.theme.is_empty())
+        .and_then(|f| crate::shape::Look::read(f.theme.as_bytes()).ok())
+        .unwrap_or_default();
+    // 前の版は、ラベル・近似曲線・文字の書式を元の XML の中だけに持っていた
+    for s in &mut sheets {
+        if s.charts.iter().any(|c| c.raw.is_some()) {
+            for c in Arc::make_mut(&mut s.charts) {
+                crate::xlsx::reread(c, &look.theme);
+            }
+        }
+    }
+    let media: Vec<Arc<crate::shape::Media>> = ext12
+        .media
+        .into_iter()
+        .map(|(ext, bytes)| Arc::new(crate::shape::Media { ext, bytes }))
+        .collect();
+    for (i, d) in ext12.shapes {
+        let Some(s) = sheets.get_mut(i as usize) else {
+            continue;
+        };
+        let links = d.links.into_iter().map(|(kind, to)| {
+            let to = match to {
+                TargetDir::Media(k) => crate::shape::Target::Media(media.get(k as usize)?.clone()),
+                TargetDir::Url(target, external) => crate::shape::Target::Url { target, external },
+            };
+            Some(crate::shape::Link { kind, to })
+        });
+        let Some(links) = links.collect::<Option<Vec<_>>>() else {
+            continue;
+        };
+        let view = crate::shape::view(&d.xml, &links, &look);
+        Arc::make_mut(&mut s.shapes).push(crate::shape::Object {
+            name: d.name.into(),
+            from: d.from,
+            to: d.to,
+            place: d.place,
+            z: d.z,
+            view: Arc::new(view),
+            xml: d.xml.into(),
+            links,
+            client: d.client,
+            text_links: d
+                .text_links
+                .iter()
+                .map(|t| Formula::parse_kept(t))
+                .collect(),
+            charts: Vec::new(),
+        });
     }
     let mut names = Vec::new();
     for n in ext9.names {
@@ -1181,8 +1576,18 @@ pub fn open(ctx: Arc<Context>, path: &Path) -> io::Result<Document> {
         } else {
             DateSystem::D1900
         },
+        table_looks: Arc::default(),
+        caches: Arc::default(),
+        exts: Arc::default(),
+        outside: None,
+        iterate: None,
+        theme_colors: Arc::default(),
+        protect: None,
     };
     let mut book = book;
+    put13(&mut book, ext13);
+    put14(&mut book, ext14, &look);
+    put15(&mut book, ext15);
     crate::formula::recalc(&mut book, &ctx);
     let mut doc = Document::with_book(ctx, book);
     doc.file = Some(store);
@@ -1230,7 +1635,9 @@ mod tests {
             date_system: DateSystem::D1900,
             names: Default::default(),
             links: Default::default(),
+            table_looks: Default::default(),
             file: None,
+            ..Workbook::default()
         }
     }
 
@@ -1282,13 +1689,25 @@ mod tests {
 
     #[test]
     fn keeps_furigana_and_moves_it_with_cells() {
-        use crate::ruby::{Kind, Ruby};
+        use crate::ruby::{Align, Face, Kind, Ruby};
         let ctx = Context::for_tests();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("r.yys");
         let mut b = Workbook::default();
         let ruby = |t: &str, read: &str| {
-            Arc::new(Ruby::new(t, vec![(0, 1, read.into())], Kind::Katakana).unwrap())
+            let mut x = Ruby::new(t, vec![(0, 1, read.into())], Kind::Katakana).unwrap();
+            if read == "アズマ" {
+                x.look.show = true;
+                x.look.align = Align::Spread;
+                x.look.face = Some(Face {
+                    name: "游明朝".into(),
+                    size: 750,
+                    bold: true,
+                    italic: false,
+                    color: Some(0xFF),
+                });
+            }
+            Arc::new(x)
         };
         let s = &mut b.sheets[0];
         for (r, read) in [(1, "ひがし"), (3, "アズマ")] {
@@ -1302,6 +1721,7 @@ mod tests {
         let mut doc = Document::with_book(ctx.clone(), b);
         save(&mut doc, &path, &mut |_, _| true).unwrap();
         let mut d = open(ctx.clone(), &path).unwrap();
+        assert_eq!(d.book.sheets[0].rubies, doc.book.sheets[0].rubies);
         d.edit(|b, ctx| b.edit_rows_cols(ctx, 0, yy_formula::Edit::InsertRows(2, 5)))
             .unwrap();
         d.edit(|b, ctx| b.edit_rows_cols(ctx, 0, yy_formula::Edit::InsertCols(0, 1)))

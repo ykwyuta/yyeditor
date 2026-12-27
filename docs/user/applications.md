@@ -64,17 +64,22 @@ By default, transfers use the host's SFTP / SCP facilities without deploying yy-
 
 A spreadsheet application that reads and writes CSV / TSV, Excel `.xlsx`, its native `.yys` format, and fixed-length files defined by COBOL layouts. Data is stored by column and loaded as needed to handle large numbers of rows.
 
-- **Table editing**: Cell and formula-bar input, IME, multiple sheets, copy and paste, row and column insertion and deletion, undo / redo, fill handles, search and replace, and transposed paste.
+- **Table editing**: Cell and formula-bar input, IME, multiple sheets (add, rename, copy, reorder, and delete), copy and paste with formulas and formatting, a toolbar that follows the selection, row and column insertion and deletion, undo / redo, fill handles, search and replace, and transposed paste.
 - **Data processing**: Filtering by multiple conditions, sorting by multiple keys, duplicate removal, and column types. Manually entered or pasted ranges can be converted to tables for filtering and sorting.
 - **Formulas**: Arithmetic, cell references, and about 510 Excel-compatible functions for lookup, aggregation, text, dates, statistics, finance, databases, engineering, complex numbers, and regular expressions (functions that need the web or an external connection are not calculated; values saved in `.xlsx` files are kept). Table references (`Table1[Amount]`), 3-D references (`Sheet1:Sheet3!A1`), and saved values of external workbooks work in `.xlsx` files. Supports dynamic-array spills and dependency-based recalculation.
-- **Formatting**: Excel-compatible number, date, time, and Japanese-era formats, text colors, fills, bold and italic text, alignment, and borders.
-- **Excel files**: Open, edit, and save `.xlsx`, keeping values, formulas, number formats, basic formatting, defined names, and charts. Items that are not carried over, such as merged cells, conditional formatting, images, and macros, are listed on opening and confirmed before overwriting.
-- **Charts**: Insert column, bar, line, area, pie, doughnut, and scatter charts; move, resize, and change them.
+- **Formatting**: Excel-compatible number, date, time, and Japanese-era formats, fonts, text colors, fills, underlines, alignment and wrapping, borders, merged cells, and conditional formatting (including data bars, color scales, and icon sets).
+- **Excel files**: Open, edit, and save `.xlsx`, keeping values, formulas, number formats, formatting, conditional formatting, merged cells, defined names, charts, shapes, lines, ink, form controls, SmartArt, and images. Data validation, notes and comments, hyperlinks, sheet protection, sparklines, and page setup are also kept and can be edited. Values from external workbooks are updated only when you ask. `.xlsb`, `.xls`, and password-protected `.xlsx` files can also be opened (and saved as `.xlsx`). Items that are not carried over, such as macros, are listed on opening and confirmed before overwriting.
+- **PivotTables**: Create and refresh, summarize and show values as, filter, group dates and numbers, add calculated fields and items, and use slicers and timelines.
+- **What-if analysis**: Data tables, scenarios, and iterative calculation.
+- **Tables and names**: Create tables that expand automatically, total rows, and defined names.
+- **Charts**: 15 chart types including column, line, pie, scatter, radar, bubble, waterfall, treemap, histogram, and box plot, with data labels, trendlines, and secondary axes.
+- **Printing**: Preview, print, and save as PDF, with paper, margin, header, print-area, and page-break settings.
+- **Shapes**: Draw more than 60 kinds of shapes, lines, callouts, and text boxes; move, rotate, reshape, recolor, copy, and edit their text.
 - **Delimited data**: Import with inferred encoding, delimiter, headers, and column types. Supports quoted fields and embedded line breaks, as well as delimiters based on control characters such as US / RS.
 - **Fixed-length data**: Display COBOL copybook fields as columns. Edit text, zoned decimal, packed decimal (COMP-3), binary numbers, and other field types, and export in MS932 / EBCDIC. Supports multiple layouts, layout catalogs, and COBOL MOVE-style conversions.
 - **Remote files**: Open and save spreadsheet data on SSH hosts through shared workspaces. Uses SFTP by default, with optional agent support.
 
-The native `.yys` format saves changes by appending modified data. The application implements a subset of Excel. The help lists the `.xlsx` content and functions that are not supported. `.xls` and `.xlsb` files cannot be opened.
+The native `.yys` format saves changes by appending modified data. The application implements a subset of Excel. The help lists the `.xlsx` content and functions that are not supported. Only the values of PivotTables and external data connections are read from `.xls` and `.xlsb` files.
 
 See the [yysheet help](../../crates/yy-win/help/sheet.md) (Japanese), or press F1 in the application, for instructions and the function reference.
 
@@ -163,7 +168,7 @@ yyfilemanager stores jobs, indexes, and operation records in `filemanager/` unde
 
 Distributed under the [GNU General Public License v3 or later](../../COPYING) (GPL-3.0-or-later), with an [additional permission](../../COPYING.EXCEPTION) under GPL section 7 for linking and distributing the Microsoft Edge WebView2 Loader.
 
-Bundled third-party materials retain their own licenses.
+Bundled third-party materials retain their own licenses. The country and state outlines in yysheet are made with [Natural Earth](https://www.naturalearthdata.com/) (public domain).
 
 | Material | License / reference |
 | --- | --- |
@@ -171,6 +176,8 @@ Bundled third-party materials retain their own licenses.
 | Mermaid / KaTeX | MIT; licenses and versions are included in the [preview assets](../../crates/yy-preview/assets/) |
 | d3 | [ISC](../../crates/yy-preview/assets/LICENSE-d3.txt) |
 | EBCDIC conversion tables | Unicode License V3; generated from ICU mappings |
+| Oracle connections (oracledb) | UPL-1.0 or Apache-2.0; see the [license](../../vendor/oracledb/LICENSE.txt) |
+| Db2 connections (rust-db2-driver) | [MIT](../../vendor/rust-db2-driver/LICENSE) |
 | Microsoft Edge WebView2 Loader | Microsoft WebView2 SDK license; see the additional permission above |
 
 Ad blocking uses Brave's adblock crate (MPL-2.0). Refer to Cargo dependency metadata for the licenses of other dependencies.

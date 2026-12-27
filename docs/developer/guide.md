@@ -116,6 +116,7 @@ This check disables default features. The 3270 TLS backend, built-in SSH and dev
 | `yy-proto`, `yy-remote`, `yy-ssh` | Agent protocol, remote operations and transfers, and built-in SSH |
 | `yy-term` | Terminal core |
 | `yy-3270`, `yy-3270-tls`, `yy-3270-macro`, `yy-3270-mock` | 3270, TLS, macros, and a mock host for testing |
+| `yy-db` | Database reading for yysheet, with the same drivers as yydbmanager |
 | `yy-sheet`, `yy-formula`, `yy-numfmt`, `yy-cobol` | Spreadsheet storage and editing, formulas, display formats, and COBOL fixed-length data |
 | `yy-files` | Folder synchronization, catalogs, full-text indexes, file search, duplicate and version detection, deletion, and recovery |
 | `yy-browser`, `yy-adblock` | Browser input, profiles, routing rules, bookmarks, and ad blocking |

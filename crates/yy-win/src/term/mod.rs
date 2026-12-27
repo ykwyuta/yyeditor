@@ -15,7 +15,7 @@ mod ftdlg;
 mod links;
 mod macros;
 mod paint;
-mod printer;
+pub(crate) mod printer;
 mod pty;
 mod sessionmenu;
 mod textlog;

@@ -1,4 +1,4 @@
-//! 図（`drawingN.xml`）とグラフ（`chartN.xml`）の読み書き。
+//! グラフ（`chartN.xml`）の読み書き。
 //!
 //! 読んだグラフは、描くのに使う項目を取り出したうえで元の XML も残す。書き戻すときは参照（`<c:f>`）だけを
 //! 今の位置に置き換える。ほかの部品を参照する要素（外部のデータ・画像など）は外す。
@@ -9,219 +9,18 @@ use std::sync::Arc;
 
 use yy_formula::Expr;
 
-use super::read::{MAX_PART, rels};
-use super::styles::{Theme, hex, tint};
-use super::xml::{Event, Xml, esc, unescape};
-use super::zip::Zip;
-use super::{Lost, MAX_COLS, MAX_ROWS, PX, col_emu, row_emu};
+use super::chartlook::{details, labels_xml, legend_xml, text_xml, title_xml, trends_xml};
+use super::styles::{Theme, hex};
+use super::xml::{Elem, Event, Xml, attrs_of, esc, unescape};
 use crate::chart::{
-    Chart, ChartKind, Corner, Legend, MAX_CHARTS, MAX_POINTS, MAX_SERIES, RawChart, Series,
-    SeriesName, Stacking, points,
+    AxisRange, Bars, Chart, ChartKind, Legend, MAX_POINTS, MAX_SERIES, RawChart, Series,
+    SeriesName, Split, Stacking, TextLook, points,
 };
 use crate::formula::{Formula, Kept, find_name};
-use crate::{Context, Sheet, Value, Workbook};
+use crate::{Context, Value, Workbook};
 
 /// 元の XML を残すグラフの大きさの上限。
-const MAX_RAW: usize = 8 << 20;
-
-// ---- 図 --------------------------------------------------------------------------------
-
-#[derive(Default)]
-struct Anchor {
-    from: Mark,
-    to: Option<Mark>,
-    ext: Option<(f64, f64)>,
-    pos: Option<(f64, f64)>,
-    name: String,
-    rel: Option<String>,
-}
-
-#[derive(Clone, Copy, Default)]
-struct Mark {
-    col: u32,
-    row: u64,
-    dx: f64,
-    dy: f64,
-}
-
-/// EMU の座標を角の位置にする（`from` から右下へ数える）。
-fn walk(s: &Sheet, from: Corner, w: f64, h: f64) -> Corner {
-    let (mut c, mut r) = (from.col, from.row);
-    let mut x = f64::from(from.x) * col_emu(s, c) + w.max(0.0);
-    let mut y = f64::from(from.y) * row_emu(s, r) + h.max(0.0);
-    while x >= col_emu(s, c) && c + 1 < MAX_COLS {
-        x -= col_emu(s, c);
-        c += 1;
-    }
-    let mut n = 0;
-    while y >= row_emu(s, r) && r + 1 < MAX_ROWS && n < 100_000 {
-        y -= row_emu(s, r);
-        r += 1;
-        n += 1;
-    }
-    Corner {
-        row: r,
-        col: c,
-        x: (x / col_emu(s, c)).clamp(0.0, 1.0) as f32,
-        y: (y / row_emu(s, r)).clamp(0.0, 1.0) as f32,
-    }
-}
-
-impl Mark {
-    fn corner(self, s: &Sheet) -> Corner {
-        let col = self.col.min(MAX_COLS - 1);
-        let row = self.row.min(MAX_ROWS - 1);
-        let part = |d: f64, all: f64| {
-            if d.is_finite() {
-                (d / all).clamp(0.0, 1.0) as f32
-            } else {
-                0.0
-            }
-        };
-        Corner {
-            row,
-            col,
-            x: part(self.dx, col_emu(s, col)),
-            y: part(self.dy, row_emu(s, row)),
-        }
-    }
-}
-
-/// 図からグラフを読む（画像・図形は数えるだけ）。
-pub(super) fn read(
-    zip: &Zip,
-    part: &str,
-    index: usize,
-    book: &Workbook,
-    theme: &Theme,
-    lost: &mut Lost,
-) -> io::Result<Vec<Chart>> {
-    let Some(b) = zip.read(part, MAX_PART)? else {
-        return Ok(Vec::new());
-    };
-    let links = rels(zip, part)?;
-    let sheet = &book.sheets[index];
-    let mut out = Vec::new();
-    let mut x = Xml::new(&b[..]);
-    let mut anchor: Option<Anchor> = None;
-    // `from`・`to` の中か
-    let mut to = false;
-    let mut field: Option<&'static str> = None;
-    loop {
-        match x.next()? {
-            Event::Eof => return Ok(out),
-            Event::Text(t) => {
-                let Some(a) = &mut anchor else { continue };
-                let m = if to {
-                    a.to.get_or_insert_default()
-                } else {
-                    &mut a.from
-                };
-                let t = t.trim();
-                match field {
-                    Some("col") => m.col = t.parse().unwrap_or(0),
-                    Some("row") => m.row = t.parse().unwrap_or(0),
-                    Some("colOff") => m.dx = t.parse().unwrap_or(0.0),
-                    Some("rowOff") => m.dy = t.parse().unwrap_or(0.0),
-                    _ => {}
-                }
-            }
-            Event::End(n) => {
-                field = None;
-                if !matches!(n, "twoCellAnchor" | "oneCellAnchor" | "absoluteAnchor") {
-                    continue;
-                }
-                let Some(a) = anchor.take() else { continue };
-                let Some(rel) = a.rel else { continue };
-                let Some(link) = links.iter().find(|r| r.id == rel) else {
-                    continue;
-                };
-                if link.kind != "chart" || link.external {
-                    lost.add("新しい種類のグラフ（ウォーターフォール・ツリーマップなど）");
-                    continue;
-                }
-                let Some(xml) = zip.read(&link.target, MAX_PART)? else {
-                    continue;
-                };
-                if out.len() >= MAX_CHARTS {
-                    lost.add("多すぎるグラフ");
-                    continue;
-                }
-                let mut c = match chart(&xml, book, theme) {
-                    Ok(c) => c,
-                    Err(e) if e.kind() == io::ErrorKind::InvalidData => {
-                        lost.add("読めないグラフ");
-                        continue;
-                    }
-                    Err(e) => return Err(e),
-                };
-                if c.kind == ChartKind::Other && c.raw.is_none() {
-                    lost.add("画像などを含む、表示できない種類のグラフ");
-                    continue;
-                }
-                c.name = a.name.as_str().into();
-                c.from = match a.pos {
-                    Some((px, py)) => walk(sheet, Corner::default(), px, py),
-                    None => a.from.corner(sheet),
-                };
-                c.to = match (a.to, a.ext) {
-                    (Some(t), _) => t.corner(sheet),
-                    (None, Some((w, h))) => walk(sheet, c.from, w, h),
-                    _ => walk(sheet, c.from, 480.0 * PX, 288.0 * PX),
-                };
-                if (c.to.row, c.to.col) < (c.from.row, c.from.col) || c.to.col < c.from.col {
-                    c.to = walk(sheet, c.from, 480.0 * PX, 288.0 * PX);
-                }
-                out.push(c);
-            }
-            Event::Start(t) => match t.name {
-                "twoCellAnchor" | "oneCellAnchor" | "absoluteAnchor" => {
-                    anchor = Some(Anchor::default());
-                    to = false;
-                }
-                "Fallback" => x.skip()?,
-                "from" => to = false,
-                "to" => to = true,
-                "col" => field = Some("col"),
-                "row" => field = Some("row"),
-                "colOff" => field = Some("colOff"),
-                "rowOff" => field = Some("rowOff"),
-                "pos" | "ext" if t.prefix == "xdr" || t.prefix.is_empty() => {
-                    if let Some(a) = &mut anchor {
-                        if t.name == "pos" {
-                            a.pos = t.num("x").zip(t.num("y"));
-                        } else if a.ext.is_none() {
-                            a.ext = t.num("cx").zip(t.num("cy"));
-                        }
-                    }
-                }
-                "cNvPr" => {
-                    if let Some(a) = &mut anchor
-                        && a.name.is_empty()
-                    {
-                        a.name = t.attr("name").unwrap_or_default().into_owned();
-                    }
-                }
-                "chart" => {
-                    if let Some(a) = &mut anchor {
-                        if a.rel.is_none() {
-                            a.rel = t.rel("id").map(|s| s.into_owned());
-                        } else {
-                            lost.add("グループにまとめた図形");
-                        }
-                    }
-                }
-                "pic" => lost.add("画像"),
-                "sp" | "cxnSp" => {
-                    lost.add("図形・テキストボックス");
-                    x.skip()?;
-                }
-                _ => {}
-            },
-            _ => {}
-        }
-    }
-}
+pub(super) const MAX_RAW: usize = 8 << 20;
 
 // ---- グラフを読む ----------------------------------------------------------------------
 
@@ -238,32 +37,35 @@ impl RefXml {
             if self.points.is_empty() {
                 return None;
             }
-            // 直接書かれた値
-            let items: Vec<String> = self
-                .points
-                .iter()
-                .map(|v| match v {
-                    Value::Text(t) => format!("\"{}\"", t.replace('"', "\"\"")),
-                    v => v.general_text(),
-                })
-                .collect();
-            let mut f = Formula::from_expr(Expr::Opaque(
-                format!("{{{}}}", items.join(",")).as_str().into(),
-            ));
-            f.kept = Some(Arc::new(Kept {
-                rows: self.points.len() as u32,
-                cols: 1,
-                values: self.points,
-                array: false,
-            }));
-            return Some(f);
+            return Some(literal(self.points));
         }
         Some(reference(&self.f, self.points, book))
     }
 }
 
+/// 直接書かれた値。
+pub(super) fn literal(points: Vec<Value>) -> Formula {
+    let items: Vec<String> = points
+        .iter()
+        .map(|v| match v {
+            Value::Text(t) => format!("\"{}\"", t.replace('"', "\"\"")),
+            v => v.general_text(),
+        })
+        .collect();
+    let mut f = Formula::from_expr(Expr::Opaque(
+        format!("{{{}}}", items.join(",")).as_str().into(),
+    ));
+    f.kept = Some(Arc::new(Kept {
+        rows: points.len() as u32,
+        cols: 1,
+        values: points,
+        array: false,
+    }));
+    f
+}
+
 /// 参照の文字列（`Sheet1!$A$1:$A$3`）を読む。値を引けない参照なら、保存されていた点を持たせる。
-fn reference(text: &str, points: Vec<Value>, book: &Workbook) -> Formula {
+pub(super) fn reference(text: &str, points: Vec<Value>, book: &Workbook) -> Formula {
     let mut f = Formula::parse_kept(&format!("={}", text.trim()));
     let known = match &*f.expr {
         Expr::Ref(r) => r
@@ -291,6 +93,7 @@ struct Group {
     axes: Vec<String>,
     series: Vec<SeriesXml>,
     markers: bool,
+    bars: Bars,
 }
 
 #[derive(Default)]
@@ -299,6 +102,7 @@ struct SeriesXml {
     text: String,
     cats: RefXml,
     vals: RefXml,
+    sizes: RefXml,
     color: Option<u32>,
     line_color: Option<u32>,
     no_line: bool,
@@ -313,6 +117,7 @@ struct Axis {
     horizontal: bool,
     deleted: bool,
     title: String,
+    range: AxisRange,
 }
 
 /// グラフの XML を読む。
@@ -326,6 +131,8 @@ pub(super) fn chart(b: &[u8], book: &Workbook, theme: &Theme) -> io::Result<Char
         ..Chart::default()
     };
     let mut title = String::new();
+    // 題名の要素があるか・題名を消したか
+    let (mut titled, mut untitled) = (false, false);
     let mut other = false;
     let mut clr: Option<u32> = None;
     let mut count = 0usize;
@@ -394,6 +201,7 @@ pub(super) fn chart(b: &[u8], book: &Workbook, theme: &Theme) -> io::Result<Char
                             "tx" => &mut s.name,
                             "cat" | "xVal" => &mut s.cats,
                             "val" | "yVal" => &mut s.vals,
+                            "bubbleSize" => &mut s.sizes,
                             _ => continue,
                         };
                         match rest {
@@ -425,7 +233,14 @@ pub(super) fn chart(b: &[u8], book: &Workbook, theme: &Theme) -> io::Result<Char
                     "schemeClr" => clr = val.and_then(|n| theme.named(n)),
                     "lumMod" | "lumOff" => {
                         let v = t.num::<f64>("val").unwrap_or(0.0) / 100_000.0;
-                        clr = clr.map(|c| tint(c, if t.name == "lumOff" { v } else { v - 1.0 }));
+                        clr = clr.map(|c| {
+                            let (mul, off) = if t.name == "lumOff" {
+                                (1.0 - v, v)
+                            } else {
+                                (v, 0.0)
+                            };
+                            crate::shape::lum(c, mul, off, 1.0)
+                        });
                     }
                     _ => {}
                 }
@@ -435,6 +250,26 @@ pub(super) fn chart(b: &[u8], book: &Workbook, theme: &Theme) -> io::Result<Char
                     [.., "AlternateContent" | "extLst"] => {
                         x.skip()?;
                         path.pop();
+                    }
+                    ["chartSpace", "chart", "title"] => titled = true,
+                    ["chartSpace", "chart", "autoTitleDeleted"] => untitled = on,
+                    [
+                        "chartSpace",
+                        "chart",
+                        "plotArea",
+                        "valAx",
+                        "scaling",
+                        "min" | "max",
+                    ]
+                    | ["chartSpace", "chart", "plotArea", "valAx", "majorUnit"] => {
+                        if let Some(a) = axes.last_mut() {
+                            let v = t.num::<f64>("val").filter(|v| v.is_finite());
+                            match t.name {
+                                "min" => a.range.min = v,
+                                "max" => a.range.max = v,
+                                _ => a.range.major = v.filter(|v| *v > 0.0),
+                            }
+                        }
                     }
                     ["chartSpace", "chart", "legend"] => c.legend = Legend::Right,
                     ["chartSpace", "chart", "legend", "legendPos"] => {
@@ -453,6 +288,11 @@ pub(super) fn chart(b: &[u8], book: &Workbook, theme: &Theme) -> io::Result<Char
                             "pieChart" | "pie3DChart" => ChartKind::Pie,
                             "doughnutChart" => ChartKind::Doughnut,
                             "scatterChart" => ChartKind::Scatter,
+                            "bubbleChart" => ChartKind::Bubble,
+                            "radarChart" => ChartKind::Radar,
+                            "stockChart" => ChartKind::Stock,
+                            "surfaceChart" | "surface3DChart" => ChartKind::Surface,
+                            "ofPieChart" => ChartKind::OfPie,
                             _ => {
                                 other = true;
                                 ChartKind::Other
@@ -464,6 +304,7 @@ pub(super) fn chart(b: &[u8], book: &Workbook, theme: &Theme) -> io::Result<Char
                             axes: Vec::new(),
                             series: Vec::new(),
                             markers: false,
+                            bars: Bars::default(),
                         });
                     }
                     [
@@ -517,6 +358,7 @@ pub(super) fn chart(b: &[u8], book: &Workbook, theme: &Theme) -> io::Result<Char
                                     "tx" => &mut s.name,
                                     "cat" | "xVal" => &mut s.cats,
                                     "val" | "yVal" => &mut s.vals,
+                                    "bubbleSize" => &mut s.sizes,
                                     _ => continue,
                                 };
                                 r.literal |= k.ends_with("Lit");
@@ -545,6 +387,16 @@ pub(super) fn chart(b: &[u8], book: &Workbook, theme: &Theme) -> io::Result<Char
                                     }
                                 }
                                 "marker" => g.markers = on,
+                                "gapWidth" => {
+                                    g.bars.gap = t
+                                        .num::<f64>("val")
+                                        .map_or(150, |v| v.clamp(0.0, 500.0) as u16);
+                                }
+                                "overlap" => {
+                                    g.bars.overlap = t
+                                        .num::<f64>("val")
+                                        .map_or(0, |v| v.clamp(-100.0, 100.0) as i16);
+                                }
                                 "axId" => g.axes.push(val.unwrap_or_default().to_owned()),
                                 _ => {}
                             }
@@ -558,17 +410,39 @@ pub(super) fn chart(b: &[u8], book: &Workbook, theme: &Theme) -> io::Result<Char
     let Some(first) = groups.first() else {
         return Err(super::zip::invalid("グラフの中身がありません"));
     };
-    c.kind = if other { ChartKind::Other } else { first.kind };
+    // 出来高の棒を重ねた株価は、棒の組が先に書いてある
+    let stock = groups.iter().any(|g| g.kind == ChartKind::Stock);
+    let main_kind = if stock { ChartKind::Stock } else { first.kind };
+    c.kind = if other { ChartKind::Other } else { main_kind };
     c.stacking = first.stacking;
     let clean = |s: &str| -> Arc<str> { s.trim().into() };
     c.title = clean(&title);
     // 系列が 1 つで、題名の文字がない（自動の題名）なら系列の名前
-    c.auto_title = title.is_empty()
-        && has_element(b, b"title")
-        && groups.iter().map(|g| g.series.len()).sum::<usize>() == 1;
+    let single = groups.iter().map(|g| g.series.len()).sum::<usize>() == 1;
+    c.auto_title = c.title.is_empty() && !untitled && single;
+    if c.title.is_empty() && titled && !single {
+        // 文字を入れていない題名
+        c.title = "グラフ タイトル".into();
+    }
+    if let Some(g) = groups
+        .iter()
+        .find(|g| matches!(g.kind, ChartKind::Column | ChartKind::Bar))
+    {
+        c.bars = g.bars;
+    }
+    for a in axes.iter().filter(|a| a.value) {
+        let i = if !first.axes.contains(&a.id) {
+            1
+        } else if first.kind.is_xy() && a.horizontal {
+            2
+        } else {
+            0
+        };
+        c.ranges[i] = a.range;
+    }
     let primary: Vec<&Axis> = axes.iter().filter(|a| first.axes.contains(&a.id)).collect();
     let is_x = |a: &Axis| {
-        if first.kind == ChartKind::Scatter {
+        if first.kind.is_xy() {
             a.horizontal
         } else {
             !a.value
@@ -585,7 +459,6 @@ pub(super) fn chart(b: &[u8], book: &Workbook, theme: &Theme) -> io::Result<Char
         }
     }
     let main_axes = first.axes.clone();
-    let main_kind = first.kind;
     for g in groups {
         let secondary = !g.axes.is_empty() && !g.axes.iter().any(|a| main_axes.contains(a));
         for s in g.series {
@@ -597,7 +470,10 @@ pub(super) fn chart(b: &[u8], book: &Workbook, theme: &Theme) -> io::Result<Char
             let Some(vals) = s.vals.formula(book) else {
                 continue;
             };
-            let line = matches!(g.kind, ChartKind::Line | ChartKind::Scatter);
+            let line = matches!(
+                g.kind,
+                ChartKind::Line | ChartKind::Scatter | ChartKind::Radar
+            );
             c.series.push(Series {
                 name,
                 cats: s.cats.formula(book),
@@ -611,40 +487,45 @@ pub(super) fn chart(b: &[u8], book: &Workbook, theme: &Theme) -> io::Result<Char
                 },
                 markers: match g.kind {
                     ChartKind::Line => (g.markers && !s.no_marker) || s.marker,
+                    ChartKind::Stock => s.marker,
                     _ => g.kind == ChartKind::Scatter && !s.no_marker,
                 },
                 lines: g.kind == ChartKind::Scatter && !s.no_line,
+                sizes: s.sizes.formula(book),
+                labels: None,
+                label_code: None,
+                trends: Vec::new(),
             });
         }
     }
-    c.raw = std::str::from_utf8(b).ok().and_then(|s| raw(s, book));
+    if b.len() <= MAX_RAW
+        && let Ok(root) = Elem::parse(b)
+    {
+        details(&root, &mut c, theme);
+    }
     Ok(c)
-}
-
-fn has_element(b: &[u8], name: &[u8]) -> bool {
-    memchr::memmem::find_iter(b, name).any(|i| i > 0 && matches!(b[i - 1], b':' | b'<'))
 }
 
 // ---- 元の XML --------------------------------------------------------------------------
 
 /// タグの位置。
-struct Span<'a> {
-    start: usize,
-    end: usize,
+pub(crate) struct Span<'a> {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
     /// 局所名
-    name: &'a str,
-    kind: SpanKind,
+    pub(crate) name: &'a str,
+    pub(crate) kind: SpanKind,
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum SpanKind {
+pub(crate) enum SpanKind {
     Open,
     Close,
     Empty,
 }
 
 /// 読めることを確かめた XML の、タグの並び。
-fn spans(s: &str) -> Vec<Span<'_>> {
+pub(crate) fn spans(s: &str) -> Vec<Span<'_>> {
     let b = s.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
@@ -702,13 +583,8 @@ fn spans(s: &str) -> Vec<Span<'_>> {
     out
 }
 
-/// 残す XML を作る（ほかの部品への参照が残るなら `None`）。
-fn raw(s: &str, book: &Workbook) -> Option<RawChart> {
-    if s.len() > MAX_RAW {
-        return None;
-    }
-    let s = s.trim_start_matches('\u{FEFF}');
-    let drop = ["externalData", "userShapes", "pivotSource", "pivotFmts"];
+/// 要素を除く。壊れた形なら `None`。
+fn without(s: &str, drop: &[&str]) -> Option<String> {
     let mut out = String::with_capacity(s.len());
     let mut at = 0;
     let mut cut: Option<(&str, usize)> = None;
@@ -737,23 +613,47 @@ fn raw(s: &str, book: &Workbook) -> Option<RawChart> {
         return None;
     }
     out.push_str(&s[at..]);
-    // 画像・リンクなどの関連が残るなら使えない（書き出すと壊れたファイルになる）
+    Some(out)
+}
+
+/// 残す XML を作る。`rel` は関連の番号を、部品の並びの番号にする（`None` が残るなら作らない）。
+pub(super) fn raw(
+    s: &str,
+    book: &Workbook,
+    rel: &dyn Fn(&str) -> Option<usize>,
+) -> Option<RawChart> {
+    if s.len() > MAX_RAW {
+        return None;
+    }
+    let s = s.trim_start_matches('\u{FEFF}');
+    let s = without(s, &["externalData"])?;
+    let mut out = String::with_capacity(s.len());
+    let mut at = 0;
+    for t in spans(&s) {
+        if t.kind == SpanKind::Close {
+            continue;
+        }
+        for (k, v) in attrs_of(&s[t.start..t.end]) {
+            let is_rel = k.split_once(':').is_some_and(|(p, l)| {
+                p != "xmlns" && matches!(l, "embed" | "link" | "id" | "pict")
+            });
+            if is_rel && !v.is_empty() {
+                let p = v.as_ptr() as usize - s.as_ptr() as usize;
+                out.push_str(&s[at..p]);
+                let _ = write!(out, "{}{}", crate::shape::REL, rel(&unescape(v))?);
+                at = p + v.len();
+            }
+        }
+    }
+    out.push_str(&s[at..]);
     let mut refs = Vec::new();
     let mut x = Xml::new(out.as_bytes());
     loop {
         match x.next().ok()? {
             Event::Eof => break,
-            Event::Start(t) => {
-                if t.attrs().any(|(k, _)| {
-                    k.split_once(':')
-                        .is_some_and(|(p, l)| p != "xmlns" && matches!(l, "embed" | "link" | "id"))
-                }) {
-                    return None;
-                }
-                if t.name == "f" {
-                    let f = x.text().ok()?;
-                    refs.push(reference(&f, Vec::new(), book));
-                }
+            Event::Start(t) if t.name == "f" => {
+                let f = x.text().ok()?;
+                refs.push(reference(&f, Vec::new(), book));
             }
             _ => {}
         }
@@ -795,51 +695,9 @@ fn with_refs(r: &RawChart, text: &dyn Fn(&Formula) -> String) -> String {
 
 // ---- 書く ------------------------------------------------------------------------------
 
+pub(super) const C: &str = "http://schemas.openxmlformats.org/drawingml/2006/chart";
+pub(super) const A: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
 const NS: &str = "xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"";
-
-/// 図の XML（`rId1` から順にグラフ）。
-pub(super) fn drawing(s: &Sheet) -> String {
-    let mut o = String::from(super::write::HEAD);
-    o.push_str("<xdr:wsDr xmlns:xdr=\"http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\">");
-    let last = Corner {
-        row: MAX_ROWS - 1,
-        col: MAX_COLS - 1,
-        x: 1.0,
-        y: 1.0,
-    };
-    for (i, c) in s.charts.iter().enumerate() {
-        o.push_str("<xdr:twoCellAnchor>");
-        for (n, p) in [("from", c.from), ("to", c.to)] {
-            let p = Corner {
-                row: p.row.min(last.row),
-                col: p.col.min(last.col),
-                ..p
-            };
-            let _ = write!(
-                o,
-                "<xdr:{n}><xdr:col>{}</xdr:col><xdr:colOff>{}</xdr:colOff><xdr:row>{}</xdr:row><xdr:rowOff>{}</xdr:rowOff></xdr:{n}>",
-                p.col,
-                (f64::from(p.x.clamp(0.0, 1.0)) * col_emu(s, p.col)) as i64,
-                p.row,
-                (f64::from(p.y.clamp(0.0, 1.0)) * row_emu(s, p.row)) as i64,
-            );
-        }
-        let name = if c.name.is_empty() {
-            format!("グラフ {}", i + 1)
-        } else {
-            c.name.to_string()
-        };
-        let _ = write!(
-            o,
-            "<xdr:graphicFrame macro=\"\"><xdr:nvGraphicFramePr><xdr:cNvPr id=\"{}\" name=\"{}\"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/></xdr:xfrm><a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/chart\"><c:chart xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" r:id=\"rId{}\"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:twoCellAnchor>",
-            i + 2,
-            esc(&name),
-            i + 1
-        );
-    }
-    o.push_str("</xdr:wsDr>");
-    o
-}
 
 struct Out<'a> {
     o: String,
@@ -847,18 +705,6 @@ struct Out<'a> {
     ctx: &'a Context,
     sheet: usize,
     text: &'a dyn Fn(&Formula) -> String,
-}
-
-fn rich(t: &str) -> String {
-    let mut o = String::from("<c:title><c:tx><c:rich><a:bodyPr/><a:p>");
-    for (i, l) in t.lines().enumerate() {
-        if i > 0 {
-            o.push_str("</a:p><a:p>");
-        }
-        let _ = write!(o, "<a:r><a:rPr lang=\"ja-JP\"/><a:t>{}</a:t></a:r>", esc(l));
-    }
-    o.push_str("</a:p></c:rich></c:tx><c:overlay val=\"0\"/></c:title>");
-    o
 }
 
 impl Out<'_> {
@@ -908,7 +754,7 @@ impl Out<'_> {
         s.format_source(r.area.r0, r.area.c0)
     }
 
-    fn series(&mut self, i: usize, s: &Series, kind: ChartKind) {
+    fn series(&mut self, i: usize, s: &Series, kind: ChartKind, c: &Chart) {
         let p = points(self.book, self.ctx, self.sheet, s);
         let _ = write!(self.o, "<c:ser><c:idx val=\"{i}\"/><c:order val=\"{i}\"/>");
         match &s.name {
@@ -925,8 +771,11 @@ impl Out<'_> {
         let color = s
             .color
             .map(|c| format!("<a:solidFill><a:srgbClr val=\"{c:06X}\"/></a:solidFill>"));
-        let line = matches!(kind, ChartKind::Line | ChartKind::Scatter);
-        if kind == ChartKind::Scatter && !s.lines {
+        let line = matches!(
+            kind,
+            ChartKind::Line | ChartKind::Scatter | ChartKind::Radar | ChartKind::Stock
+        );
+        if (kind == ChartKind::Scatter && !s.lines) || kind == ChartKind::Stock {
             self.o
                 .push_str("<c:spPr><a:ln w=\"25400\"><a:noFill/></a:ln></c:spPr>");
         } else if let Some(c) = &color {
@@ -936,7 +785,7 @@ impl Out<'_> {
                 let _ = write!(self.o, "<c:spPr>{c}</c:spPr>");
             }
         }
-        if matches!(kind, ChartKind::Column | ChartKind::Bar) {
+        if matches!(kind, ChartKind::Column | ChartKind::Bar | ChartKind::Bubble) {
             self.o.push_str("<c:invertIfNegative val=\"0\"/>");
         }
         if line {
@@ -952,7 +801,9 @@ impl Out<'_> {
                     .push_str("<c:marker><c:symbol val=\"none\"/></c:marker>");
             }
         }
-        let (cat, val) = if kind == ChartKind::Scatter {
+        self.o.push_str(&labels_xml(s, c, kind));
+        self.o.push_str(&trends_xml(&s.trends, kind));
+        let (cat, val) = if kind.is_xy() {
             ("xVal", "yVal")
         } else {
             ("cat", "val")
@@ -976,13 +827,27 @@ impl Out<'_> {
         let _ = write!(self.o, "<c:{val}>");
         self.reference(&s.vals, true, &nums(&p.vals), fmt.as_deref());
         let _ = write!(self.o, "</c:{val}>");
-        if line {
+        if kind == ChartKind::Bubble {
+            if let Some(f) = &s.sizes {
+                self.o.push_str("<c:bubbleSize>");
+                self.reference(f, true, &nums(&p.sizes), None);
+                self.o.push_str("</c:bubbleSize>");
+            }
+            self.o.push_str("<c:bubble3D val=\"0\"/>");
+        }
+        if line && kind != ChartKind::Radar {
             self.o.push_str("<c:smooth val=\"0\"/>");
         }
         self.o.push_str("</c:ser>");
     }
 
-    fn axis(&mut self, scatter: bool, value: bool, second: bool, bar: bool, title: &str) {
+    fn axis(
+        &mut self,
+        (scatter, value, second, bar): (bool, bool, bool, bool),
+        (title, title_look): (&str, TextLook),
+        look: TextLook,
+        range: AxisRange,
+    ) {
         let (x, y) = if second { (30, 40) } else { (10, 20) };
         let (id, cross) = if value { (y, x) } else { (x, y) };
         let tag = if value || scatter { "valAx" } else { "catAx" };
@@ -996,18 +861,28 @@ impl Out<'_> {
         let hidden = second && !value;
         let _ = write!(
             self.o,
-            "<c:{tag}><c:axId val=\"{id}\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling><c:delete val=\"{}\"/><c:axPos val=\"{pos}\"/>",
+            "<c:{tag}><c:axId val=\"{id}\"/><c:scaling><c:orientation val=\"minMax\"/>"
+        );
+        for (n, v) in [("max", range.max), ("min", range.min)] {
+            if let Some(v) = v {
+                let _ = write!(self.o, "<c:{n} val=\"{v}\"/>");
+            }
+        }
+        let _ = write!(
+            self.o,
+            "</c:scaling><c:delete val=\"{}\"/><c:axPos val=\"{pos}\"/>",
             u8::from(hidden)
         );
         if value && !second {
             self.o.push_str("<c:majorGridlines><c:spPr><a:ln w=\"9525\"><a:solidFill><a:srgbClr val=\"D9D9D9\"/></a:solidFill></a:ln></c:spPr></c:majorGridlines>");
         }
         if !title.is_empty() {
-            self.o.push_str(&rich(title));
+            self.o.push_str(&title_xml(title, &title_look));
         }
         let _ = write!(
             self.o,
-            "<c:numFmt formatCode=\"General\" sourceLinked=\"1\"/><c:majorTickMark val=\"none\"/><c:minorTickMark val=\"none\"/><c:tickLblPos val=\"low\"/><c:crossAx val=\"{cross}\"/><c:crosses val=\"{}\"/>",
+            "<c:numFmt formatCode=\"General\" sourceLinked=\"1\"/><c:majorTickMark val=\"none\"/><c:minorTickMark val=\"none\"/><c:tickLblPos val=\"low\"/>{}<c:crossAx val=\"{cross}\"/><c:crosses val=\"{}\"/>",
+            text_xml(&look, "c:txPr"),
             if value && second { "max" } else { "autoZero" }
         );
         if value || scatter {
@@ -1016,11 +891,33 @@ impl Out<'_> {
                 "<c:crossBetween val=\"{}\"/>",
                 if scatter { "midCat" } else { "between" }
             );
+            if let Some(v) = range.major {
+                let _ = write!(self.o, "<c:majorUnit val=\"{v}\"/>");
+            }
         } else {
             self.o.push_str("<c:auto val=\"1\"/><c:lblAlgn val=\"ctr\"/><c:lblOffset val=\"100\"/><c:noMultiLvlLbl val=\"0\"/>");
         }
         let _ = write!(self.o, "</c:{tag}>");
     }
+}
+
+/// グラフのもとのピボットテーブル（`[ブック]シート!名前`）があるか。
+fn pivot_there(s: &str, book: &Workbook) -> bool {
+    let Some(i) = s.find("pivotSource") else {
+        return false;
+    };
+    let Some(name) = s[i..].find("name>").map(|k| &s[i + k + 5..]) else {
+        return false;
+    };
+    let name = unescape(&name[..name.find('<').unwrap_or(0)]).into_owned();
+    let Some((sheet, table)) = name.rsplit_once('!') else {
+        return false;
+    };
+    let sheet = sheet.rsplit(']').next().unwrap_or(sheet).trim_matches('\'');
+    book.sheets
+        .iter()
+        .filter(|s| yy_formula::eq_text(&s.name, sheet))
+        .any(|s| s.extra.pivots.iter().any(|p| *p.name == *table))
 }
 
 /// グラフの XML。`text` は式をファイルの書き方にする。
@@ -1032,13 +929,29 @@ pub(super) fn chart_xml(
     text: &dyn Fn(&Formula) -> String,
 ) -> String {
     if let Some(r) = &c.raw {
-        let s = with_refs(r, text);
+        let mut s = with_refs(r, text);
+        // もとのピボットテーブルがなくなったグラフは、ふつうのグラフにする
+        if s.contains("pivotSource") && !pivot_there(&s, book) {
+            s = without(&s, &["pivotSource", "pivotFmts"]).unwrap_or(s);
+        }
         return if s.starts_with("<?xml") {
             s
         } else {
             format!("{}{s}", super::write::HEAD)
         };
     }
+    if c.kind.is_ex() || c.ex_other {
+        return super::chartex::chart_xml(c, book, ctx, sheet, text);
+    }
+    // 大きさを書かないと、Excel は古い既定（題名 18・ほか 10 ポイント）で出す
+    let mut sized = c.clone();
+    let l = &mut sized.looks;
+    l.title.size = l.title.size.or(match l.all.size {
+        Some(_) => None,
+        None => Some(14.0),
+    });
+    l.all.size = l.all.size.or(Some(9.0));
+    let c = &sized;
     let mut w = Out {
         o: String::from(super::write::HEAD),
         book,
@@ -1055,7 +968,7 @@ pub(super) fn chart_xml(
     } else if c.title.is_empty() {
         w.o.push_str("<c:autoTitleDeleted val=\"1\"/>");
     } else {
-        w.o.push_str(&rich(&c.title));
+        w.o.push_str(&title_xml(&c.title, &c.looks.title));
         w.o.push_str("<c:autoTitleDeleted val=\"0\"/>");
     }
     w.o.push_str("<c:plotArea><c:layout/>");
@@ -1078,6 +991,22 @@ pub(super) fn chart_xml(
             }
         }
     }
+    if c.kind == ChartKind::Surface {
+        // 立体の向きは、中身より前に書く
+        let p = &c.plus;
+        let (up, turn, near) = if p.flat {
+            (90.0, 0.0, 0.0)
+        } else {
+            (p.rot[0], p.rot[1], p.view)
+        };
+        let view = format!(
+            "<c:view3D><c:rotX val=\"{up}\"/><c:rotY val=\"{turn}\"/><c:depthPercent val=\"{}\"/><c:rAngAx val=\"{}\"/><c:perspective val=\"{near}\"/></c:view3D>",
+            p.depth,
+            u8::from(p.right_angle)
+        );
+        let at = w.o.len() - "<c:plotArea><c:layout/>".len();
+        w.o.insert_str(at, &view);
+    }
     for &(kind, second) in &groups {
         let tag = match kind {
             ChartKind::Column | ChartKind::Bar | ChartKind::Other => "barChart",
@@ -1086,6 +1015,14 @@ pub(super) fn chart_xml(
             ChartKind::Pie => "pieChart",
             ChartKind::Doughnut => "doughnutChart",
             ChartKind::Scatter => "scatterChart",
+            ChartKind::Bubble => "bubbleChart",
+            ChartKind::Radar => "radarChart",
+            ChartKind::Stock => "stockChart",
+            ChartKind::Surface if c.plus.flat => "surfaceChart",
+            ChartKind::Surface => "surface3DChart",
+            ChartKind::OfPie => "ofPieChart",
+            // ほかの種類は、別の形の部品に書く
+            _ => "barChart",
         };
         let _ = write!(w.o, "<c:{tag}>");
         let grouping = match (c.stacking, tag) {
@@ -1106,22 +1043,102 @@ pub(super) fn chart_xml(
                 let _ = write!(w.o, "<c:grouping val=\"{grouping}\"/>");
             }
             "scatterChart" => w.o.push_str("<c:scatterStyle val=\"lineMarker\"/>"),
+            "radarChart" => w.o.push_str("<c:radarStyle val=\"marker\"/>"),
+            "surfaceChart" | "surface3DChart" => {
+                let _ = write!(w.o, "<c:wireframe val=\"{}\"/>", u8::from(c.plus.wire));
+            }
+            "ofPieChart" => {
+                let t = if c.plus.bar { "bar" } else { "pie" };
+                let _ = write!(w.o, "<c:ofPieType val=\"{t}\"/>");
+            }
             _ => {}
         }
-        let _ = write!(w.o, "<c:varyColors val=\"{}\"/>", u8::from(round));
+        if !matches!(kind, ChartKind::Stock | ChartKind::Surface) {
+            let _ = write!(w.o, "<c:varyColors val=\"{}\"/>", u8::from(round));
+        }
         for (i, s) in c.series.iter().enumerate() {
             if key(s) == (kind, second) {
-                w.series(i, s, kind);
+                w.series(i, s, kind, c);
             }
         }
         match tag {
             "barChart" => {
-                w.o.push_str("<c:gapWidth val=\"100\"/>");
-                if c.stacking != Stacking::None {
-                    w.o.push_str("<c:overlap val=\"100\"/>");
-                }
+                let _ = write!(
+                    w.o,
+                    "<c:gapWidth val=\"{}\"/><c:overlap val=\"{}\"/>",
+                    c.bars.gap, c.bars.overlap
+                );
             }
             "lineChart" => w.o.push_str("<c:marker val=\"1\"/>"),
+            "bubbleChart" => w.o.push_str("<c:bubbleScale val=\"100\"/>"),
+            "stockChart" => {
+                let dark = "<a:solidFill><a:srgbClr val=\"404040\"/></a:solidFill>";
+                let line = format!("<a:ln w=\"9525\">{dark}</a:ln>");
+                if c.plus.hilo {
+                    let _ = write!(w.o, "<c:hiLowLines><c:spPr>{line}</c:spPr></c:hiLowLines>");
+                }
+                if c.plus.updown {
+                    let fill = |v: Option<u32>, d: u32| {
+                        let v = v.unwrap_or(d);
+                        format!(
+                            "<c:spPr><a:solidFill><a:srgbClr val=\"{v:06X}\"/></a:solidFill>{line}</c:spPr>"
+                        )
+                    };
+                    let _ = write!(
+                        w.o,
+                        "<c:upDownBars><c:gapWidth val=\"{}\"/><c:upBars>{}</c:upBars><c:downBars>{}</c:downBars></c:upDownBars>",
+                        c.plus.gap,
+                        fill(c.plus.up, 0xFF_FFFF),
+                        fill(c.plus.down, 0x40_4040)
+                    );
+                }
+            }
+            "surfaceChart" | "surface3DChart" => {
+                w.o.push_str("<c:bandFmts>");
+                for (i, b) in c.plus.bands.iter().enumerate() {
+                    if let Some(b) = b {
+                        let b = format!("<a:solidFill><a:srgbClr val=\"{b:06X}\"/></a:solidFill>");
+                        let b = if c.plus.wire {
+                            format!("<a:ln>{b}</a:ln>")
+                        } else {
+                            b
+                        };
+                        let _ = write!(
+                            w.o,
+                            "<c:bandFmt><c:idx val=\"{i}\"/><c:spPr>{b}</c:spPr></c:bandFmt>"
+                        );
+                    }
+                }
+                w.o.push_str("</c:bandFmts>");
+            }
+            "ofPieChart" => {
+                let (kind, at) = match &c.plus.split {
+                    Split::Auto => ("", None),
+                    Split::Last(n) => ("pos", Some(*n as f64)),
+                    Split::Below(v) => ("val", Some(*v)),
+                    Split::Percent(v) => ("percent", Some(*v)),
+                    Split::Picked(_) => ("cust", None),
+                };
+                let _ = write!(w.o, "<c:gapWidth val=\"{}\"/>", c.plus.gap);
+                if !kind.is_empty() {
+                    let _ = write!(w.o, "<c:splitType val=\"{kind}\"/>");
+                }
+                if let Some(v) = at {
+                    let _ = write!(w.o, "<c:splitPos val=\"{v}\"/>");
+                }
+                if let Split::Picked(l) = &c.plus.split {
+                    w.o.push_str("<c:custSplit>");
+                    for i in l {
+                        let _ = write!(w.o, "<c:secondPiePt val=\"{i}\"/>");
+                    }
+                    w.o.push_str("</c:custSplit>");
+                }
+                let _ = write!(
+                    w.o,
+                    "<c:secondPieSize val=\"{}\"/><c:serLines><c:spPr><a:ln w=\"9525\"><a:solidFill><a:srgbClr val=\"A6A6A6\"/></a:solidFill></a:ln></c:spPr></c:serLines>",
+                    c.plus.size
+                );
+            }
             "pieChart" => w.o.push_str("<c:firstSliceAng val=\"0\"/>"),
             "doughnutChart" => {
                 w.o.push_str("<c:firstSliceAng val=\"0\"/><c:holeSize val=\"50\"/>")
@@ -1131,6 +1148,9 @@ pub(super) fn chart_xml(
         if !round {
             let (x, y) = if second { (30, 40) } else { (10, 20) };
             let _ = write!(w.o, "<c:axId val=\"{x}\"/><c:axId val=\"{y}\"/>");
+            if kind == ChartKind::Surface {
+                w.o.push_str("<c:axId val=\"50\"/>");
+            }
         }
         let _ = write!(w.o, "</c:{tag}>");
     }
@@ -1139,32 +1159,40 @@ pub(super) fn chart_xml(
             let Some(&(kind, _)) = groups.iter().find(|g| g.1 == second) else {
                 continue;
             };
-            let (scatter, bar) = (kind == ChartKind::Scatter, kind == ChartKind::Bar);
+            let (scatter, bar) = (kind.is_xy(), kind == ChartKind::Bar);
+            let looks = c.looks.axis_titles;
+            let ticks = c.looks.ticks;
             let (x, y) = if second {
                 ("", "")
             } else {
                 (&*c.x_title, &*c.y_title)
             };
-            w.axis(scatter, false, second, bar, x);
-            w.axis(scatter, true, second, bar, y);
+            let across = if scatter && !second {
+                c.ranges[2]
+            } else {
+                AxisRange::default()
+            };
+            w.axis(
+                (scatter, false, second, bar),
+                (x, looks[0]),
+                ticks[0],
+                across,
+            );
+            let range = c.ranges[usize::from(second)];
+            w.axis((scatter, true, second, bar), (y, looks[1]), ticks[1], range);
+            if kind == ChartKind::Surface {
+                let _ = write!(
+                    w.o,
+                    "<c:serAx><c:axId val=\"50\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling><c:delete val=\"0\"/><c:axPos val=\"b\"/><c:majorTickMark val=\"none\"/><c:minorTickMark val=\"none\"/><c:tickLblPos val=\"nextTo\"/>{}<c:crossAx val=\"10\"/><c:crosses val=\"autoZero\"/></c:serAx>",
+                    text_xml(&ticks[0], "c:txPr")
+                );
+            }
         }
     }
     w.o.push_str("</c:plotArea>");
-    let legend = match c.legend {
-        Legend::None => "",
-        Legend::Right => "r",
-        Legend::Bottom => "b",
-        Legend::Top => "t",
-        Legend::Left => "l",
-    };
-    if !legend.is_empty() {
-        let _ = write!(
-            w.o,
-            "<c:legend><c:legendPos val=\"{legend}\"/><c:overlay val=\"0\"/></c:legend>"
-        );
-    }
-    w.o.push_str(
-        "<c:plotVisOnly val=\"1\"/><c:dispBlanksAs val=\"gap\"/></c:chart></c:chartSpace>",
-    );
+    w.o.push_str(&legend_xml(c.legend, &c.looks.legend));
+    w.o.push_str("<c:plotVisOnly val=\"1\"/><c:dispBlanksAs val=\"gap\"/></c:chart>");
+    w.o.push_str(&text_xml(&c.looks.all, "c:txPr"));
+    w.o.push_str("</c:chartSpace>");
     w.o
 }

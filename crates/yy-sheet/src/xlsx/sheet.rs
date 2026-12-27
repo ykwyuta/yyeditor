@@ -10,22 +10,30 @@ use std::sync::Arc;
 
 use yy_formula::{Area, Expr};
 
+use super::extra;
 use super::read::{Meter, Strings, rich_text};
 use super::styles::Xfs;
-use super::xml::{Event, Xml, decode_x};
+use super::xml::{Elem, Event, Xml, decode_x};
 use super::zip::{EntryReader, invalid};
 use super::{Lost, MAX_COLS, MAX_ROWS};
 use crate::chunk::{self, Builder, CellRef, Chunk, Data};
 use crate::column::{Column, Piece};
 use crate::formula::{Formula, Kept, find_name, refs};
+use crate::geom::{Base, BaseFont, digit_px};
+use crate::gridmap::GridMap;
+use crate::ranges::Ranges;
+use crate::rich::{Rich, Riches};
 use crate::ruby::{Rubies, Ruby};
 use crate::shared::Shared;
 use crate::sheet::Table;
-use crate::style::{Layer, Rect, Styles};
+use crate::style::{Layer, NO_COLOR, Rect, Rgb, Style, Styles};
+use crate::whatif::DataTable;
 use crate::{CellError, Context, Sheet, Value, Workbook};
 
 /// 自由なセルに置く数の上限（超えたら表にする）。
 const FREE_MAX: usize = 50_000;
+/// 読む行の高さの下限（既定の何倍か。画面で変えるときの下限より低い行も残す）。
+const ROW_LINES_FILE: f32 = 0.02;
 /// 表の右に離れたセルを自由なセルに置く数の上限。
 const FAR_MAX: usize = 200_000;
 /// 表にするとき、列の数がこれまでなら離れていても表に入れる。
@@ -51,12 +59,32 @@ pub(super) struct Input<'a> {
     pub xfs: &'a Xfs,
     pub used: &'a mut [bool],
     pub lost: &'a mut Lost,
+    /// 標準のフォント
+    pub font: &'a Arc<BaseFont>,
+    /// 絞り込みの条件のあるテーブルの行の範囲
+    pub filtered: Vec<(u64, u64)>,
+}
+
+/// ほかの部品を使う設定（番号は、関連を読んでから解く）。
+#[derive(Default)]
+pub(super) struct Linked {
+    /// 囲む要素の名前空間の宣言
+    pub ns: Vec<(String, String)>,
+    /// 外のリンク（リンクの番号・関連の番号）
+    pub links: Vec<(usize, String)>,
+    pub controls: Vec<(bool, Elem)>,
+    pub exts: Vec<Elem>,
+    /// メモなどの枠・ヘッダーの画像・背景の画像
+    pub legacy: Option<String>,
+    pub legacy_head: Option<String>,
+    pub picture: Option<String>,
 }
 
 pub(super) struct Output {
     pub sheet: Sheet,
     /// 図の関連の番号
     pub drawing: Option<String>,
+    pub linked: Linked,
     /// 計算できず、保存されていた値のままの式の数
     pub kept: u64,
     /// 値が保存されていない式がある
@@ -126,7 +154,7 @@ impl ColBuild {
 /// シートの値。
 struct Cells<'a> {
     ctx: &'a Context,
-    free: BTreeMap<(u64, u32), Value>,
+    free: GridMap<(u64, u32), Value>,
     /// 表（見出しの行を除く）。始めるまでは `None`
     cols: Option<Vec<ColBuild>>,
     header: Option<Vec<Arc<str>>>,
@@ -289,8 +317,8 @@ struct Runs<'a> {
     book: &'a Workbook,
     index: usize,
     open: HashMap<u32, Run>,
-    cells: BTreeMap<(u64, u32), Formula>,
-    results: BTreeMap<(u32, u64), Value>,
+    cells: GridMap<(u64, u32), Formula>,
+    results: GridMap<(u32, u64), Value>,
     spills: BTreeMap<(u64, u32), (u64, u32)>,
     shared: Vec<Shared>,
     kept: u64,
@@ -647,10 +675,14 @@ struct Cell {
     row: u64,
     col: u32,
     kind: CellKind,
+    style: usize,
     value: String,
     has_value: bool,
     formula: Option<FormulaXml>,
     ruby: Option<Arc<Ruby>>,
+    /// ふりがなを出す
+    show: bool,
+    rich: Option<Arc<Rich>>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -665,12 +697,38 @@ enum CellKind {
     Date,
 }
 
+/// データ テーブルの式。
+fn data_table(t: &super::xml::Tag<'_>) -> Option<DataTable> {
+    if t.raw("t") != Some("dataTable") || t.flag("del1") == Some(true) {
+        return None;
+    }
+    let two = t.flag("dt2D") == Some(true);
+    let cell = |n| {
+        let a = t.raw(n).and_then(area_ref)?;
+        ((a.r0, a.c0) == (a.r1, a.c1)).then_some((a.r0, a.c0))
+    };
+    let one = cell("r1")?;
+    let (row, col) = match (two, t.flag("dtr") == Some(true)) {
+        (true, _) if t.flag("del2") == Some(true) => return None,
+        (true, _) => (Some(one), Some(cell("r2")?)),
+        (_, true) => (Some(one), None),
+        _ => (None, Some(one)),
+    };
+    let a = t.raw("ref").and_then(area_ref)?;
+    let area = Rect::new(a.r0, a.c0, a.r1, a.c1);
+    Some(DataTable { area, row, col }).filter(DataTable::sound)
+}
+
+/// 1 つのシートのデータ テーブルの数の上限。
+const TABLES_MAX: usize = 10_000;
+
 #[derive(Default)]
 struct FormulaXml {
     text: String,
     kind: FormulaKind,
     area: Option<Area>,
     si: Option<u32>,
+    table: Option<DataTable>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -689,8 +747,13 @@ struct Reader<'a> {
     masters: HashMap<u32, (u64, u32, Expr)>,
     strings: &'a Strings,
     rubies: Rubies,
-    rich: u64,
-    tables: u64,
+    /// セルに出すふりがな（もとのものの場所 → もとのものと、出すもの）
+    shown: HashMap<usize, (Arc<Ruby>, Arc<Ruby>)>,
+    rich: Riches,
+    xfs: &'a Xfs,
+    font: &'a BaseFont,
+    tables: Vec<DataTable>,
+    bad_tables: u64,
 }
 
 impl Reader<'_> {
@@ -702,12 +765,11 @@ impl Reader<'_> {
         let v = c.value.trim();
         Ok(Some(match c.kind {
             CellKind::Shared => {
-                let (s, rich) = v
+                let s = v
                     .parse()
                     .ok()
                     .and_then(|i| self.strings.get(i))
                     .ok_or_else(|| invalid("ファイルが壊れています（共有文字列の番号）"))?;
-                self.rich += u64::from(rich);
                 Value::text(s)
             }
             CellKind::Text | CellKind::Inline => Value::text(&decode_x(&c.value)),
@@ -735,8 +797,34 @@ impl Reader<'_> {
                 }
                 _ => c.ruby,
             };
-            if let Some(r) = ruby {
+            if let Some(mut r) = ruby {
+                if c.show {
+                    // 同じ文字列の、出すものと出さないもの
+                    let key = Arc::as_ptr(&r) as usize;
+                    let shown = self.shown.entry(key).or_insert_with(|| {
+                        let mut x = (*r).clone();
+                        x.look.show = true;
+                        (r.clone(), Arc::new(x))
+                    });
+                    r = shown.1.clone();
+                }
                 self.rubies.insert((c.row, c.col), r);
+            }
+        }
+        if c.formula.is_none() && self.rich.len() < crate::ruby::MAX_CELLS {
+            let rich = match c.kind {
+                CellKind::Shared => {
+                    let i = c.value.trim().parse().ok();
+                    i.and_then(|i| self.strings.rich(i)).cloned()
+                }
+                _ => c.rich,
+            };
+            if let Some(r) = rich {
+                let cell = self.xfs.get(c.style).map(|x| &x.style);
+                let r = fit_runs(r, cell, self.font);
+                if !r.runs.is_empty() {
+                    self.rich.insert((c.row, c.col), r);
+                }
             }
         }
         let (row, col) = (c.row, c.col);
@@ -767,7 +855,10 @@ impl Reader<'_> {
         let parse = |t: &str| super::read::localize(yy_formula::parse_file(t), &links);
         match f.kind {
             FormulaKind::DataTable => {
-                self.tables += 1;
+                match f.table.filter(|_| self.tables.len() < TABLES_MAX) {
+                    Some(t) => self.tables.push(t),
+                    None => self.bad_tables += 1,
+                }
                 match v {
                     Some(v) => self.cells.put(row, col, v),
                     None => Ok(()),
@@ -878,6 +969,74 @@ fn iso(s: &str, sys: yy_numfmt::DateSystem) -> Option<f64> {
     )
 }
 
+/// 結合セルの数の上限。
+const MERGES_MAX: usize = 1_000_000;
+
+/// 重なる結合を除く（壊れたファイル）。
+fn apart(mut list: Vec<Rect>) -> Vec<Rect> {
+    list.retain(|r| r.top != r.bottom || r.left != r.right);
+    list.sort_by_key(|r| (r.top, r.left));
+    // 今の行にかかっている結合
+    let mut live: Vec<Rect> = Vec::new();
+    list.retain(|r| {
+        live.retain(|l| l.bottom >= r.top);
+        let ok = !live.iter().any(|l| l.intersects(r));
+        if ok {
+            live.push(*r);
+        }
+        ok
+    });
+    list
+}
+
+/// セルの文字の書式と同じ項目を、文字ごとの書式から除く。文字ごとの書式は、書かれていない項目が標準に戻る。
+fn fit_runs(r: Arc<Rich>, cell: Option<&Style>, base: &BaseFont) -> Arc<Rich> {
+    let plain = Style::default();
+    let cell = cell.unwrap_or(&plain);
+    let fit = |s: &Style| {
+        let mut s = s.clone();
+        let (m, c) = (&mut s.more, &cell.more);
+        let size = m.size.unwrap_or(base.size);
+        let same_size = (size - c.size.unwrap_or(base.size)).abs() < 1e-3;
+        m.size = (!same_size).then_some(size);
+        let own = m.font.take().unwrap_or_else(|| base.name.as_str().into());
+        let same = *own == *c.font.as_deref().unwrap_or(&base.name);
+        m.font = (!same).then_some(own);
+        m.underline =
+            Some(m.underline.unwrap_or_default()).filter(|u| *u != c.underline.unwrap_or_default());
+        m.strike = Some(m.strike == Some(true)).filter(|v| *v != (c.strike == Some(true)));
+        m.script = m.script.filter(|x| Some(*x) != c.script);
+        s.bold = Some(s.bold == Some(true)).filter(|v| *v != (cell.bold == Some(true)));
+        s.italic = Some(s.italic == Some(true)).filter(|v| *v != (cell.italic == Some(true)));
+        // 黒は自動の色とみなす
+        let auto = |c: Option<Rgb>| c.filter(|c| *c != 0 && *c != NO_COLOR);
+        let (own, base) = (auto(s.color), auto(cell.color));
+        s.color = (own != base).then(|| own.unwrap_or(NO_COLOR));
+        s
+    };
+    let runs = r
+        .runs
+        .iter()
+        .map(|(at, s)| (*at, s.as_ref().map(fit).filter(|s| !s.is_empty())))
+        .collect();
+    match Rich::new(&r.text, runs) {
+        Some(x) if x == *r => r,
+        Some(x) => Arc::new(x),
+        None => Arc::new(Rich::default()),
+    }
+}
+
+/// スライサー・タイムラインの一覧の拡張か。
+fn slicer_ext(uri: &str) -> bool {
+    [
+        "{A8765BA9-456A-4dab-B4F3-ACF838C121DE}",
+        "{3A4CF648-6AED-40f4-86FF-DC5316D8AED3}",
+        "{7E03D99C-DC04-49d9-9315-930204A7B6E9}",
+    ]
+    .iter()
+    .any(|u| u.eq_ignore_ascii_case(uri))
+}
+
 pub(super) fn read(input: Input<'_>, r: EntryReader, meter: &mut Meter<'_>) -> io::Result<Output> {
     let Input {
         ctx,
@@ -887,13 +1046,15 @@ pub(super) fn read(input: Input<'_>, r: EntryReader, meter: &mut Meter<'_>) -> i
         xfs,
         used,
         lost,
+        font,
+        mut filtered,
     } = input;
     let sys = book.date_system;
     let mut sheet = Sheet::new(&book.sheets[index].name);
     let mut rd = Reader {
         cells: Cells {
             ctx,
-            free: BTreeMap::new(),
+            free: GridMap::new(),
             cols: None,
             header: None,
             limit: 0,
@@ -906,8 +1067,8 @@ pub(super) fn read(input: Input<'_>, r: EntryReader, meter: &mut Meter<'_>) -> i
             book,
             index,
             open: HashMap::new(),
-            cells: BTreeMap::new(),
-            results: BTreeMap::new(),
+            cells: GridMap::new(),
+            results: GridMap::new(),
             spills: BTreeMap::new(),
             shared: Vec::new(),
             kept: 0,
@@ -917,8 +1078,12 @@ pub(super) fn read(input: Input<'_>, r: EntryReader, meter: &mut Meter<'_>) -> i
         masters: HashMap::new(),
         strings,
         rubies: Rubies::new(),
-        rich: 0,
-        tables: 0,
+        shown: HashMap::new(),
+        rich: Riches::new(),
+        xfs,
+        font,
+        tables: Vec::new(),
+        bad_tables: 0,
     };
     let mut styles = StyleRuns {
         cols: Vec::new(),
@@ -930,8 +1095,19 @@ pub(super) fn read(input: Input<'_>, r: EntryReader, meter: &mut Meter<'_>) -> i
         rects: Vec::new(),
         full: false,
     };
+    let digit = digit_px(&font.name, font.size);
+    let mut geom = Base {
+        digit,
+        col: Base::plain_col(digit),
+        font: font.clone(),
+        ..Base::default()
+    };
+    let pad = geom.pad();
     let mut drawing = None;
     let mut default_pt = 0f32;
+    // 書かれていない行を隠す設定と、書かれていた行
+    let mut away = false;
+    let mut written = Ranges::default();
     let mut heights: BTreeMap<u64, f32> = BTreeMap::new();
     let mut next_row = 0u64;
     let mut next_col = 0u32;
@@ -950,14 +1126,26 @@ pub(super) fn read(input: Input<'_>, r: EntryReader, meter: &mut Meter<'_>) -> i
     let mut root = false;
     let mut last = None::<(u64, u32)>;
     let mut inline = false;
+    let mut hidden: Vec<u64> = Vec::new();
+    let mut merges: Vec<Rect> = Vec::new();
+    let mut conds = super::cond::Reader::default();
+    let mut extra = extra::Reader::default();
+    let mut linked = Linked::default();
+    let parse = |t: &str| {
+        Formula::from_expr(super::read::localize(
+            yy_formula::parse_file(t),
+            &book.links,
+        ))
+    };
     loop {
         if inline {
             // `<is>` の中身
             inline = false;
-            let (rich, ruby) = rich_text(&mut x, &mut text)?;
-            rd.rich += u64::from(rich);
+            let (runs, ruby) = rich_text(&mut x, &mut text, &xfs.colors)?;
             if let Some(c) = &mut cell {
-                let ruby = ruby.and_then(|r| r.finish(&decode_x(&text)));
+                let plain = decode_x(&text);
+                c.rich = Rich::new(&plain, runs).map(Arc::new);
+                let ruby = ruby.and_then(|r| r.finish(&plain, &xfs.fonts));
                 c.ruby = ruby.map(Arc::new);
                 std::mem::swap(&mut c.value, &mut text);
                 c.has_value = true;
@@ -1011,11 +1199,14 @@ pub(super) fn read(input: Input<'_>, r: EntryReader, meter: &mut Meter<'_>) -> i
                     last = Some(pos);
                     next_col = pos.1 + 1;
                     // `s` のないセルは番号 0 の書式
-                    let id = style_of(t.num("s").unwrap_or(0));
+                    let style = t.num("s").unwrap_or(0);
+                    let id = style_of(style);
                     styles.cell(pos.1, id);
                     cell = Some(Cell {
                         row: pos.0,
                         col: pos.1,
+                        style,
+                        show: t.flag("ph") == Some(true),
                         kind: match t.raw("t").unwrap_or("n") {
                             "s" => CellKind::Shared,
                             "str" => CellKind::Text,
@@ -1048,6 +1239,7 @@ pub(super) fn read(input: Input<'_>, r: EntryReader, meter: &mut Meter<'_>) -> i
                             },
                             area: t.raw("ref").and_then(area_ref),
                             si: t.num("si"),
+                            table: data_table(&t),
                         });
                         take = Some(true);
                     }
@@ -1065,6 +1257,9 @@ pub(super) fn read(input: Input<'_>, r: EntryReader, meter: &mut Meter<'_>) -> i
                     next_col = 0;
                     let row = r - 1;
                     rd.close_arrays(row);
+                    if away {
+                        written.add(row, row);
+                    }
                     if row != styles.row {
                         styles.next_row(row);
                     }
@@ -1078,10 +1273,10 @@ pub(super) fn read(input: Input<'_>, r: EntryReader, meter: &mut Meter<'_>) -> i
                         heights.insert(row, h);
                     }
                     if t.flag("hidden") == Some(true) {
-                        lost.add("非表示の行・列（表示されます）");
+                        hidden.push(row);
                     }
-                    if t.num::<u32>("outlineLevel").is_some_and(|l| l > 0) {
-                        lost.add("行・列のグループ化");
+                    if let Some(l) = t.num::<u8>("outlineLevel") {
+                        extra.extra.row_levels.push(row, row, l);
                     }
                     count += 1;
                     if count % 1024 == 0 {
@@ -1096,20 +1291,31 @@ pub(super) fn read(input: Input<'_>, r: EntryReader, meter: &mut Meter<'_>) -> i
                     if a > b {
                         continue;
                     }
-                    if t.flag("hidden") == Some(true) {
-                        lost.add("非表示の行・列（表示されます）");
-                    } else if let Some(w) = t.num::<f32>("width")
+                    let away = t.flag("hidden") == Some(true);
+                    if away {
+                        sheet.hidden_cols.add(u64::from(a), u64::from(b));
+                    }
+                    if let Some(w) = t.num::<f32>("width")
                         && w.is_finite()
+                        // 隠した列の元の幅は 0 と書かれることがある
+                        && !(away && w <= pad)
                         // 右端まで続く指定は、既定の幅として書かれたもの
                         && (b - a < 1000 || t.flag("customWidth") == Some(true))
                     {
                         let map = Arc::make_mut(&mut sheet.col_widths);
                         for c in a..=b {
-                            map.insert(c, w.clamp(1.0, 255.0));
+                            map.insert(c, (w - pad).clamp(0.1, 255.0));
                         }
                     }
-                    if t.num::<u32>("outlineLevel").is_some_and(|l| l > 0) {
-                        lost.add("行・列のグループ化");
+                    if let Some(l) = t.num::<u8>("outlineLevel") {
+                        extra.extra.col_levels.push(u64::from(a), u64::from(b), l);
+                    }
+                    if b - a >= 1000
+                        && !away
+                        && t.flag("customWidth") != Some(true)
+                        && let Some(w) = t.num::<f32>("width").filter(|w| *w > pad && *w <= 256.0)
+                    {
+                        (geom.col, geom.col_set) = (w - pad, true);
                     }
                     let id = style_of(t.num("style").unwrap_or(0));
                     if styles.cols.last().is_none_or(|l| l.1 < a) {
@@ -1118,6 +1324,18 @@ pub(super) fn read(input: Input<'_>, r: EntryReader, meter: &mut Meter<'_>) -> i
                 }
                 "sheetFormatPr" => {
                     default_pt = t.num("defaultRowHeight").unwrap_or(0.0);
+                    away = t.flag("zeroHeight") == Some(true);
+                    geom.row_set = t.flag("customHeight") == Some(true);
+                    if let Some(w) = t
+                        .num::<f32>("defaultColWidth")
+                        .filter(|w| *w > pad && *w <= 256.0)
+                    {
+                        (geom.col, geom.col_set) = (w - pad, true);
+                    } else if let Some(n) = t.num::<f32>("baseColWidth").filter(|n| *n != 8.0) {
+                        let n = n.clamp(0.0, 255.0);
+                        let px = ((n * geom.digit + 5.0) / 8.0).ceil() * 8.0;
+                        (geom.col, geom.col_set) = ((px - 5.0) / geom.digit, true);
+                    }
                 }
                 "pane" if t.raw("state").is_some_and(|s| s.starts_with("frozen")) => {
                     let n = |k| {
@@ -1126,27 +1344,58 @@ pub(super) fn read(input: Input<'_>, r: EntryReader, meter: &mut Meter<'_>) -> i
                     };
                     sheet.frozen = (n("ySplit"), n("xSplit"));
                 }
-                "worksheet" => root = true,
-                "mergeCell" => lost.add("結合セル（左上のセルだけに値が残ります）"),
-                "conditionalFormatting" => lost.add("条件付き書式"),
-                "dataValidation" => lost.add("入力規則"),
-                "hyperlink" => lost.add("ハイパーリンク（文字は残ります）"),
-                "autoFilter" => {
-                    lost.add("オートフィルター");
-                    x.skip()?;
+                "worksheet" | "chartsheet" => {
+                    root = true;
+                    let ns = t.attrs().filter_map(|(n, v)| {
+                        let p = match n {
+                            "xmlns" => "",
+                            n => n.strip_prefix("xmlns:")?,
+                        };
+                        Some((p.to_owned(), super::xml::unescape(v).into_owned()))
+                    });
+                    linked.ns = ns.take(100).collect();
                 }
-                "sheetProtection" => lost.add("シートの保護"),
+                "mergeCell" => {
+                    let r = t.raw("ref").and_then(super::cond::range);
+                    match r.filter(|_| merges.len() < MERGES_MAX) {
+                        Some(r) => merges.push(r),
+                        None => lost.add("結合セルの一部"),
+                    }
+                }
+                "conditionalFormatting" => {
+                    let sqref = t.attr("sqref").map(|s| s.into_owned());
+                    conds.read(&mut x, sqref, &xfs.colors, &xfs.dxfs, &parse)?;
+                }
+                "sheetView" => sheet.no_grid = t.flag("showGridLines") == Some(false),
+                "tabColor" => sheet.tab = xfs.colors.get(&t).filter(|c| *c != NO_COLOR),
+                n if extra::handles(n) => {
+                    if n == "autoFilter"
+                        && let Some(a) = t.raw("ref").and_then(area_ref)
+                    {
+                        filtered.push((a.r0, a.r1));
+                    }
+                    let head = Elem::of(&t);
+                    let e = x.tree(head)?;
+                    extra.add(&e, &xfs.colors, &xfs.dxfs, &parse);
+                }
                 "drawing" => drawing = t.rel("id").map(|s| s.into_owned()),
-                "picture" => lost.add("シートの背景の画像"),
-                "oleObject" | "control" => lost.add("埋め込みのオブジェクト・コントロール"),
-                "pageSetup" | "headerFooter" | "rowBreaks" | "colBreaks" => {
-                    lost.add("印刷の設定");
-                    x.skip()?;
+                "legacyDrawing" => linked.legacy = t.rel("id").map(|s| s.into_owned()),
+                "legacyDrawingHF" => linked.legacy_head = t.rel("id").map(|s| s.into_owned()),
+                "picture" => linked.picture = t.rel("id").map(|s| s.into_owned()),
+                "oleObject" | "control" => {
+                    let head = Elem::of(&t);
+                    let e = x.tree(head)?;
+                    let ole = e.name == "oleObject";
+                    // 前の版向けの同じもの（`Fallback`）は読まない
+                    let id = e.str("shapeId");
+                    let same = |c: &(bool, Elem)| c.0 == ole && c.1.str("shapeId") == id;
+                    if !linked.controls.iter().any(same) && linked.controls.len() < 65_536 {
+                        linked.controls.push((ole, e));
+                    }
                 }
-                "scenarios" => lost.add("シナリオ"),
-                "sparklineGroup" => {
-                    lost.add("スパークライン");
-                    x.skip()?;
+                "ext" if t.raw("uri").is_some_and(slicer_ext) => {
+                    let head = Elem::of(&t);
+                    linked.exts.push(x.tree(head)?);
                 }
                 _ => {}
             },
@@ -1156,41 +1405,72 @@ pub(super) fn read(input: Input<'_>, r: EntryReader, meter: &mut Meter<'_>) -> i
         return Err(invalid("ファイルが壊れています（シートではありません）"));
     }
     rd.runs.finish()?;
-    lost.add_n(
-        "文字ごとの書式（1 つのセルの中の一部だけの色など）",
-        rd.rich,
-    );
-    lost.add_n("データテーブル（値は残ります）", rd.tables);
+    extra.extra.tables = std::mem::take(&mut rd.tables);
+    lost.add_n("データテーブルの一部（値は残ります）", rd.bad_tables);
     sheet.styles = styles.finish(xfs, lost);
     rd.cells.finish(&mut sheet)?;
     sheet.rubies = Arc::new(rd.rubies);
+    sheet.rich = Arc::new(rd.rich);
+    for r in hidden {
+        let auto = filtered.iter().any(|f| r > f.0 && r <= f.1);
+        let list = if auto {
+            &mut sheet.filtered_rows
+        } else {
+            &mut sheet.hidden_rows
+        };
+        list.add(r, r);
+    }
+    if away {
+        // 書かれていない行はすべて非表示
+        let shown = written;
+        let mut from = 0;
+        for (a, b) in shown.iter() {
+            if a > from {
+                sheet.hidden_rows.add(from, a - 1);
+            }
+            from = b + 1;
+        }
+        sheet.hidden_rows.add(from, u64::MAX - 1);
+    }
+    let whole = merges.len();
+    sheet.merges = Arc::new(apart(merges).into());
+    if sheet.merges.len() < whole {
+        lost.add("結合セルの一部");
+    }
+    if conds.lost {
+        lost.add("条件付き書式の一部");
+    }
+    sheet.conds = Arc::new(conds.finish());
+    for l in std::mem::take(&mut extra.lost) {
+        lost.add(l);
+    }
+    linked.links = extra.link_rels;
+    sheet.extra = Arc::new(extra.extra);
     let runs = rd.runs;
     // 見出しの行にかかる共有式はない（1 行目に式があれば見出しにしない）
     sheet.formulas.cells = Arc::new(runs.cells);
     sheet.formulas.results = Arc::new(runs.results);
     sheet.formulas.spills = Arc::new(runs.spills);
-    sheet.formulas.shared = Arc::new(runs.shared);
+    sheet.formulas.shared = Arc::new(runs.shared.into());
     // 行の高さ: 既定の高さの何倍か
     let base = if default_pt.is_finite() && default_pt > 1.0 {
         default_pt
     } else {
-        super::ROW_PT
+        18.75
     };
     let map: BTreeMap<u64, f32> = heights
         .into_iter()
         .map(|(r, h)| (r, h / base))
-        .filter(|(_, l)| l.is_finite() && (l - 1.0).abs() >= 0.02)
-        .map(|(r, l)| {
-            (
-                r,
-                l.clamp(crate::sheet::ROW_LINES_MIN, crate::sheet::ROW_LINES_MAX),
-            )
-        })
+        .filter(|(_, l)| l.is_finite() && (l - 1.0).abs() >= 0.001)
+        .map(|(r, l)| (r, l.clamp(ROW_LINES_FILE, crate::sheet::ROW_LINES_MAX)))
         .collect();
     sheet.row_heights = Arc::new(map);
+    geom.row_pt = base;
+    sheet.base = Some(Arc::new(geom));
     Ok(Output {
         sheet,
         drawing,
+        linked,
         kept: runs.kept,
         stale: runs.stale,
     })

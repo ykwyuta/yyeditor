@@ -537,6 +537,25 @@ pub fn rename_sheets(e: &Expr, map: &dyn Fn(&str) -> Option<Arc<str>>) -> Expr {
             f.clone(),
             args.iter().map(|a| rename_sheets(a, map)).collect(),
         ),
+        Expr::Opaque(t) => {
+            Expr::Opaque(crate::opaque::map_sheets(t, &|s| map_sheet(s, map)).into())
+        }
+        e => e.clone(),
+    }
+}
+
+/// 式の中の参照を `f` で置き換える（`None` ならそのまま。計算できない式の中は変えない）。
+pub fn map_refs(e: &Expr, f: &dyn Fn(&Ref) -> Option<Ref>) -> Expr {
+    let sub = |x: &Expr| Box::new(map_refs(x, f));
+    match e {
+        Expr::Ref(r) => f(r).map_or_else(|| e.clone(), Expr::Ref),
+        Expr::Neg(x) => Expr::Neg(sub(x)),
+        Expr::Plus(x) => Expr::Plus(sub(x)),
+        Expr::Percent(x) => Expr::Percent(sub(x)),
+        Expr::Paren(x) => Expr::Paren(sub(x)),
+        Expr::At(x) => Expr::At(sub(x)),
+        Expr::Bin(op, l, r) => Expr::Bin(*op, sub(l), sub(r)),
+        Expr::Call(n, args) => Expr::Call(n.clone(), args.iter().map(|a| map_refs(a, f)).collect()),
         e => e.clone(),
     }
 }

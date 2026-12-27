@@ -65,6 +65,34 @@ pub(crate) fn map_refs(
     out
 }
 
+/// 参照のシートの名前を付け替える（`None` なら `#REF!`）。ほかのブックの参照はそのまま。
+pub(crate) fn map_sheets(text: &str, f: &dyn Fn(&str) -> Option<std::sync::Arc<str>>) -> String {
+    let src = format!("={text}");
+    let chars: Vec<char> = src.chars().collect();
+    let mut out = String::with_capacity(src.len());
+    let mut at = 1;
+    for r in refs_in(&src) {
+        let Some(s) = r.sheet.as_deref().filter(|s| !s.contains('[')) else {
+            continue;
+        };
+        if r.start < at || chars[r.start - 1] == ']' {
+            continue;
+        }
+        out.extend(&chars[at..r.start]);
+        match f(s) {
+            Some(n) if *n == *s => out.extend(&chars[r.start..r.end]),
+            Some(n) => {
+                out.push_str(&sheet_prefix(&n));
+                out.push_str(&area_text(&r.area));
+            }
+            None => out.push_str("#REF!"),
+        }
+        at = r.end;
+    }
+    out.extend(&chars[at..]);
+    out
+}
+
 /// 相対参照を `dr` 行・`dc` 列ずらす。
 pub(crate) fn shift(text: &str, dr: i64, dc: i64) -> String {
     map_refs(text, true, &|_, a| crate::offset_area2(a, dr, dc))
@@ -81,6 +109,12 @@ mod tests {
             "SUM(表1[A1])+B3+$B$2+[1]Sheet1!D5&\"A1\""
         );
         assert_eq!(shift("A1#", 1, 0), "A2#");
+        assert_eq!(
+            map_sheets("x(売上!A1,表1[売上],[1]売上!B2,Sheet2!C3)", &|s| (s
+                == "売上")
+                .then(|| "売 上".into())),
+            "x('売 上'!A1,表1[売上],[1]売上!B2,#REF!)"
+        );
         // ほかのブックの参照は、行の挿入では動かさない
         let up = |s: &str| map_refs(s, false, &|_, a| crate::offset_area2(a, 1, 0));
         for t in ["[1]他!$C$2:$C$4", "[1]Sheet1!A1", "'[1]Sheet 1'!A1"] {

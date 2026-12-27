@@ -5,7 +5,7 @@
 fn main() {
     // yysheet [ファイル（.yys・.xlsx・.csv・.tsv・固定長）| ssh://接続先/パス]
     let initial = std::env::args_os().nth(1).map(std::path::PathBuf::from);
-    if let Err(e) = yy_win::run_sheet(initial, ssh()) {
+    if let Err(e) = yy_win::run_sheet(initial, ssh(), db()) {
         eprintln!("yysheet: {e}");
         std::process::exit(1);
     }
@@ -19,6 +19,17 @@ fn ssh() -> Option<yy_win::ConnectorFactory> {
 
 #[cfg(all(windows, not(feature = "ssh")))]
 fn ssh() -> Option<yy_win::ConnectorFactory> {
+    None
+}
+
+/// データベースを読む実装（yydbmanager と同じドライバー）。
+#[cfg(all(windows, feature = "db"))]
+fn db() -> Option<yy_win::DbReadFn> {
+    Some(yy_db::read)
+}
+
+#[cfg(all(windows, not(feature = "db")))]
+fn db() -> Option<yy_win::DbReadFn> {
     None
 }
 

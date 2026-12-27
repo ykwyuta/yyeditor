@@ -78,7 +78,9 @@ fn main() {
             date_system: Default::default(),
             names: Default::default(),
             links: Default::default(),
+            table_looks: Default::default(),
             file: None,
+            ..Workbook::default()
         },
     );
     let out = dir.join("out.yys");

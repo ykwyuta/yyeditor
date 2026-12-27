@@ -359,7 +359,7 @@ fn db2_connect(
             return Err("CAファイルに証明書がありません".into());
         }
         let tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-            rustls::crypto::ring::default_provider(),
+            yy_tls_crypto::provider(),
         ))
         .with_safe_default_protocol_versions()
         .map_err(|e| e.to_string())?

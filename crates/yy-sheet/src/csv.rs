@@ -1356,7 +1356,7 @@ fn export_to(
     let col_formats: Vec<Option<std::sync::Arc<str>>> = (0..cols.len() as u32)
         .map(|c| {
             let mut f = cols[c as usize].format.clone();
-            for l in sheet.styles.layers() {
+            for l in sheet.styles.layers().iter() {
                 if l.rect.whole_cols() && (l.rect.left..=l.rect.right).contains(&c) {
                     if l.clear {
                         f = cols[c as usize].format.clone();

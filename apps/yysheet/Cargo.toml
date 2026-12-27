@@ -13,13 +13,16 @@ name = "yysheet"
 path = "src/main.rs"
 
 [features]
-default = ["ssh"]
+default = ["ssh", "db"]
 # 接続先（SSH）のファイル・フォルダを開く組み込みの SSH クライアント（OpenSSH を使わない）
 ssh = ["dep:yy-ssh"]
+# データベースを読む組み込みのドライバー（PC のドライバーを使わない）
+db = ["dep:yy-db"]
 
 [target.'cfg(windows)'.dependencies]
 yy-win.workspace = true
 yy-ssh = { workspace = true, optional = true }
+yy-db = { workspace = true, optional = true }
 
 [lints]
 workspace = true

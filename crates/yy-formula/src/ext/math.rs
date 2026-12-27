@@ -700,6 +700,8 @@ pub(super) fn mmult(args: &[Expr], cx: &Context<'_>) -> Val {
 struct Skip {
     /// 絞り込みで隠れた行
     hidden: bool,
+    /// 利用者が非表示にした行
+    put_away: bool,
     /// エラー
     errors: bool,
     /// `SUBTOTAL`・`AGGREGATE` の式
@@ -735,6 +737,7 @@ impl Gathered {
             cx.grid.scan(sheet, c, area.r0..area.r1 + 1, &mut |r, v| {
                 if matches!(v, Cell::Empty)
                     || (skip.hidden && cx.grid.is_hidden(sheet, r))
+                    || (skip.put_away && cx.grid.is_put_away(sheet, r))
                     || (skip.nested && cx.grid.is_subtotal(sheet, r, c))
                 {
                     return;
@@ -773,15 +776,16 @@ impl Gathered {
 }
 
 /// `SUBTOTAL(集計方法, 範囲1, …)`: 1〜11 と 101〜111。絞り込みで隠れた行と、範囲の中の `SUBTOTAL`・
-/// `AGGREGATE` の式は数えない。
+/// `AGGREGATE` の式は数えない。101〜111 は、利用者が非表示にした行も数えない。
 pub(super) fn subtotal(args: &[Expr], cx: &Context<'_>) -> Val {
-    let skip = Skip {
-        hidden: true,
-        errors: false,
-        nested: true,
-    };
     let go = || -> R {
         let code = crate::eval::num(&eval(&args[0], cx), cx.sys)?.trunc();
+        let skip = Skip {
+            hidden: true,
+            put_away: code > 100.0,
+            errors: false,
+            nested: true,
+        };
         let code = if code > 100.0 { code - 100.0 } else { code } as i64;
         if !(1..=11).contains(&code) {
             return Err(Error::Value);
@@ -825,6 +829,7 @@ pub(super) fn aggregate(args: &[Expr], cx: &Context<'_>) -> Val {
         let (code, opt) = (code as i64, opt as i64);
         let skip = Skip {
             hidden: opt % 2 == 1,
+            put_away: opt % 2 == 1,
             errors: matches!(opt, 2 | 3 | 6 | 7),
             nested: opt < 4,
         };

@@ -281,13 +281,9 @@ impl State {
         let cells = (self.top..self.top + count)
             .map(|i| {
                 (0..6)
-                    .map(|c| Cell {
-                        text: self
-                            .rows
-                            .get(i)
-                            .map(|r| r.cells[c].clone())
-                            .unwrap_or_default(),
-                        ..Default::default()
+                    .map(|c| {
+                        let text = self.rows.get(i).map(|r| r.cells[c].clone());
+                        Cell::plain(text.unwrap_or_default(), HAlign::Left)
                     })
                     .collect()
             })
@@ -318,6 +314,7 @@ impl State {
             fill: None,
             handle: false,
             fill_button: None,
+            ..Default::default()
         };
         let _ = self.painter.paint(
             self.grid,

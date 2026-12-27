@@ -1,0 +1,28 @@
+[package]
+name = "yy-db"
+description = "Reads database queries for yysheet with the same built-in drivers as yydbmanager"
+version.workspace = true
+edition.workspace = true
+# oracledb の求める版
+rust-version = "1.89"
+license.workspace = true
+
+# yysheet は Windows 専用なので、ほかの OS ではドライバーを取り込まない
+[target.'cfg(windows)'.dependencies]
+yy-sheet.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+futures-util = { version = "0.3", default-features = false }
+mysql = { version = "=28.0.4", default-features = false, features = ["minimal-rust", "native-tls"] }
+native-tls = "0.2"
+oracledb = { version = "=26.0.0-beta.4", path = "../../vendor/oracledb" }
+postgres-native-tls = "0.5"
+rusqlite = { version = "=0.40.2", features = ["bundled", "column_decltype"] }
+rust-db2-driver = { version = "=0.1.0", path = "../../vendor/rust-db2-driver" }
+# yydbmanager と同じ版と機能（TLS は Windows のもの）。名前つきのインスタンスのために sql-browser を足す
+tiberius = { package = "tiberius-ng", version = "=0.13.1", features = ["chrono", "sql-browser-tokio"] }
+tokio = { version = "1", features = ["rt", "net", "time"] }
+tokio-postgres = "=0.7.18"
+tokio-util = { version = "0.7", features = ["compat"] }
+
+[lints]
+workspace = true

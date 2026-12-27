@@ -165,6 +165,10 @@ jobs:
           Copy-Item apps/yytoolbox/help/help.md dist/yytoolbox-help.md
           Copy-Item -Recurse demo/yytoolbox dist/yytoolbox-examples
           Copy-Item crates/yy-config/LICENSE-FS2.txt dist/
+          Copy-Item vendor/oracledb/LICENSE.txt dist/yysheet-oracledb-LICENSE.txt
+          Copy-Item vendor/oracledb/NOTICE.txt dist/yysheet-oracledb-NOTICE.txt
+          Copy-Item vendor/rust-db2-driver/LICENSE dist/yysheet-rust-db2-driver-LICENSE.txt
+          Copy-Item vendor/rust-db2-driver/NOTICE.md dist/yysheet-rust-db2-driver-NOTICE.md
           Copy-Item crates/yy-draw/assets/NOTICE.md dist/yydraw-cloud-icons-NOTICE.md
           Copy-Item crates/yy-draw/assets/catalog-sources.json dist/yydraw-cloud-icons-sources.json
           Copy-Item docs/user/yydraw-business-icons.md dist/yydraw-business-icons.md

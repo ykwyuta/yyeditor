@@ -314,9 +314,17 @@ type GroupSlot = (u32, Option<Arc<GroupTable>>);
 pub struct Cache {
     /// 範囲の組 → 求められた回数・集計の表
     groups: RefCell<HashMap<GroupKey, GroupSlot>>,
+    /// （シート・列・上の行）→ 次の行・そこまでの合計・最初のエラー
+    sums: RefCell<FxMap<(usize, u32, u64), RunningSum>>,
     /// `LAMBDA` を呼んだ回数
     calls: std::cell::Cell<u64>,
 }
+
+/// 次の行・そこまでの合計・最初のエラー。
+type RunningSum = (u64, f64, Option<Error>);
+
+/// 続きから足せるように合計を覚える範囲の行数の下限。
+const RUNNING_ROWS: u64 = 16;
 
 /// 1 回の再計算で `LAMBDA` を呼べる回数（終わらない計算を止める）。
 const MAX_CALLS: u64 = 20_000_000;
@@ -327,6 +335,41 @@ impl Cache {
         let n = self.calls.get() + 1;
         self.calls.set(n);
         n <= MAX_CALLS
+    }
+
+    /// 範囲の値が変わったので、覚えた集計と合計を捨てる。
+    pub fn forget(&self) {
+        self.groups.borrow_mut().clear();
+        self.sums.borrow_mut().clear();
+    }
+
+    /// 1 列の範囲の数値の合計と、最初のエラー。上の端が同じ範囲の合計を前に求めていれば、その続きから足す
+    /// （上から順に足すので、はじめから足した結果と同じになる）。計算の間に変わり得る範囲なら `None`。
+    pub(crate) fn running_sum(
+        &self,
+        grid: &dyn Grid,
+        sheet: usize,
+        a: &Area,
+    ) -> Option<(f64, Option<Error>)> {
+        if a.rows() < RUNNING_ROWS || !grid.stable(sheet, a) {
+            return None;
+        }
+        let key = (sheet, a.c0, a.r0);
+        let end = a.r1.checked_add(1)?;
+        let old = self.sums.borrow().get(&key).copied();
+        let longer = old.is_some_and(|o| o.0 > end);
+        let (from, mut total, mut err) = old.filter(|_| !longer).unwrap_or((a.r0, 0.0, None));
+        if from < end {
+            grid.scan(sheet, a.c0, from..end, &mut |_, c| match c {
+                Cell::Num(n) => total += n,
+                Cell::Err(e) if err.is_none() => err = Some(e),
+                _ => {}
+            });
+        }
+        if !longer {
+            self.sums.borrow_mut().insert(key, (end, total, err));
+        }
+        Some((total, err))
     }
 
     /// 集計の表（2 回目に求められたときに作る。1 回目は `None`）。

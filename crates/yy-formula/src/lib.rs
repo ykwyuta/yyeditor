@@ -26,15 +26,16 @@ mod table;
 mod tests;
 
 pub use adjust::{Edit, adjust};
+pub use assist::is_name_char;
 pub use assist::{
     FuncInfo, RefSpan, Typing, area_text, functions, refs_in, sheet_prefix, toggle_abs, typing,
 };
 pub use collate::{Kana, cmp_text, kana, sort_text};
-pub use eval::{Context, Lambda, Scope, eval};
+pub use eval::{Context, Lambda, Scope, compare, eval};
 pub use file::{
     FileError, NameOf, evaluable, for_file, from_legacy, has_lambda, has_subtotal, is_dynamic,
-    is_volatile, map_tables, names_in, needs_array, parse_file, parse_kept, rename_sheets,
-    tables_in,
+    is_volatile, map_refs, map_tables, names_in, needs_array, parse_file, parse_kept,
+    rename_sheets, tables_in,
 };
 pub use index::{Cache, ExactIndex};
 pub use parse::{Area, AreaKind, BinOp, Expr, Func, ParseError, Ref, Rounding, parse};
@@ -284,6 +285,11 @@ pub trait Grid {
 
     /// 絞り込みで隠れた行か（`SUBTOTAL`・`AGGREGATE` 用）。
     fn is_hidden(&self, _sheet: usize, _row: u64) -> bool {
+        false
+    }
+
+    /// 利用者が非表示にした行か（`SUBTOTAL` の 101〜111・`AGGREGATE` 用）。
+    fn is_put_away(&self, _sheet: usize, _row: u64) -> bool {
         false
     }
 

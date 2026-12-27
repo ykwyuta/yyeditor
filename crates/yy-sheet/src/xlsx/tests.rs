@@ -187,7 +187,13 @@ fn reads_every_value_type() {
     assert_eq!(v(0, 6), Value::Empty);
     assert_eq!(v(2, 1), "a\r<b>".into());
     assert_eq!((v(3, 0), v(3, 1)), (7.0.into(), 8.0.into()));
-    assert!(l.lost[0].contains("文字ごとの書式"), "{:?}", l.lost);
+    assert!(l.lost.is_empty(), "{:?}", l.lost);
+    let rich = &l.book.sheets[0].rich[&(0, 4)];
+    assert_eq!(&*rich.text, "赤 青");
+    assert_eq!(rich.runs[1].0, 1);
+    assert_eq!(rich.runs[1].1.as_ref().unwrap().bold, Some(true));
+    // 書式のない区切りは持たない
+    assert!(!l.book.sheets[0].rich.contains_key(&(2, 1)));
 }
 
 #[test]
@@ -196,13 +202,13 @@ fn keeps_furigana() {
         "<row r=\"1\"><c r=\"A1\" t=\"s\"><v>0</v></c><c r=\"B1\"><f>PHONETIC(A1)</f><v>0</v></c></row>\
          <row r=\"2\"><c r=\"A2\" t=\"s\"><v>1</v></c><c r=\"B2\"><f>PHONETIC(A2)</f><v>0</v></c></row>\
          <row r=\"3\"><c r=\"A3\" t=\"s\"><v>2</v></c><c r=\"B3\"><f>PHONETIC(A3)</f><v>0</v></c></row>\
-         <row r=\"4\"><c r=\"A4\" t=\"inlineStr\"><is><t>漢x</t><rPh sb=\"0\" eb=\"1\"><t>カン</t></rPh></is></c><c r=\"B4\"><f>PHONETIC(A4)</f><v>0</v></c></row>\
+         <row r=\"4\"><c r=\"A4\" ph=\"1\" t=\"inlineStr\"><is><t>漢x</t><rPh sb=\"0\" eb=\"1\"><t>カン</t></rPh></is></c><c r=\"B4\"><f>PHONETIC(A4)</f><v>0</v></c></row>\
          <row r=\"5\"><c r=\"A5\" t=\"s\"><v>3</v></c><c r=\"B5\"><f>PHONETIC(A5)</f><v>0</v></c></row>",
     );
     b.strings(
         "<si><t>東</t><rPh sb=\"0\" eb=\"1\"><t>ヒガシ</t></rPh><phoneticPr fontId=\"1\"/></si>\
          <si><t>東</t></si>\
-         <si><t>東</t><rPh sb=\"0\" eb=\"1\"><t>あずま&amp;</t></rPh><phoneticPr fontId=\"1\" type=\"Hiragana\"/></si>\
+         <si><t>東</t><rPh sb=\"0\" eb=\"1\"><t>あずま&amp;</t></rPh><phoneticPr fontId=\"1\" type=\"Hiragana\" alignment=\"center\"/></si>\
          <si><t>壊</t><rPh sb=\"5\" eb=\"4294967295\"><t>ア</t></rPh><rPh><t/></rPh></si>",
     );
     let (ctx, l) = b.open();
@@ -216,9 +222,17 @@ fn keeps_furigana() {
         book
     };
     let book = check(l.book);
-    assert_eq!(book.sheets[0].rubies.len(), 3);
+    // 出す・出さないはセルごと、置き方は文字列ごと
+    let looks = |b: &Workbook| {
+        let look = |x: &Arc<crate::ruby::Ruby>| (x.look.show, x.look.align);
+        b.sheets[0].rubies.values().map(look).collect::<Vec<_>>()
+    };
+    use crate::ruby::Align::{Center, Left};
+    let want = [(false, Left), (false, Center), (true, Left)];
+    assert_eq!(looks(&book), want);
     let (l, lost) = round(&ctx, &book);
     assert!(lost.is_empty(), "{lost:?}");
+    assert_eq!(looks(&l.book), want);
     check(l.book);
 }
 
@@ -240,7 +254,8 @@ fn reads_formulas_with_saved_values() {
     assert_eq!(at(&ctx, &l.book, 0, 0, 1), 100.0.into());
     assert_eq!(at(&ctx, &l.book, 0, 0, 2), "kept".into());
     assert_eq!(text_of(&l.book, 0, 0, 5), "=XLOOKUP(1,A1:A3,A1:A3)");
-    assert_eq!(l.lost, ["印刷の設定"]);
+    assert!(l.lost.is_empty());
+    assert_eq!(l.book.sheets[0].extra.print.area, [Rect::new(0, 0, 0, 0)]);
     // 参照先を変えると、計算できる式だけが変わる
     let mut d = Document::with_book(ctx.clone(), l.book);
     d.edit(|b, ctx| b.sheets[0].set(ctx, 0, 0, 5.0.into()))
@@ -410,11 +425,12 @@ fn styles_become_ranges() {
             (a.bold, a.italic, a.color),
             (Some(true), None, Some(0xFF0000))
         );
-        assert_eq!(s.styles.at(99, 2).fill, Some(0xA2B8E2));
+        assert_eq!(s.styles.at(99, 2).fill, Some(0xA2B8E1));
         assert_eq!(s.styles.at(100, 2).fill, None);
         assert!(s.styles.at(3, 3).is_empty());
         let e = s.styles.at(150, 5);
         assert_eq!(e.align, Some(HAlign::Center));
+        assert_eq!(e.more.wrap, Some(true));
         assert_eq!(e.border[TOP].unwrap().style, LineStyle::Thin);
         assert_eq!(
             e.border[crate::style::BOTTOM].unwrap(),
@@ -426,14 +442,14 @@ fn styles_become_ranges() {
         // 列の書式の中の、書式のないセル
         assert!(s.styles.at(5, 4).is_empty());
         assert_eq!(s.styles.at(5, 5).align, Some(HAlign::Center));
-        assert_eq!(s.styles.at(199, 9999).fill, Some(0xA2B8E2));
+        assert_eq!(s.styles.at(199, 9999).fill, Some(0xA2B8E1));
         assert_eq!(s.styles.at(199, 4).align, None);
         assert_eq!(s.row_heights.get(&199), Some(&2.0));
-        assert_eq!(s.col_widths.get(&5), Some(&12.5));
+        assert_eq!(s.col_widths.get(&5), Some(&(12.5 - 5.0 / 8.0)));
         assert!(s.styles.layers().len() <= 6, "{:?}", s.styles.layers());
     };
     check(&l.book);
-    assert!(l.lost.iter().any(|x| x.contains("文字の配置")));
+    assert!(l.lost.is_empty(), "{:?}", l.lost);
     let (l, lost) = round(&ctx, &l.book);
     assert!(lost.is_empty(), "{lost:?}");
     check(&l.book);
@@ -454,17 +470,107 @@ fn reports_what_is_not_read() {
     assert!(l.macros);
     assert_eq!(l.book.sheets[1].frozen, (2, 1));
     let all = l.lost.join("\n");
-    for w in [
-        "マクロ",
-        "非表示の行",
-        "オートフィルター",
-        "結合セル（左上のセルだけに値が残ります）（2 か所）",
-        "条件付き書式",
-        "入力規則",
-        "ハイパーリンク",
-    ] {
+    for w in ["マクロ", "条件付き書式の一部"] {
         assert!(all.contains(w), "{w}: {all}");
     }
+    let s = &l.book.sheets[1];
+    assert_eq!(s.merges.len(), 2);
+    assert!(s.row_hidden(0) && !s.row_hidden(1));
+}
+
+/// 書式・結合・非表示・条件付き書式が、`.xlsx` と `.yys` の往復で変わらない。
+#[test]
+fn keeps_every_format() {
+    let styles = format!(
+        "<styleSheet {NS}><fonts><font><sz val=\"11\"/><color theme=\"1\"/><name val=\"A\"/></font>\
+         <font><strike/><u val=\"doubleAccounting\"/><vertAlign val=\"subscript\"/><sz val=\"14.5\"/><color theme=\"1\"/><name val=\"メイリオ\"/></font></fonts>\
+         <fills><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill>\
+         <fill><patternFill patternType=\"darkGrid\"><fgColor rgb=\"FF112233\"/><bgColor rgb=\"FF445566\"/></patternFill></fill>\
+         <fill><gradientFill degree=\"45\"><stop position=\"0\"><color rgb=\"FFFFFFFF\"/></stop><stop position=\"1\"><color rgb=\"FF0000FF\"/></stop></gradientFill></fill>\
+         <fill><gradientFill type=\"path\" left=\"0.5\" right=\"0.5\" top=\"0.25\" bottom=\"0.25\"><stop position=\"0\"><color rgb=\"FFFF0000\"/></stop><stop position=\"1\"><color rgb=\"FF00FF00\"/></stop></gradientFill></fill></fills>\
+         <borders><border/><border diagonalUp=\"1\"><left style=\"hair\"/><right style=\"slantDashDot\"><color rgb=\"FF010203\"/></right><top style=\"mediumDashDotDot\"/><bottom style=\"dashDot\"/><diagonal style=\"medium\"><color rgb=\"FF00FF00\"/></diagonal></border></borders>\
+         <cellStyleXfs><xf fontId=\"0\"><alignment vertical=\"center\"/></xf></cellStyleXfs>\
+         <cellXfs><xf><alignment vertical=\"center\"/></xf><xf fontId=\"1\" fillId=\"2\"><alignment vertical=\"top\" horizontal=\"distributed\" indent=\"2\" textRotation=\"255\"/></xf>\
+         <xf fillId=\"3\" borderId=\"1\"/><xf fillId=\"4\"><alignment horizontal=\"centerContinuous\" vertical=\"center\" shrinkToFit=\"1\"/><protection locked=\"0\" hidden=\"1\"/></xf></cellXfs>\
+         <cellStyles><cellStyle xfId=\"0\" builtinId=\"0\"/></cellStyles>\
+         <dxfs><dxf><font><b/><color rgb=\"FF9C0006\"/></font><fill><patternFill><bgColor rgb=\"FFFFC7CE\"/></patternFill></fill></dxf><dxf><border><horizontal style=\"thin\"/></border></dxf></dxfs>\
+         <tableStyles count=\"1\"><tableStyle name=\"自分\" count=\"2\"><tableStyleElement type=\"wholeTable\" dxfId=\"1\"/><tableStyleElement type=\"firstRowStripe\" size=\"2\" dxfId=\"0\"/></tableStyle></tableStyles></styleSheet>"
+    );
+    let mut b = Book::new("");
+    b.sheet(
+        "書式",
+        "<sheetPr><tabColor rgb=\"FFABCDEF\"/></sheetPr><sheetViews><sheetView showGridLines=\"0\"/></sheetViews>\
+         <cols><col min=\"3\" max=\"4\" width=\"9\" hidden=\"1\" customWidth=\"1\"/></cols>\
+         <sheetData><row r=\"1\"><c r=\"A1\" s=\"1\" t=\"inlineStr\"><is><r><rPr><b/><sz val=\"14.5\"/><rFont val=\"メイリオ\"/></rPr><t>太字</t></r><r><t>ふつう</t></r></is></c><c r=\"B1\" s=\"2\"/><c r=\"C1\" s=\"3\"/></row>\
+         <row r=\"3\" hidden=\"1\"/><row r=\"4\" hidden=\"1\"/><row r=\"9\" hidden=\"1\"/></sheetData><autoFilter ref=\"A7:B9\"/>\
+         <mergeCells><mergeCell ref=\"A6:B7\"/><mergeCell ref=\"B7:C8\"/></mergeCells>\
+         <conditionalFormatting sqref=\"A1:A9 C2\"><cfRule type=\"expression\" dxfId=\"0\" priority=\"2\"><formula>A1&gt;1</formula></cfRule><cfRule type=\"duplicateValues\" dxfId=\"0\" priority=\"1\" stopIfTrue=\"1\"/></conditionalFormatting>\
+         <conditionalFormatting sqref=\"D1:D9\"><cfRule type=\"dataBar\" priority=\"3\"><dataBar showValue=\"0\"><cfvo type=\"min\"/><cfvo type=\"max\"/><color rgb=\"FF638EC6\"/></dataBar><extLst><ext uri=\"{B025F937-C7B1-47D3-B67F-A62EFF666E3E}\" xmlns:x14=\"http://schemas.microsoft.com/office/spreadsheetml/2009/9/main\"><x14:id>{A}</x14:id></ext></extLst></cfRule></conditionalFormatting>\
+         <extLst><ext uri=\"{78C0D931-6437-407d-A8EE-F0AAD7539E65}\" xmlns:x14=\"http://schemas.microsoft.com/office/spreadsheetml/2009/9/main\"><x14:conditionalFormattings><x14:conditionalFormatting xmlns:xm=\"http://schemas.microsoft.com/office/excel/2006/main\"><x14:cfRule type=\"dataBar\" id=\"{A}\"><x14:dataBar minLength=\"0\" maxLength=\"100\" gradient=\"0\"><x14:cfvo type=\"autoMin\"/><x14:cfvo type=\"autoMax\"/></x14:dataBar></x14:cfRule><xm:sqref>D1:D9</xm:sqref></x14:conditionalFormatting></x14:conditionalFormattings></ext></extLst>",
+    );
+    b.linked("styles", "styles.xml", &styles);
+    let (ctx, l) = b.open();
+    let first = l.book.clone();
+    let check = |b: &Workbook, what: &str| {
+        let s = &b.sheets[1];
+        let old = &first.sheets[1];
+        for c in 0..3 {
+            assert_eq!(s.styles.at(0, c), old.styles.at(0, c), "{what} {c}");
+        }
+        assert_eq!(s.merges, old.merges, "{what}");
+        assert_eq!(s.hidden_cols, old.hidden_cols, "{what}");
+        assert_eq!(s.col_widths, old.col_widths, "{what}");
+        assert_eq!(s.rich, old.rich, "{what}");
+        assert_eq!((s.no_grid, s.tab), (true, Some(0xABCDEF)), "{what}");
+        let conds = |s: &crate::Sheet| format!("{:?}", s.conds);
+        assert_eq!(conds(s), conds(old), "{what}");
+        assert_eq!(b.table_looks, first.table_looks, "{what}");
+        assert!(
+            (0..12).all(|r| s.row_hidden(r) == old.row_hidden(r)),
+            "{what}"
+        );
+    };
+    let s = &l.book.sheets[1];
+    let a = s.styles.at(0, 0);
+    assert_eq!(a.align, Some(HAlign::Distributed));
+    assert_eq!(a.more.size, Some(14.5));
+    assert_eq!(a.more.font.as_deref(), Some("メイリオ"));
+    assert_eq!(a.more.valign, Some(crate::style::VAlign::Top));
+    assert_eq!((a.more.indent, a.more.rotation), (Some(2), Some(255)));
+    assert_eq!(s.styles.at(0, 2).more.valign, None);
+    // 重なる結合は先のものだけ
+    assert_eq!(s.merges.len(), 1);
+    assert!(s.hidden_rows.contains(2) && s.filtered_rows.contains(8));
+    assert_eq!(s.conds.len(), 3);
+    // 値を隠す設定は、拡張の側になくても残る
+    assert!(matches!(&s.conds[2].kind, crate::cond::Kind::Bar(b) if !b.show_value && !b.gradient));
+    assert!(matches!(s.conds[0].kind, crate::cond::Kind::Duplicate));
+    assert_eq!(s.conds[0].style.fill, Some(0xFFC7CE));
+    // 途中の、書式のない文字は標準の大きさとフォントになる
+    let plain = s.rich[&(0, 0)].runs[1].1.as_ref().unwrap();
+    assert!(plain.more.size.is_some() && plain.more.font.is_some());
+    let run = s.rich[&(0, 0)].runs[0].1.as_ref().unwrap();
+    // セルの書式と同じ大きさ・フォントは持たない
+    assert_eq!((run.more.size, run.more.font.is_none()), (None, true));
+    check(&l.book, "読んだまま");
+    let (l2, lost) = round(&ctx, &l.book);
+    assert!(lost.is_empty(), "{lost:?}");
+    let book = l2.book;
+    // 絞り込みで隠れた行と、自分で隠した行の別も残る
+    assert!(book.sheets[1].filtered_rows.contains(8));
+    check(&book, "xlsx");
+    let path = std::env::temp_dir().join(format!("yysheet-format-{}.yys", std::process::id()));
+    let mut d = crate::Document::with_book(ctx.clone(), book);
+    crate::yys::save(&mut d, &path, &mut |_, _| true).unwrap();
+    drop(d);
+    let d = crate::yys::open(ctx, &path).unwrap();
+    check(&d.book, "yys");
+    assert_eq!(
+        d.book.sheets[1].filtered_rows,
+        first.sheets[1].filtered_rows
+    );
+    drop(d);
+    let _ = std::fs::remove_file(path);
 }
 
 /// 多いセルは表（列のチャンク）になり、見出し・離れたセル・共有式・空の行を保つ。
@@ -618,7 +724,9 @@ fn chart_book() -> Book {
 #[test]
 fn reads_and_keeps_charts() {
     let (ctx, l) = chart_book().open();
-    assert_eq!(l.lost, ["画像"]);
+    assert!(l.lost.is_empty(), "{:?}", l.lost);
+    // 中身のない画像も、枠として残る
+    assert_eq!(l.book.sheets[0].shapes.len(), 1);
     let c = l.book.sheets[0].charts[0].clone();
     assert_eq!((c.kind, c.stacking), (ChartKind::Column, Stacking::Stacked));
     assert_eq!(
@@ -674,6 +782,11 @@ fn writes_every_chart_kind() {
     };
     let mut charts = Vec::new();
     for k in ChartKind::ALL {
+        if matches!(k, ChartKind::Stock | ChartKind::Surface) {
+            // 列が足りない（株価・等高線は stock_surface_and_split_pies で確かめる）
+            assert!(from_selection(&b, &ctx, 0, area, k).is_err());
+            continue;
+        }
         let mut c = from_selection(&b, &ctx, 0, area, k).unwrap();
         c.x_title = "横 <軸>".into();
         charts.push(c);
@@ -681,6 +794,7 @@ fn writes_every_chart_kind() {
     // 読んだグラフを作り直す（元の XML を捨てる）
     let mut combo = (*b.sheets[0].charts)[0].clone();
     combo.raw = None;
+    combo.z = 100;
     charts.push(combo);
     b.sheets[0].charts = Arc::new(charts);
     let (l, lost) = round(&ctx, &b);
@@ -695,7 +809,12 @@ fn writes_every_chart_kind() {
             (new.kind, new.stacking, new.legend)
         );
         assert_eq!((&old.title, old.auto_title), (&new.title, new.auto_title));
-        if !old.kind.is_round() {
+        if !old.kind.is_round()
+            && !matches!(
+                old.kind,
+                ChartKind::Treemap | ChartKind::Sunburst | ChartKind::Map
+            )
+        {
             assert_eq!(old.x_title, new.x_title);
         }
         assert_eq!(old.series.len(), new.series.len());
@@ -734,7 +853,7 @@ fn malformed_files_are_errors() {
     for (bytes, want) in [
         (&b""[..], "ではない"),
         (b"PK\x03\x04", "ではない"),
-        (b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1", "パスワード"),
+        (b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1", "壊れて"),
     ] {
         std::fs::write(&p, bytes).unwrap();
         let e = open(&ctx, &p, &mut |_, _| true).unwrap_err().to_string();
@@ -745,7 +864,7 @@ fn malformed_files_are_errors() {
 /// 部品の XML を 1 か所ずつ壊しても、パニックせず、エラーか読めた結果になる。
 #[test]
 fn damaged_parts_do_not_panic() {
-    let mut base = chart_book();
+    let mut base = shape_book();
     base.strings("<si><t>a</t></si>");
     base.sheet(
         "二",
@@ -783,6 +902,9 @@ fn damaged_parts_do_not_panic() {
                     c.series.iter().for_each(|x| {
                         points(&l.book, &ctx, k, x);
                     });
+                }
+                for o in s.shapes.iter() {
+                    crate::shape::layout(o, (300.0, 200.0), 1.0);
                 }
             }
             let _ = save(
@@ -1148,4 +1270,612 @@ fn linked_books_keep_their_values_in_excel() {
     assert!(w.contains("fullCalcOnLoad"));
     assert!(x.contains("<f ca=\"1\">TODAY()+1</f>") && x.contains("<f>ABS(A1)</f>"));
     assert_eq!(x.matches(" ca=\"1\"").count(), 42, "{x}");
+}
+
+/// 図形・画像・線とグラフを重ねたブック。
+fn shape_book() -> Book {
+    let mut b = chart_book();
+    let sdml = "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing";
+    let main = "http://schemas.openxmlformats.org/drawingml/2006/main";
+    let at = |c0: u32, r0: u32, c1: u32, r1: u32| {
+        format!(
+            "<xdr:from><xdr:col>{c0}</xdr:col><xdr:colOff>100000</xdr:colOff><xdr:row>{r0}</xdr:row><xdr:rowOff>12345</xdr:rowOff></xdr:from><xdr:to><xdr:col>{c1}</xdr:col><xdr:colOff>654321</xdr:colOff><xdr:row>{r1}</xdr:row><xdr:rowOff>54321</xdr:rowOff></xdr:to>"
+        )
+    };
+    let (a, c, d, e) = (
+        at(1, 2, 3, 6),
+        at(3, 1, 9, 15),
+        at(4, 4, 6, 9),
+        at(0, 0, 2, 3),
+    );
+    b.part(
+        "xl/drawings/drawing1.xml",
+        &format!(
+            r##"<xdr:wsDr xmlns:xdr="{sdml}" xmlns:a="{main}" xmlns:r="{REL}" xmlns:q="urn:unused">
+<xdr:twoCellAnchor editAs="oneCell">{a}<xdr:sp macro="[0]!Run" textlink="$B$2"><xdr:nvSpPr><xdr:cNvPr id="2" name="箱"><a:hlinkClick r:id="rId2"/></xdr:cNvPr><xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr><a:xfrm rot="5400000"><a:off x="0" y="0"/><a:ext cx="10" cy="10"/></a:xfrm><a:prstGeom prst="roundRect"><a:avLst><a:gd name="adj" fmla="val 25000"/></a:avLst></a:prstGeom><a:solidFill><a:schemeClr val="accent2"><a:lumMod val="50000"/></a:schemeClr></a:solidFill></xdr:spPr><xdr:style><a:lnRef idx="2"><a:schemeClr val="accent1"/></a:lnRef><a:fillRef idx="1"><a:schemeClr val="accent1"/></a:fillRef><a:effectRef idx="0"><a:schemeClr val="accent1"/></a:effectRef><a:fontRef idx="minor"><a:schemeClr val="lt1"/></a:fontRef></xdr:style><xdr:txBody><a:bodyPr anchor="ctr"/><a:p><a:pPr algn="ctr"/><a:r><a:rPr sz="1200" b="1"/><a:t>A &amp; B</a:t></a:r></a:p></xdr:txBody></xdr:sp><xdr:clientData fPrintsWithSheet="0"/></xdr:twoCellAnchor>
+<xdr:twoCellAnchor>{c}<xdr:graphicFrame><xdr:nvGraphicFramePr><xdr:cNvPr id="3" name="図"/></xdr:nvGraphicFramePr><a:graphic><a:graphicData><c:chart xmlns:c="c" r:id="rId7"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:twoCellAnchor>
+<xdr:twoCellAnchor editAs="absolute">{d}<xdr:grpSp><xdr:nvGrpSpPr><xdr:cNvPr id="4" name="組"/></xdr:nvGrpSpPr><xdr:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="200" cy="100"/><a:chOff x="0" y="0"/><a:chExt cx="200" cy="100"/></a:xfrm></xdr:grpSpPr><xdr:pic><xdr:nvPicPr><xdr:cNvPr id="5" name="絵"/></xdr:nvPicPr><xdr:blipFill><a:blip r:embed="rId3"/><a:srcRect l="10000"/></xdr:blipFill><xdr:spPr><a:xfrm><a:off x="100" y="50"/><a:ext cx="100" cy="50"/></a:xfrm><a:prstGeom prst="rect"/></xdr:spPr></xdr:pic><xdr:cxnSp macro=""><xdr:nvCxnSpPr><xdr:cNvPr id="6" name="線"/><xdr:cNvCxnSpPr><a:stCxn id="2" idx="0"/></xdr:cNvCxnSpPr></xdr:nvCxnSpPr><xdr:spPr><a:xfrm flipV="1"><a:off x="0" y="0"/><a:ext cx="100" cy="50"/></a:xfrm><a:prstGeom prst="straightConnector1"/><a:ln w="25400"><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill><a:tailEnd type="triangle"/></a:ln></xdr:spPr></xdr:cxnSp></xdr:grpSp><xdr:clientData/></xdr:twoCellAnchor>
+<xdr:twoCellAnchor>{e}<xdr:graphicFrame><a:graphic><a:graphicData><dgm:relIds xmlns:dgm="d" r:dm="rId9"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:twoCellAnchor>
+</xdr:wsDr>"##
+        ),
+    );
+    b.part("xl/drawings/_rels/drawing1.xml.rels", &format!("<Relationships><Relationship Id=\"rId7\" Type=\"{REL}/chart\" Target=\"../charts/chart1.xml\"/><Relationship Id=\"rId2\" Type=\"{REL}/hyperlink\" Target=\"https://example.com/?a=1&amp;b=2\" TargetMode=\"External\"/><Relationship Id=\"rId3\" Type=\"{REL}/image\" Target=\"../media/image1.png\"/></Relationships>"));
+    b.part("xl/media/image1.png", "PNG でない中身");
+    b
+}
+
+#[test]
+fn shapes_and_pictures_round_trip_in_place() {
+    use crate::geom::Placement;
+    use crate::shape::{Geometry, HeadKind, Target};
+    let (ctx, l) = shape_book().open();
+    assert_eq!(l.lost, ["ほかの部品を使う図形"]);
+    let check = |s: &crate::Sheet, row: u64| {
+        assert_eq!((s.shapes.len(), s.charts.len()), (2, 1));
+        let (a, g) = (&s.shapes[0], &s.shapes[1]);
+        // 重なりの順: 箱・グラフ・組
+        assert!(a.z < s.charts[0].z && s.charts[0].z < g.z);
+        assert_eq!((&*a.name, a.place), ("箱", Placement::OneCell));
+        assert_eq!((g.from.row, g.place), (4, Placement::Absolute));
+        assert_eq!((a.from.row, a.from.col, a.to.col), (row, 1, 3));
+        assert_eq!(a.client, " fPrintsWithSheet=\"0\"");
+        assert!(a.xml.contains("macro=\"\"") && !a.xml.contains("urn:unused"));
+        let p = &a.view.parts[0];
+        assert_eq!(p.turn.angle, 90.0);
+        assert_eq!(p.fill, Some((0x843C0B, 1.0)));
+        assert_eq!(p.line.unwrap().width, 1.0);
+        assert!(
+            matches!(&p.geometry, Geometry::Preset(n, v) if n == "roundRect" && v[0].1 == 25_000.0)
+        );
+        let t = p.text.as_ref().unwrap();
+        assert_eq!((t.anchor, t.paras[0].align), (1, 1));
+        let r = &t.paras[0].runs[0];
+        assert_eq!(
+            (&*r.text, r.size, r.bold, r.color),
+            ("A & B", 12.0, true, 0xFF_FFFF)
+        );
+        let [pic, line] = &g.view.parts[..] else {
+            panic!()
+        };
+        assert_eq!(pic.turn.at, (0.5, 0.5, 0.5, 0.5));
+        let i = pic.image.as_ref().unwrap();
+        assert_eq!(
+            (&i.media.bytes[..], i.crop.0),
+            ("PNG でない中身".as_bytes(), 0.1)
+        );
+        assert!(line.turn.flip_v && line.line.unwrap().heads[1].kind == HeadKind::Triangle);
+        assert!(
+            matches!(&a.links[0].to, Target::Url { target, external: true } if target == "https://example.com/?a=1&b=2")
+        );
+    };
+    check(&l.book.sheets[0], 2);
+    let link = |b: &Workbook| b.sheets[0].shapes[0].text_links[0].text.to_string();
+    assert_eq!(link(&l.book), "=$B$2");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.xlsx");
+    save(&ctx, &l.book, 0, &path, &mut |_, _| true).unwrap();
+    let x = part(&path, "xl/drawings/drawing1.xml");
+    // 角の位置は、読んだ値のまま
+    for v in [
+        "<xdr:colOff>100000<",
+        "<xdr:rowOff>12345<",
+        "<xdr:colOff>654321<",
+        "<xdr:rowOff>54321<",
+    ] {
+        assert!(x.matches(v).count() >= 2, "{v} {x}");
+    }
+    assert!(!x.contains("yy:") && x.contains("r:id=\"rId2\"") && x.contains("r:embed=\"rId3\""));
+    assert!(x.contains("<a:stCxn id=\"2\" idx=\"0\"/>") && x.contains("textlink=\"$B$2\""));
+    assert!(!part(&path, "xl/workbook.xml").contains("defaultThemeVersion"));
+    let types = part(&path, "[Content_Types].xml");
+    assert_eq!(types.matches("Extension=\"png\"").count(), 1);
+    // 行を入れると、大きさを保つ図形は動き、固定の図形は動かない
+    let mut d = Document::with_book(ctx.clone(), l.book);
+    d.edit(|b, ctx| b.edit_rows_cols(ctx, 0, Edit::InsertRows(1, 3)))
+        .unwrap();
+    assert_eq!(link(&d.book), "=$B$5");
+    let y = dir.path().join("s.yys");
+    crate::yys::save(&mut d, &y, &mut |_, _| true).unwrap();
+    for b in [
+        open(&ctx, &path, &mut |_, _| true)
+            .map(|l| (l.book, 2))
+            .unwrap(),
+        (d.book.clone(), 5),
+        (crate::yys::open(ctx.clone(), &y).unwrap().book, 5),
+        (round(&ctx, &d.book).0.book, 5),
+    ] {
+        check(&b.0.sheets[0], b.1);
+    }
+}
+
+#[test]
+fn default_font_and_sizes_are_kept() {
+    let mut b = Book::new("<row r=\"3\" ht=\"15.75\" customHeight=\"1\"/>");
+    b.parts[0].1 = b.parts[0].1.replacen(
+        "<sheetData>",
+        "<sheetFormatPr defaultColWidth=\"12.7109375\" defaultRowHeight=\"15\"/><cols><col min=\"2\" max=\"2\" width=\"20.7109375\" customWidth=\"1\"/></cols><sheetData>",
+        1,
+    );
+    let theme = "<a:theme xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" name=\"T\"><a:themeElements><a:clrScheme name=\"T\"><a:accent1><a:srgbClr val=\"123456\"/></a:accent1></a:clrScheme><a:fmtScheme><a:lnStyleLst><a:ln w=\"12700\"/><a:ln w=\"19050\"/></a:lnStyleLst><a:bgFillStyleLst><a:blipFill><a:blip/></a:blipFill></a:bgFillStyleLst></a:fmtScheme></a:themeElements></a:theme>";
+    b.linked("theme", "theme/theme1.xml", theme);
+    b.linked("styles", "styles.xml", &format!("<styleSheet {NS}><fonts count=\"2\"><font><sz val=\"9\"/><name val=\"X\"/></font><font><sz val=\"11\"/><name val=\"Calibri\"/><family val=\"2\"/><scheme val=\"minor\"/></font></fonts><cellStyleXfs count=\"2\"><xf fontId=\"0\"/><xf fontId=\"1\"/></cellStyleXfs><cellXfs count=\"1\"><xf fontId=\"1\"/></cellXfs><cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"1\" builtinId=\"0\"/></cellStyles></styleSheet>"));
+    let (ctx, l) = b.open();
+    let again = round(&ctx, &l.book).0;
+    for l in [&l, &again] {
+        let s = &l.book.sheets[0];
+        let g = s.base.as_ref().unwrap();
+        assert_eq!(
+            (&*g.font.name, g.font.size, g.digit),
+            ("Calibri", 11.0, 7.0)
+        );
+        assert!(g.font.minor && g.font.theme.contains("123456") && !g.font.theme.contains("blip"));
+        assert_eq!((g.row_pt, g.col_set), (15.0, true));
+        // 幅は余白を除いた文字数
+        assert!((g.col - 12.0).abs() < 0.005 && (s.col_widths[&1] - 20.0).abs() < 0.005);
+        assert!((s.row_lines(2) - 1.05).abs() < 1e-4);
+        assert_eq!(s.col_emu(0), 89.0 * crate::geom::PX);
+    }
+}
+
+#[path = "roundtrip.rs"]
+mod roundtrip;
+
+#[path = "oldtests.rs"]
+mod oldtests;
+
+/// 株価・等高線・補助円のグラフを作り、保存して読み直しても同じ設定になる。書き出した物を Excel で開いて
+/// 確かめるときは `YY_CHART_OUT` に置き場所を入れる（`YY_CHART_IN` のブックも、題名を変えて書き出す）。
+#[test]
+fn stock_surface_and_split_pies() {
+    use super::change_chart;
+    use crate::chart::{Chart, Split, from_selection};
+    let ctx = Context::for_tests();
+    let mut book = Workbook::default();
+    let s = &mut book.sheets[0];
+    s.name = "S".into();
+    for c in 0..6u32 {
+        s.set(
+            &ctx,
+            0,
+            c,
+            Value::text(["日", "量", "始", "高", "安", "終"][c as usize]),
+        )
+        .unwrap();
+        for r in 1..10u64 {
+            let v = match c {
+                0 => Value::text(&format!("d{r}")),
+                1 => Value::Number(1000.0 + r as f64 * 50.0),
+                _ => Value::Number(
+                    100.0 + (r * 7 % 11) as f64 + [3.0, 14.0, -5.0, 6.0][c as usize - 2],
+                ),
+            };
+            s.set(&ctx, r, c, v).unwrap();
+        }
+    }
+    let area = |c0, c1| yy_formula::Area {
+        r0: 0,
+        c0,
+        r1: 9,
+        c1,
+        ..yy_formula::Area::cell(0, 0)
+    };
+    let mut charts = Vec::new();
+    for (kind, a) in [
+        (ChartKind::Stock, area(0, 5)),
+        (ChartKind::Stock, area(2, 5)),
+        (ChartKind::Stock, area(3, 5)),
+        (ChartKind::Surface, area(0, 5)),
+        (ChartKind::Surface, area(2, 5)),
+        (ChartKind::OfPie, area(0, 1)),
+        (ChartKind::OfPie, area(0, 1)),
+        (ChartKind::OfPie, area(0, 1)),
+    ] {
+        let mut c = from_selection(&book, &ctx, 0, a, kind).unwrap();
+        c.from.row = charts.len() as u64 * 16;
+        c.to.row = c.from.row + 15;
+        match charts.len() {
+            3 => c.plus.rot = [30.0, 60.0],
+            4 => (c.plus.flat, c.plus.wire) = (true, true),
+            6 => (c.plus.bar, c.plus.split) = (true, Split::Below(1200.0)),
+            7 => c.plus.split = Split::Picked(vec![1, 4]),
+            _ => {}
+        }
+        charts.push(c);
+    }
+    assert!(from_selection(&book, &ctx, 0, area(0, 1), ChartKind::Stock).is_err());
+    assert_eq!(charts[0].series[0].kind, Some(ChartKind::Column));
+    assert!(charts[2].series[2].markers && !charts[2].plus.updown);
+    book.sheets[0].charts = Arc::new(charts);
+    let dir = tempfile::tempdir().unwrap();
+    let show = |b: &Workbook| -> Vec<String> {
+        let c = b.sheets[0].charts.iter();
+        c.map(|c| {
+            let mut p = c.plus.clone();
+            // 上がった日・下がった日の色は、既定の色を書く
+            (p.up, p.down) = (None, None);
+            if p.flat {
+                (p.rot, p.view) = ([90.0, 0.0], 0.0);
+            }
+            if c.kind == ChartKind::Stock {
+                p.gap = 150;
+            }
+            let s: Vec<_> = c
+                .series
+                .iter()
+                .map(|s| (s.kind, s.secondary, s.markers))
+                .collect();
+            format!("{:?} {s:?} {p:?}", c.kind)
+        })
+        .collect()
+    };
+    let write = |b: &Workbook, name: &str| -> Workbook {
+        let p = dir.path().join(name);
+        save(&ctx, b, 0, &p, &mut |_, _| true).unwrap();
+        if let Ok(d) = std::env::var("YY_CHART_OUT") {
+            std::fs::copy(&p, std::path::Path::new(&d).join(name)).unwrap();
+        }
+        open(&ctx, &p, &mut |_, _| true).unwrap().book
+    };
+    let retitle = |b: &mut Workbook| {
+        for i in 0..b.sheets.len() {
+            let list: Vec<Chart> = b.sheets[i]
+                .charts
+                .iter()
+                .map(|c| {
+                    let mut n = c.clone();
+                    n.title = "新しい題名".into();
+                    change_chart(c, n, b, &ctx, i)
+                })
+                .collect();
+            b.sheets[i].charts = Arc::new(list);
+        }
+    };
+    let was = show(&book);
+    let mut again = write(&book, "one1.xlsx");
+    assert_eq!(was, show(&again));
+    retitle(&mut again);
+    let again = write(&again, "one2.xlsx");
+    assert_eq!(was, show(&again));
+    // 種類を変える
+    let mut b = again.clone();
+    let mut list: Vec<Chart> = b.sheets[0].charts.to_vec();
+    list[3].plus.wire = true;
+    let mut c = list[4].clone();
+    c.kind = ChartKind::Column;
+    list[4] = c;
+    let old = again.sheets[0].charts.clone();
+    let list: Vec<Chart> = (old.iter().zip(list))
+        .map(|(o, n)| change_chart(o, n, &b, &ctx, 0))
+        .collect();
+    b.sheets[0].charts = Arc::new(list);
+    let b = write(&b, "one3.xlsx");
+    assert!(b.sheets[0].charts[3].plus.wire);
+    assert_eq!(b.sheets[0].charts[4].kind, ChartKind::Column);
+    if let Ok(p) = std::env::var("YY_CHART_IN") {
+        let mut b = open(&ctx, std::path::Path::new(&p), &mut |_, _| true)
+            .unwrap()
+            .book;
+        retitle(&mut b);
+        let b = write(&b, "one4.xlsx");
+        let maps = b
+            .sheets
+            .iter()
+            .flat_map(|s| s.charts.iter())
+            .filter(|c| c.kind == ChartKind::Map);
+        assert!(maps.clone().count() > 0 && maps.clone().all(|c| c.geo.is_some()));
+    }
+}
+
+/// ヘッダーの画像を足したブックを書く（`YY_HEAD` のフォルダーの `end.xlsx` から。Excel で確かめる）。
+#[test]
+fn adds_header_pictures() {
+    use super::headpic::{Spot, list, put};
+    let Ok(dir) = std::env::var("YY_HEAD") else {
+        return;
+    };
+    let dir = std::path::Path::new(&dir);
+    let ctx = Context::new(1 << 30, std::env::temp_dir());
+    let mut l = open(&ctx, &dir.join("end.xlsx"), &mut |_, _| true).unwrap();
+    let x = Arc::make_mut(&mut l.book.sheets[0].extra);
+    let old = list(x.head_images.as_ref());
+    assert_eq!(old.len(), 3);
+    let at = Spot {
+        page: 2,
+        footer: true,
+        side: 1,
+    };
+    let m = old[1].media.clone();
+    x.head_images = put(x.head_images.as_ref(), at, Some((m.clone(), (90.0, 30.0))));
+    x.head_images = put(x.head_images.as_ref(), old[0].at, None);
+    x.print.first = true;
+    x.print.heads[2].1 = "&Cfirst &G".into();
+    save(&ctx, &l.book, 0, &dir.join("one1.xlsx"), &mut |_, _| true).unwrap();
+    let mut b = l.book;
+    let x = Arc::make_mut(&mut b.sheets[0].extra);
+    x.head_images = put(None, Spot::default(), Some((m, (50.0, 50.0))));
+    x.print.heads[0].0 = "&L&G".into();
+    save(&ctx, &b, 0, &dir.join("one2.xlsx"), &mut |_, _| true).unwrap();
+}
+
+/// コントロールを作り、設定・写し・行の挿入を、保存しても残す（`YY_FORM` のフォルダーに、Excel で確かめる
+/// ブックも書く）。
+#[test]
+fn makes_form_controls() {
+    use crate::chart::Corner;
+    use crate::controls::Kind;
+    let kinds = [
+        Kind::Button,
+        Kind::Check,
+        Kind::Radio,
+        Kind::Radio,
+        Kind::List(true),
+        Kind::List(false),
+        Kind::Spin,
+        Kind::Scroll,
+        Kind::Group,
+        Kind::Label,
+    ];
+    let ctx = Context::new(1 << 30, std::env::temp_dir());
+    let build = |b: &mut Workbook| -> Vec<usize> {
+        let look = crate::shape::look(b);
+        let mut at = Vec::new();
+        for (n, k) in kinds.into_iter().enumerate() {
+            let c = |row, col| Corner {
+                row,
+                col,
+                x: 0.25,
+                y: 0.5,
+            };
+            let r = 2 + 3 * n as u64;
+            let i = b.add_control(0, k, (c(r, 8), c(r + 2, 10)), &look).unwrap();
+            let o = b.sheets[0].shapes[i].clone();
+            let (kind, mut s) = b.control_setup(&ctx, 0, &o).unwrap();
+            assert_eq!(kind, k);
+            if s.text.is_some() {
+                s.text = Some(format!("名前 {n}\n<2>"));
+            }
+            match k {
+                Kind::Check | Kind::Radio => s.link = format!("$F${}", n + 10),
+                Kind::List(_) => {
+                    (s.link, s.range) = (format!("$F${}", n + 10), "$A$1:$A$6".into());
+                }
+                Kind::Spin | Kind::Scroll => {
+                    s.link = format!("$F${}", n + 10);
+                    (s.min, s.max, s.step, s.page, s.wide) = (3, 50, 2, 7, k == Kind::Scroll);
+                }
+                _ => {}
+            }
+            b.set_control_setup(&ctx, 0, i, &s, &look);
+            at.push(i);
+        }
+        at
+    };
+    let check = |b: &Workbook, at: &[usize]| {
+        for (n, (k, i)) in kinds.iter().zip(at).enumerate() {
+            let o = &b.sheets[0].shapes[*i];
+            let (kind, s) = b.control_setup(&ctx, 0, o).unwrap();
+            assert_eq!(kind, *k);
+            assert_eq!(
+                s.text.is_some(),
+                !matches!(k, Kind::List(_) | Kind::Spin | Kind::Scroll)
+            );
+            if let Some(t) = s.text {
+                assert_eq!(t, format!("名前 {n}\n<2>"));
+            }
+            match k {
+                // 後から決めたほう（組で 1 つ）。1 行目の前に 1 行足してある
+                Kind::Radio => assert_eq!(s.link, "$F$14"),
+                Kind::Check | Kind::List(_) | Kind::Spin | Kind::Scroll => {
+                    assert_eq!(s.link, format!("$F${}", n + 11));
+                }
+                _ => assert_eq!(s.link, ""),
+            }
+            if matches!(k, Kind::List(_)) {
+                assert_eq!(s.range, "$A$2:$A$7");
+            }
+            if matches!(k, Kind::Spin | Kind::Scroll) {
+                assert_eq!((s.min, s.max, s.step, s.page), (3, 50, 2, 7));
+                assert_eq!(s.wide, *k == Kind::Scroll);
+            }
+        }
+    };
+    let mut src = Book::new("");
+    src.sheet("S", "<sheetData/>");
+    let mut books = vec![(src.open().1.book, None)];
+    if let Ok(dir) = std::env::var("YY_FORM") {
+        let dir = std::path::PathBuf::from(dir);
+        for (f, to) in [("ctl", "one1"), ("end", "one2")] {
+            let l = open(&ctx, &dir.join(format!("{f}.xlsx")), &mut |_, _| true).unwrap();
+            books.push((l.book, Some(dir.join(format!("{to}.xlsx")))));
+        }
+    }
+    for (mut b, out) in books {
+        let had = b.sheets[0].shapes.len();
+        // 元からあるオプション ボタンとは、組になる
+        let alone = b.sheets[0].extra.controls.is_empty();
+        let at = build(&mut b);
+        b.edit_rows_cols(&ctx, 0, yy_formula::Edit::InsertRows(0, 1))
+            .unwrap();
+        if alone {
+            check(&b, &at);
+        }
+        // 写しは、自分の設定を持つ
+        let mut copy = b.sheets[0].shapes[at[1]].clone();
+        copy.from.col += 4;
+        copy.to.col += 4;
+        copy.z = b.sheets[0].top_z();
+        Arc::make_mut(&mut b.sheets[0].shapes).push(copy);
+        b.tidy_controls();
+        let ids: std::collections::HashSet<u32> =
+            b.sheets[0].extra.controls.iter().map(|c| c.id).collect();
+        assert_eq!(ids.len(), b.sheets[0].extra.controls.len());
+        let last = b.sheets[0].shapes.len() - 1;
+        assert_eq!(last, had + kinds.len());
+        let id = format!(
+            "cNvPr id=\"{}\"",
+            b.sheets[0].extra.controls.last().unwrap().id
+        );
+        let same = b.sheets[0].shapes.iter().filter(|o| o.xml.contains(&id));
+        assert_eq!(same.count(), 1);
+        let look = crate::shape::look(&b);
+        let o = b.sheets[0].shapes[last].clone();
+        let (_, mut s) = b.control_setup(&ctx, 0, &o).unwrap();
+        assert_eq!(s.link, "$F$12");
+        s.link = "$F$30".into();
+        b.set_control_setup(&ctx, 0, last, &s, &look);
+        b.set_control(&ctx, 0, last, 1).unwrap();
+        b.set_control(&ctx, 0, at[7], 21).unwrap();
+
+        let path = out.unwrap_or_else(|| {
+            std::env::temp_dir().join(format!("yysheet-form-{}.xlsx", std::process::id()))
+        });
+        save(&ctx, &b, 0, &path, &mut |_, _| true).unwrap();
+        let again = open(&ctx, &path, &mut |_, _| true).unwrap();
+        assert_eq!(again.book.sheets[0].shapes.len(), last + 1);
+        let o = &again.book.sheets[0].shapes[last];
+        assert_eq!(again.book.control_props(&ctx, 0, o).unwrap().value, 1);
+        if alone {
+            check(&again.book, &at);
+        }
+    }
+}
+
+/// 新しい SmartArt を書いて読む（`YY_SMART_NEW` のフォルダーがあれば残す。Excel で確かめる）。
+#[test]
+fn makes_new_smart_art() {
+    use crate::shape::smart::{Item, LAYOUTS, create, items, set_kind};
+    let ctx = Context::new(1 << 30, std::env::temp_dir());
+    let mut b = Workbook::default();
+    let look = crate::shape::look(&b);
+    let list: Vec<Item> = [
+        (0, "社長"),
+        (1, "営業部"),
+        (1, "開発部"),
+        (2, "試験"),
+        (1, "総務部"),
+    ]
+    .into_iter()
+    .map(|(level, t)| Item {
+        level,
+        text: t.into(),
+    })
+    .collect();
+    let mut all = Vec::new();
+    for i in 0..LAYOUTS.len() * 2 {
+        let n = LAYOUTS.len();
+        let mut o = create(i % n, &list, (3_810_000.0, 2_286_000.0), &look);
+        if i >= n {
+            set_kind(&mut o, (i + 3) % n, &look);
+        }
+        let (row, col) = ((i / 4) as u64 * 14, (i % 4) as u32 * 6);
+        o.name = format!("{i}").into();
+        (o.from.row, o.from.col) = (row, col);
+        (o.to.row, o.to.col) = (row + 12, col + 5);
+        o.z = i as u32;
+        all.push(o);
+    }
+    crate::shape::renumber(&mut all, &[], &look);
+    b.sheets[0].shapes = Arc::new(all);
+    let dir = std::env::var("YY_SMART_NEW");
+    let own = std::env::temp_dir().join(format!("yy-smart-new-{}.xlsx", std::process::id()));
+    let path = dir
+        .as_ref()
+        .map_or(own.clone(), |d| std::path::Path::new(d).join("one1.xlsx"));
+    save(&ctx, &b, 0, &path, &mut |_, _| true).unwrap();
+    let again = open(&ctx, &path, &mut |_, _| true).unwrap();
+    let _ = std::fs::remove_file(own);
+    assert!(again.lost.is_empty(), "{:?}", again.lost);
+    let s = &again.book.sheets[0].shapes;
+    assert_eq!(s.len(), LAYOUTS.len() * 2);
+    assert!(s.iter().all(|o| items(o).as_ref() == Some(&list)));
+}
+
+/// Excel の作った SmartArt（`YY_SMART` のフォルダーの `sa.xlsx`）の項目を変えて書く（Excel で確かめる）。
+#[test]
+fn edits_smart_art() {
+    use crate::shape::smart::{Item, items, set_items};
+    let Ok(dir) = std::env::var("YY_SMART") else {
+        return;
+    };
+    let dir = std::path::Path::new(&dir);
+    let ctx = Context::new(1 << 30, std::env::temp_dir());
+    let l = open(&ctx, &dir.join("sa.xlsx"), &mut |_, _| true).unwrap();
+    let look = crate::shape::look(&l.book);
+    for (n, whole) in [(1, true), (2, false)] {
+        let mut b = l.book.clone();
+        let mut want = Vec::new();
+        for o in Arc::make_mut(&mut b.sheets[0].shapes) {
+            let mut list = items(o).unwrap();
+            let last = list.len() - 1;
+            list[last].text = "変えた文字".into();
+            if whole {
+                list.insert(
+                    1,
+                    Item {
+                        level: 1,
+                        text: "足した項目".into(),
+                    },
+                );
+                list.push(Item {
+                    level: 0,
+                    text: "最後".into(),
+                });
+            }
+            assert!(set_items(o, &list, &look), "{}", o.name);
+            want.push(items(o).unwrap());
+        }
+        let path = dir.join(format!("one{n}.xlsx"));
+        save(&ctx, &b, 0, &path, &mut |_, _| true).unwrap();
+        let again = open(&ctx, &path, &mut |_, _| true).unwrap();
+        let now: Vec<_> = again.book.sheets[0]
+            .shapes
+            .iter()
+            .map(|o| items(o).unwrap())
+            .collect();
+        assert_eq!(now, want);
+        assert!(
+            again.book.sheets[0]
+                .shapes
+                .iter()
+                .all(|o| o.view.parts.len() > 2)
+        );
+    }
+}
+
+/// `YY_OLE` のブックの、埋め込みオブジェクトの中身を差し替える（`one_` を付けて書く）。
+#[test]
+fn replaces_embedded_objects() {
+    let Some(dir) = std::env::var_os("YY_OLE").map(std::path::PathBuf::from) else {
+        return;
+    };
+    let ctx = Context::new(1 << 30, std::env::temp_dir());
+    for f in std::fs::read_dir(&dir).unwrap() {
+        let f = f.unwrap().path();
+        let name = f.file_name().unwrap().to_string_lossy().into_owned();
+        if !name.starts_with("in_") {
+            continue;
+        }
+        let mut b = open(&ctx, &f, &mut |_, _| true).unwrap().book;
+        for s in &mut b.sheets {
+            let x = Arc::make_mut(&mut s.extra);
+            for c in x.controls.iter_mut().filter(|c| c.ole) {
+                let old = crate::ole::content(c);
+                let Some(old) = old else {
+                    println!("{name} {}: 読めない", c.id);
+                    continue;
+                };
+                let new = std::fs::read(dir.join(format!("new.{}", old.ext)));
+                println!(
+                    "{name} {}: {:?} .{} {}",
+                    c.id,
+                    old.name,
+                    old.ext,
+                    old.bytes.len()
+                );
+                assert!(crate::ole::set_content(c, new.unwrap()));
+            }
+        }
+        let out = dir.join(format!("one_{name}"));
+        save(&ctx, &b, 0, &out, &mut |_, _| true).unwrap();
+    }
 }

@@ -320,8 +320,7 @@ impl App {
             return;
         }
         self.doc.undo();
-        self.anchor = (f.src.0, f.src.1);
-        self.cur = (f.src.2, f.src.3);
+        self.select((f.src.0, f.src.1), (f.src.2, f.src.3));
         self.do_fill(f.dst, opts);
     }
 
@@ -330,6 +329,14 @@ impl App {
         let src = self.selection();
         if dst == src {
             set_status("準備完了");
+            return;
+        }
+        if self.refuse_merged(&yy_sheet::style::Rect::new(
+            dst.0.min(src.0),
+            dst.1.min(src.1),
+            dst.2.max(src.2),
+            dst.3.max(src.3),
+        )) {
             return;
         }
         let sheet = self.sheet;
@@ -346,8 +353,7 @@ impl App {
             self.after_edit();
             return;
         }
-        self.anchor = (dst.0, dst.1);
-        self.cur = (dst.2, dst.3);
+        self.select((dst.0, dst.1), (dst.2, dst.3));
         self.last_fill = matches!(filled, Filled::Series | Filled::Copy).then(|| LastFill {
             sheet,
             src,

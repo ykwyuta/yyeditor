@@ -384,6 +384,14 @@ fn oracle_query(
     }
     let cursor = statement.query(&[]).map_err(error)?;
     let meta = cursor.columns().to_vec();
+    let zone = if meta
+        .iter()
+        .any(|m| m.db_type() == oracledb::DB_TYPE_TIMESTAMP_LTZ)
+    {
+        oracle_zone(c)?
+    } else {
+        0
+    };
     let mut set = ResultSet::new(
         meta.iter()
             .map(|m| Column {
@@ -420,11 +428,17 @@ fn oracle_query(
                     oracledb::DB_TYPE_DATE,
                     oracledb::DB_TYPE_TIMESTAMP,
                     oracledb::DB_TYPE_TIMESTAMP_TZ,
-                    oracledb::DB_TYPE_TIMESTAMP_LTZ,
                 ]
                 .contains(&ty)
                 {
                     formatted!(oracledb::OracleTimestamp, Temporal);
+                }
+                if ty == oracledb::DB_TYPE_TIMESTAMP_LTZ {
+                    return Ok(row
+                        .get::<Option<oracledb::OracleTimestamp>>(i)
+                        .map_err(error)?
+                        .map(|t| Value::Temporal(oracle_local(t, zone, &chrono::Local)))
+                        .unwrap_or(Value::Null));
                 }
                 if ty == oracledb::DB_TYPE_INTERVAL_DS {
                     formatted!(oracledb::OracleIntervalDS, Temporal);
@@ -468,6 +482,36 @@ fn oracle_query(
     }
     set.finish()?;
     Ok(vec![set])
+}
+/// データベースの時間帯の、UTCとの差（分）。TIMESTAMP WITH LOCAL TIME ZONEは、この時間帯の時刻で届く。
+fn oracle_zone(c: &oracledb::Connection) -> Result<i64> {
+    let row = c
+        .query_row("SELECT TZ_OFFSET(DBTIMEZONE) FROM dual", &[])
+        .map_err(error)?;
+    let text = row.get::<String>(0).map_err(error)?;
+    offset_minutes(&text).ok_or_else(|| format!("データベースの時間帯を読めません: {text}"))
+}
+/// `+09:00`の形の差（分）。
+fn offset_minutes(text: &str) -> Option<i64> {
+    let text = text.trim_matches(|c: char| c.is_whitespace() || c == '\0');
+    let (h, m) = text.trim_start_matches(['+', '-']).split_once(':')?;
+    let n = i64::from(h.parse::<u8>().ok()?) * 60 + i64::from(m.parse::<u8>().ok()?);
+    Some(if text.starts_with('-') { -n } else { n })
+}
+/// データベースの時間帯の時刻を、利用者の時間帯の時刻と時差にする。
+fn oracle_local(t: oracledb::OracleTimestamp, zone: i64, to: &impl chrono::TimeZone) -> String {
+    use chrono::Offset;
+    let utc = chrono::NaiveDateTime::try_from(t)
+        .ok()
+        .and_then(|t| t.checked_sub_signed(chrono::TimeDelta::minutes(zone)));
+    let Some(utc) = utc else {
+        return t.to_string();
+    };
+    let offset = to.offset_from_utc_datetime(&utc).fix();
+    match utc.checked_add_offset(offset) {
+        Some(local) => format!("{}{offset}", local.format("%Y-%m-%dT%H:%M:%S%.9f")),
+        None => t.to_string(),
+    }
 }
 fn db2_query(
     c: &mut rust_db2_driver::Connection,
@@ -518,6 +562,8 @@ fn db2_query(
                     0x20 => "DATE".into(),
                     0x22 => "TIME".into(),
                     0x24 => "TIMESTAMP".into(),
+                    0xC8 => "BLOB".into(),
+                    0xCA | 0xCC | 0xCE => "CLOB".into(),
                     _ => "VARCHAR".into(),
                 },
             })
@@ -603,6 +649,26 @@ mod tests {
         assert_eq!(pg_numeric(&wire(1, 0, 2, &[1])).unwrap(), "10000.00");
         assert!(pg_numeric(&wire(0, 0, 0, &[10000])).is_err());
         assert!(pg_numeric(&[0; 7]).is_err());
+    }
+    #[test]
+    fn oracle_local_time_zone_uses_the_database_offset() {
+        assert_eq!(offset_minutes("+05:00\0"), Some(300));
+        assert_eq!(offset_minutes("-03:30"), Some(-210));
+        assert_eq!(offset_minutes("UTC"), None);
+        let tokyo = chrono::FixedOffset::east_opt(9 * 3600).unwrap();
+        // 同じ時点（UTCの2026-01-02 03:04:05）が、データベースの時間帯の時刻で届く
+        for (h, m, zone) in [(3, 4, 0), (8, 4, 300), (12, 4, 540)] {
+            let t = oracledb::OracleTimestamp::new_timestamp(2026, 1, 2, h, m, 5, 500_000_000);
+            assert_eq!(
+                oracle_local(t, zone, &tokyo),
+                "2026-01-02T12:04:05.500000000+09:00"
+            );
+        }
+        let t = oracledb::OracleTimestamp::new_timestamp(2026, 1, 1, 23, 34, 5, 0);
+        assert_eq!(
+            oracle_local(t, -210, &chrono::Utc),
+            "2026-01-02T03:04:05.000000000+00:00"
+        );
     }
     #[test]
     fn leading_comments_do_not_turn_a_db2_query_into_a_mutation() {

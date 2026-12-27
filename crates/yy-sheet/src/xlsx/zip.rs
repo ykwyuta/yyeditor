@@ -40,12 +40,49 @@ struct Entry {
     encrypted: bool,
 }
 
+/// 読むもと（ファイルか、メモリーの中の中身）。
+pub(crate) trait Source: Read + Seek + Send {}
+impl<T: Read + Seek + Send> Source for T {}
+type Shared = Arc<Mutex<Box<dyn Source>>>;
+
+/// ほかの形式から XML に直しながら読むもの。
+pub(crate) trait Made: Read + Send {
+    /// もとのデータを読んだ量。
+    fn consumed(&self) -> u64;
+}
+
+/// 直した中身。
+#[derive(Clone)]
+pub(crate) enum Swap {
+    Bytes(Arc<[u8]>),
+    Stream(
+        Arc<dyn Fn() -> io::Result<Box<dyn Made>> + Send + Sync>,
+        u64,
+    ),
+}
+
+struct Whole(io::Cursor<Arc<[u8]>>);
+
+impl Read for Whole {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl Made for Whole {
+    fn consumed(&self) -> u64 {
+        self.0.position()
+    }
+}
+
 /// 読む ZIP。
 pub(crate) struct Zip {
-    file: Arc<Mutex<File>>,
+    file: Shared,
     len: u64,
     /// 名前（小文字・`/` 区切り）→ 項目
     entries: HashMap<String, Entry>,
+    /// XML に直した部品（ZIP の中のものより先に使う）
+    swaps: HashMap<String, Swap>,
     /// これまでに展開した大きさ
     total: Arc<Mutex<u64>>,
 }
@@ -70,7 +107,7 @@ fn u64_at(b: &[u8], i: usize) -> io::Result<u64> {
         .ok_or_else(broken)
 }
 
-fn read_at(file: &Mutex<File>, offset: u64, n: usize) -> io::Result<Vec<u8>> {
+fn read_at(file: &Mutex<Box<dyn Source>>, offset: u64, n: usize) -> io::Result<Vec<u8>> {
     let mut f = file.lock().unwrap();
     f.seek(SeekFrom::Start(offset))?;
     let mut b = vec![0; n];
@@ -93,6 +130,36 @@ fn key(name: &str) -> String {
 impl Zip {
     pub(crate) fn open(file: File) -> io::Result<Zip> {
         let len = file.metadata()?.len();
+        Zip::of(Box::new(file), len)
+    }
+
+    /// ZIP の形をしていないファイルから作ったもの（中身は [`Zip::swap`] で足す）。
+    pub(crate) fn made() -> Zip {
+        Zip {
+            file: Arc::new(Mutex::new(Box::new(io::empty()))),
+            len: 0,
+            entries: HashMap::new(),
+            swaps: HashMap::new(),
+            total: Arc::default(),
+        }
+    }
+
+    /// 直した中身を持たない、同じファイルの入れ物。
+    pub(crate) fn plain(&self) -> Zip {
+        Zip {
+            file: self.file.clone(),
+            len: self.len,
+            entries: self.entries.clone(),
+            swaps: HashMap::new(),
+            total: self.total.clone(),
+        }
+    }
+
+    pub(crate) fn swap(&mut self, name: &str, with: Swap) {
+        self.swaps.insert(key(name), with);
+    }
+
+    pub(crate) fn of(file: Box<dyn Source>, len: u64) -> io::Result<Zip> {
         let file = Mutex::new(file);
         // 末尾の記録（後ろに最大 64 KB の注釈が付く）
         let tail_len = len.min(65_557);
@@ -169,21 +236,55 @@ impl Zip {
             file: Arc::new(file),
             len,
             entries,
+            swaps: HashMap::new(),
             total: Arc::default(),
         })
     }
 
+    /// 部品の名前（小文字）の一覧。
+    pub(crate) fn names(&self) -> Vec<String> {
+        let mut all: Vec<String> = self.entries.keys().cloned().collect();
+        all.sort();
+        all
+    }
+
     pub(crate) fn has(&self, name: &str) -> bool {
-        self.entries.contains_key(&key(name))
+        let k = key(name);
+        self.swaps.contains_key(&k) || self.entries.contains_key(&k)
     }
 
     /// 圧縮した大きさ（進みの計算用）。
     pub(crate) fn packed(&self, name: &str) -> u64 {
-        self.entries.get(&key(name)).map_or(0, |e| e.packed)
+        let k = key(name);
+        match self.swaps.get(&k) {
+            Some(Swap::Bytes(b)) => b.len() as u64,
+            Some(Swap::Stream(_, n)) => *n,
+            None => self.entries.get(&k).map_or(0, |e| e.packed),
+        }
     }
 
     /// 項目を少しずつ読む。なければ `None`。
     pub(crate) fn stream(&self, name: &str) -> io::Result<Option<EntryReader>> {
+        let Some(s) = self.swaps.get(&key(name)) else {
+            return self.raw(name);
+        };
+        let made: Box<dyn Made> = match s {
+            Swap::Bytes(b) => Box::new(Whole(io::Cursor::new(b.clone()))),
+            Swap::Stream(f, _) => f()?,
+        };
+        Ok(Some(EntryReader {
+            inner: Inner::Made(made),
+            crc: crc32fast::Hasher::new(),
+            want: 0,
+            packed: 0,
+            out: 0,
+            total: self.total.clone(),
+            done: false,
+        }))
+    }
+
+    /// ZIP の中の項目（直した中身があっても、もとのほう）。
+    pub(crate) fn raw(&self, name: &str) -> io::Result<Option<EntryReader>> {
         let Some(e) = self.entries.get(&key(name)) else {
             return Ok(None);
         };
@@ -236,7 +337,7 @@ impl Zip {
 
 /// 圧縮されたままのデータ。
 struct Raw {
-    file: Arc<Mutex<File>>,
+    file: Shared,
     pos: u64,
     end: u64,
 }
@@ -258,6 +359,7 @@ impl Read for Raw {
 enum Inner {
     Stored(io::BufReader<Raw>),
     Deflate(Box<DeflateDecoder<io::BufReader<Raw>>>),
+    Made(Box<dyn Made>),
 }
 
 /// 展開しながら読む項目。
@@ -277,6 +379,7 @@ impl EntryReader {
         match &self.inner {
             Inner::Stored(_) => self.out,
             Inner::Deflate(d) => d.total_in(),
+            Inner::Made(m) => m.consumed(),
         }
     }
 }
@@ -289,6 +392,7 @@ impl Read for EntryReader {
         let n = match &mut self.inner {
             Inner::Stored(r) => r.read(buf),
             Inner::Deflate(r) => r.read(buf),
+            Inner::Made(r) => r.read(buf),
         }
         .map_err(|e| match e.kind() {
             io::ErrorKind::InvalidInput
@@ -301,7 +405,7 @@ impl Read for EntryReader {
         if n == 0 {
             self.done = true;
             let crc = std::mem::take(&mut self.crc).finalize();
-            if crc != self.want {
+            if crc != self.want && !matches!(self.inner, Inner::Made(_)) {
                 return Err(invalid("ファイルが壊れています（CRC が合いません）"));
             }
             return Ok(0);
@@ -313,7 +417,8 @@ impl Read for EntryReader {
             *t += n as u64;
             *t
         };
-        let ratio = self.out > RATIO_FROM && self.out / self.packed.max(1) > MAX_RATIO;
+        let made = matches!(self.inner, Inner::Made(_));
+        let ratio = !made && self.out > RATIO_FROM && self.out / self.packed.max(1) > MAX_RATIO;
         if self.out > MAX_ENTRY || total > MAX_TOTAL || ratio {
             return Err(invalid(
                 "展開した大きさが大きすぎるため、読み込みを中止しました（壊れたファイルか、不正なファイルのおそれがあります）",

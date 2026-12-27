@@ -17,13 +17,128 @@ pub type Rgb = u32;
 pub const NO_COLOR: Rgb = u32::MAX;
 
 /// 横の配置。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum HAlign {
     /// 値の種類で決める（数値は右、文字列は左）
+    #[default]
     General,
     Left,
     Center,
     Right,
+    /// セルの幅まで繰り返す
+    Fill,
+    /// 両端揃え（折り返す）
+    Justify,
+    /// 右の空のセルも含めた中央（選択範囲内で中央）
+    Across,
+    /// 均等割り付け
+    Distributed,
+}
+
+/// 縦の配置。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum VAlign {
+    Top,
+    #[default]
+    Center,
+    Bottom,
+    /// 両端揃え
+    Justify,
+    /// 均等割り付け
+    Distributed,
+}
+
+/// 下線。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Underline {
+    #[default]
+    None,
+    Single,
+    Double,
+    /// 会計用（文字から離す）
+    SingleLow,
+    DoubleLow,
+}
+
+/// 上付き・下付きの文字。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Script {
+    #[default]
+    Base,
+    Super,
+    Sub,
+}
+
+/// 塗りつぶしの模様。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Pattern {
+    /// 網かけ（`.xlsx` の種類の名前と、線の色。地の色は塗りつぶしの色）
+    Hatch(Arc<str>, Rgb),
+    /// グラデーション
+    Gradient(Arc<Gradient>),
+    /// なし（下の層の模様を消す）
+    Plain,
+}
+
+/// グラデーションの塗りつぶし。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Gradient {
+    /// 線形なら角度（度。0 は左から右、90 は上から下）。中心から広がるものなら `None`
+    pub angle: Option<f32>,
+    /// 中心の範囲（左・右・上・下。0〜1）
+    pub center: [f32; 4],
+    /// （位置 0〜1, 色）
+    pub stops: Vec<(f32, Rgb)>,
+}
+
+/// 斜めの罫線。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Diagonal {
+    /// 左下から右上
+    pub up: bool,
+    /// 左上から右下
+    pub down: bool,
+    pub line: Line,
+}
+
+/// 書式の残りの項目（差分。`None` は下の層のまま）。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct More {
+    /// フォントの名前（空なら標準）
+    pub font: Option<Arc<str>>,
+    /// 文字の大きさ（ポイント。0 なら標準）
+    pub size: Option<f32>,
+    pub underline: Option<Underline>,
+    pub strike: Option<bool>,
+    pub script: Option<Script>,
+    /// 縦の配置（なければシートの標準）
+    pub valign: Option<VAlign>,
+    pub wrap: Option<bool>,
+    pub shrink: Option<bool>,
+    pub indent: Option<u8>,
+    /// 文字の向き（`.xlsx` の値。1〜90 は左回り、91〜180 は右回りの角度 + 90、255 は縦書き）
+    pub rotation: Option<u8>,
+    pub pattern: Option<Pattern>,
+    pub diagonal: Option<Diagonal>,
+    /// シートを保護したときに、書き換えられるか・式を隠すか
+    pub unlocked: Option<bool>,
+    pub hidden: Option<bool>,
+}
+
+impl More {
+    pub fn is_empty(&self) -> bool {
+        *self == More::default()
+    }
+
+    fn apply(&mut self, o: &More) {
+        macro_rules! set {
+            ($($f:ident),*) => {$(if o.$f.is_some() { self.$f.clone_from(&o.$f); })*};
+        }
+        set!(
+            font, size, underline, strike, script, valign, wrap, shrink, indent, rotation, pattern,
+            diagonal, unlocked, hidden
+        );
+    }
 }
 
 /// 罫線の種類。
@@ -37,6 +152,13 @@ pub enum LineStyle {
     Dotted,
     Dashed,
     Double,
+    Hair,
+    MediumDashed,
+    DashDot,
+    MediumDashDot,
+    DashDotDot,
+    MediumDashDotDot,
+    SlantDashDot,
 }
 
 impl LineStyle {
@@ -44,10 +166,14 @@ impl LineStyle {
     pub fn weight(self) -> u8 {
         match self {
             LineStyle::None => 0,
-            LineStyle::Dotted => 1,
-            LineStyle::Dashed => 2,
+            LineStyle::Dotted | LineStyle::Hair => 1,
+            LineStyle::Dashed | LineStyle::DashDot | LineStyle::DashDotDot => 2,
             LineStyle::Thin => 3,
-            LineStyle::Medium => 4,
+            LineStyle::Medium
+            | LineStyle::MediumDashed
+            | LineStyle::MediumDashDot
+            | LineStyle::MediumDashDotDot
+            | LineStyle::SlantDashDot => 4,
             LineStyle::Double => 5,
             LineStyle::Thick => 6,
         }
@@ -81,6 +207,9 @@ pub struct Style {
     pub align: Option<HAlign>,
     /// 罫線（上・右・下・左）
     pub border: [Option<Line>; 4],
+    /// 残りの項目（`.yys` では別の記録に置く）
+    #[serde(skip)]
+    pub more: More,
 }
 
 impl Style {
@@ -96,7 +225,12 @@ impl Style {
         macro_rules! set {
             ($($f:ident),*) => {$(if o.$f.is_some() { self.$f = o.$f; })*};
         }
+        // 新しい塗りつぶしは、下の層の網かけも消す
+        if o.fill.is_some() && o.more.pattern.is_none() {
+            self.more.pattern = None;
+        }
         set!(fill, color, bold, italic, align);
+        self.more.apply(&o.more);
         for i in 0..4 {
             if o.border[i].is_some() {
                 self.border[i] = o.border[i];
@@ -143,9 +277,98 @@ impl Rect {
         (self.top..=self.bottom).contains(&row) && (self.left..=self.right).contains(&col)
     }
 
+    pub fn intersects(&self, o: &Rect) -> bool {
+        overlaps(self, o)
+    }
+
+    /// 行・列の挿入と削除に合わせた範囲（すべて消えたら `None`）。
+    pub fn shifted(&self, edit: yy_formula::Edit) -> Option<Rect> {
+        use yy_formula::Edit;
+        match edit {
+            Edit::InsertRows(at, n) => Some(self.rows_inserted(at, n)),
+            Edit::DeleteRows(at, n) => self.rows_deleted(at, n),
+            Edit::InsertCols(at, n) => Some(self.cols_inserted(at, n)),
+            Edit::DeleteCols(at, n) => self.cols_deleted(at, n),
+        }
+    }
+
     /// 列全体か。
     pub fn whole_cols(&self) -> bool {
         self.top == 0 && self.bottom == u64::MAX
+    }
+}
+
+impl Rect {
+    fn rows_inserted(&self, at: u64, n: u64) -> Rect {
+        let mut r = *self;
+        if r.top >= at {
+            r.top = r.top.saturating_add(n);
+        }
+        if r.bottom >= at && r.bottom != u64::MAX {
+            r.bottom = r.bottom.saturating_add(n);
+        }
+        r
+    }
+
+    fn cols_inserted(&self, at: u32, n: u32) -> Rect {
+        let mut r = *self;
+        if r.left >= at {
+            r.left = r.left.saturating_add(n);
+        }
+        if r.right >= at && r.right != u32::MAX {
+            r.right = r.right.saturating_add(n);
+        }
+        r
+    }
+
+    fn rows_deleted(&self, at: u64, n: u64) -> Option<Rect> {
+        let end = at + n;
+        let mut r = *self;
+        let shrink = |x: u64| {
+            if x == u64::MAX || x < at {
+                x
+            } else if x >= end {
+                x - n
+            } else {
+                at
+            }
+        };
+        if r.top >= at && r.bottom < end {
+            return None;
+        }
+        let bottom_inside = r.bottom >= at && r.bottom < end;
+        r.top = shrink(r.top);
+        r.bottom = if bottom_inside {
+            at.checked_sub(1)?
+        } else {
+            shrink(r.bottom)
+        };
+        (r.top <= r.bottom).then_some(r)
+    }
+
+    fn cols_deleted(&self, at: u32, n: u32) -> Option<Rect> {
+        let end = at + n;
+        let mut r = *self;
+        let shrink = |x: u32| {
+            if x == u32::MAX || x < at {
+                x
+            } else if x >= end {
+                x - n
+            } else {
+                at
+            }
+        };
+        if r.left >= at && r.right < end {
+            return None;
+        }
+        let right_inside = r.right >= at && r.right < end;
+        r.left = shrink(r.left);
+        r.right = if right_inside {
+            at.checked_sub(1)?
+        } else {
+            shrink(r.right)
+        };
+        (r.left <= r.right).then_some(r)
     }
 }
 
@@ -161,19 +384,62 @@ pub struct Layer {
 /// 層の数がこれを超えたら、覆われて効かなくなった層を捨てる。
 const COMPACT_AT: usize = 4096;
 
+/// 層をまとめて持つ数。Undo の写しは、変えていないまとまりを共有する。
+const CHUNK: usize = 512;
+
+/// 層の並び。最後のほかは、どのまとまりも [`CHUNK`] 個。
+#[derive(Clone, Copy, Debug)]
+pub struct Layers<'a>(&'a [Arc<Vec<Layer>>]);
+
+impl<'a> Layers<'a> {
+    pub fn len(&self) -> usize {
+        match self.0 {
+            [] => 0,
+            [head @ .., last] => head.len() * CHUNK + last.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &'a Layer> + use<'a> {
+        self.0.iter().flat_map(|c| c.iter())
+    }
+
+    pub fn get(&self, i: usize) -> Option<&'a Layer> {
+        self.0.get(i / CHUNK)?.get(i % CHUNK)
+    }
+}
+
+impl std::ops::Index<usize> for Layers<'_> {
+    type Output = Layer;
+    fn index(&self, i: usize) -> &Layer {
+        &self.0[i / CHUNK][i % CHUNK]
+    }
+}
+
+/// 初めの `len` 個の層の索引。
+#[derive(Debug)]
+struct Prefix {
+    len: usize,
+    rows: RowIndex,
+}
+
 /// シートの書式（層の並び）。
 #[derive(Clone, Debug, Default)]
 pub struct Styles {
-    layers: Arc<Vec<Layer>>,
-    /// 行から層を引く索引（層が多いとき、初めて引くときに作る）
-    index: Arc<std::sync::OnceLock<RowIndex>>,
+    layers: Vec<Arc<Vec<Layer>>>,
+    /// 行から層を引く索引（層が多いとき、初めて引くときに作る）。あとに足した層は順に見る
+    index: Arc<std::sync::OnceLock<Prefix>>,
     /// 層の数がこれを超えたら、覆われた層を捨てる（0 なら [`COMPACT_AT`]）
     compact_at: usize,
 }
 
 impl PartialEq for Styles {
     fn eq(&self, o: &Styles) -> bool {
-        self.layers == o.layers
+        let (a, b) = (self.layers(), o.layers());
+        a.len() == b.len() && a.iter().eq(b.iter())
     }
 }
 
@@ -184,17 +450,17 @@ const BUCKET: u32 = 6;
 
 /// 行の区画ごとの、かかる層の番号。
 #[derive(Debug, Default)]
-struct RowIndex {
+pub struct RowIndex {
     buckets: std::collections::HashMap<u64, Vec<u32>>,
     /// 多くの区画にかかる層
     tall: Vec<u32>,
 }
 
 impl RowIndex {
-    fn new(layers: &[Layer]) -> RowIndex {
+    pub(crate) fn new<'a>(rects: impl Iterator<Item = &'a Rect>) -> RowIndex {
         let mut ix = RowIndex::default();
-        for (i, l) in layers.iter().enumerate() {
-            let (a, b) = (l.rect.top >> BUCKET, l.rect.bottom >> BUCKET);
+        for (i, r) in rects.enumerate() {
+            let (a, b) = (r.top >> BUCKET, r.bottom >> BUCKET);
             if b - a > 16 {
                 ix.tall.push(i as u32);
             } else {
@@ -207,7 +473,7 @@ impl RowIndex {
     }
 
     /// `row` にかかりうる層の番号を、付けた順に渡す。
-    fn each(&self, row: u64, mut f: impl FnMut(usize)) {
+    pub(crate) fn each(&self, row: u64, mut f: impl FnMut(usize)) {
         let near = self.buckets.get(&(row >> BUCKET)).map_or(&[][..], |v| v);
         let (mut i, mut j) = (0, 0);
         while i < near.len() || j < self.tall.len() {
@@ -224,19 +490,37 @@ impl RowIndex {
 }
 
 impl Styles {
-    pub fn layers(&self) -> &[Layer] {
-        &self.layers
+    pub fn layers(&self) -> Layers<'_> {
+        Layers(&self.layers)
+    }
+
+    /// 層の中身を直す（ファイルから読むとき。範囲は変えない）。
+    pub(crate) fn layer_mut(&mut self, i: usize) -> Option<&mut Layer> {
+        Arc::make_mut(self.layers.get_mut(i / CHUNK)?).get_mut(i % CHUNK)
     }
 
     pub fn from_layers(layers: Vec<Layer>) -> Styles {
-        Styles {
-            layers: Arc::new(layers),
-            ..Styles::default()
-        }
+        let mut s = Styles::default();
+        s.refill(0, layers);
+        s
     }
 
     pub fn is_empty(&self) -> bool {
         self.layers.is_empty()
+    }
+
+    /// `keep` 個目のまとまりから後ろを、`rest` に入れ替える。
+    fn refill(&mut self, keep: usize, rest: Vec<Layer>) {
+        self.index = Arc::default();
+        self.layers.truncate(keep);
+        let mut rest = rest.into_iter();
+        loop {
+            let chunk: Vec<Layer> = rest.by_ref().take(CHUNK).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            self.layers.push(Arc::new(chunk));
+        }
     }
 
     /// セルの書式（すべての層を重ねたもの）。
@@ -250,12 +534,17 @@ impl Styles {
                 s.apply(&l.style);
             }
         };
-        if self.layers.len() <= INDEX_AT {
-            self.layers.iter().for_each(add);
+        let layers = self.layers();
+        let len = layers.len();
+        if len <= INDEX_AT {
+            layers.iter().for_each(add);
         } else {
-            self.index
-                .get_or_init(|| RowIndex::new(&self.layers))
-                .each(row, |i| add(&self.layers[i]));
+            let index = self.index.get_or_init(|| Prefix {
+                len,
+                rows: RowIndex::new(layers.iter().map(|l| &l.rect)),
+            });
+            index.rows.each(row, |i| add(&layers[i]));
+            (index.len..len).for_each(|i| add(&layers[i]));
         }
         s
     }
@@ -281,10 +570,15 @@ impl Styles {
                 && r.left >= rect.left
                 && r.right <= rect.right
         };
-        let layers = self.change();
-        layers.retain(|l| !inside(&l.rect));
-        if layers.iter().any(|l| overlaps(&l.rect, &rect)) {
-            layers.push(Layer {
+        let first = self.layers().iter().position(|l| inside(&l.rect));
+        if let Some(i) = first {
+            let keep = i / CHUNK;
+            let rest = Layers(&self.layers[keep..]);
+            let rest = rest.iter().filter(|l| !inside(&l.rect)).cloned().collect();
+            self.refill(keep, rest);
+        }
+        if self.layers().iter().any(|l| overlaps(&l.rect, &rect)) {
+            self.add(Layer {
                 rect,
                 clear: true,
                 style: Style::default(),
@@ -292,126 +586,71 @@ impl Styles {
         }
     }
 
-    /// 層を変える（索引は作り直す）。
-    fn change(&mut self) -> &mut Vec<Layer> {
-        self.index = Arc::default();
-        Arc::make_mut(&mut self.layers)
+    /// 層を後ろに足す。
+    fn add(&mut self, layer: Layer) {
+        // 索引は初めの方の層のものとして使い続ける。まだなければ、写しと別に作る（写しにはこの層がない）
+        let len = self.layers().len();
+        if self.index.get().is_none_or(|x| len - x.len >= INDEX_AT) {
+            self.index = Arc::default();
+        }
+        match self.layers.last_mut().filter(|c| c.len() < CHUNK) {
+            Some(c) => Arc::make_mut(c).push(layer),
+            None => self.layers.push(Arc::new(vec![layer])),
+        }
     }
 
     fn push(&mut self, layer: Layer) {
-        let compact_at = self.compact_at.max(COMPACT_AT);
-        let layers = self.change();
         // 同じ範囲への続けての書式は 1 つにまとめる
-        if let Some(last) = layers.last_mut()
-            && last.rect == layer.rect
+        if let Some(c) = self.layers.last_mut()
+            && c.last().is_some_and(|l| l.rect == layer.rect)
+            && let Some(last) = Arc::make_mut(c).last_mut()
         {
             last.style.apply(&layer.style);
             return;
         }
-        layers.push(layer);
-        if layers.len() > compact_at {
-            compact(layers);
+        self.add(layer);
+        if self.layers().len() > self.compact_at.max(COMPACT_AT) {
+            let mut all: Vec<Layer> = self.layers().iter().cloned().collect();
+            let len = all.len();
+            compact(&mut all);
+            if all.len() < len {
+                self.refill(0, all);
+            }
             // 減らなければ、次は倍になるまで調べない
-            self.compact_at = self.layers.len() * 2;
+            self.compact_at = self.layers().len() * 2;
         }
     }
 
     /// 行の挿入（`at` 行目の前に `n` 行）。
     pub fn insert_rows(&mut self, at: u64, n: u64) {
-        self.map(|r| {
-            let mut r = *r;
-            if r.top >= at {
-                r.top = r.top.saturating_add(n);
-            }
-            if r.bottom >= at && r.bottom != u64::MAX {
-                r.bottom = r.bottom.saturating_add(n);
-            }
-            Some(r)
-        });
+        self.map(|r| Some(r.rows_inserted(at, n)));
     }
 
     /// 行の削除（`at` 行目から `n` 行）。
     pub fn delete_rows(&mut self, at: u64, n: u64) {
-        let end = at + n;
-        self.map(|r| {
-            let mut r = *r;
-            let shrink = |x: u64| {
-                if x == u64::MAX || x < at {
-                    x
-                } else if x >= end {
-                    x - n
-                } else {
-                    at
-                }
-            };
-            if r.top >= at && r.bottom < end {
-                return None;
-            }
-            let bottom_inside = r.bottom >= at && r.bottom < end;
-            r.top = shrink(r.top);
-            r.bottom = if bottom_inside {
-                at.checked_sub(1)?
-            } else {
-                shrink(r.bottom)
-            };
-            (r.top <= r.bottom).then_some(r)
-        });
+        self.map(|r| r.rows_deleted(at, n));
     }
 
     /// 列の挿入。
     pub fn insert_cols(&mut self, at: u32, n: u32) {
-        self.map(|r| {
-            let mut r = *r;
-            if r.left >= at {
-                r.left = r.left.saturating_add(n);
-            }
-            if r.right >= at && r.right != u32::MAX {
-                r.right = r.right.saturating_add(n);
-            }
-            Some(r)
-        });
+        self.map(|r| Some(r.cols_inserted(at, n)));
     }
 
     /// 列の削除。
     pub fn delete_cols(&mut self, at: u32, n: u32) {
-        let end = at + n;
-        self.map(|r| {
-            let mut r = *r;
-            let shrink = |x: u32| {
-                if x == u32::MAX || x < at {
-                    x
-                } else if x >= end {
-                    x - n
-                } else {
-                    at
-                }
-            };
-            if r.left >= at && r.right < end {
-                return None;
-            }
-            let right_inside = r.right >= at && r.right < end;
-            r.left = shrink(r.left);
-            r.right = if right_inside {
-                at.checked_sub(1)?
-            } else {
-                shrink(r.right)
-            };
-            (r.left <= r.right).then_some(r)
-        });
+        self.map(|r| r.cols_deleted(at, n));
     }
 
     fn map(&mut self, f: impl Fn(&Rect) -> Option<Rect>) {
         if self.layers.is_empty() {
             return;
         }
-        let layers = self.change();
-        layers.retain_mut(|l| match f(&l.rect) {
-            Some(r) => {
-                l.rect = r;
-                true
-            }
-            None => false,
-        });
+        let moved = self
+            .layers()
+            .iter()
+            .filter_map(|l| f(&l.rect).map(|rect| Layer { rect, ..l.clone() }));
+        let moved = moved.collect();
+        self.refill(0, moved);
     }
 }
 
@@ -619,7 +858,28 @@ mod tests {
                 },
             });
         }
-        let all = Styles::from_layers(layers.clone());
+        let mut all = Styles::from_layers(layers.clone());
+        // 索引を作ったあとで足した層も引ける。写しはそれぞれの層だけを使う
+        all.at(0, 0);
+        let old = all.clone();
+        for k in 0..100u32 {
+            let mut other = all.clone();
+            let l = |fill| Layer {
+                rect: Rect::new(5100, k, 5100, k),
+                clear: false,
+                style: Style {
+                    fill: Some(fill),
+                    ..Style::default()
+                },
+            };
+            other.set(l(9).rect, l(9).style);
+            all.set(l(k).rect, l(k).style);
+            layers.push(l(k));
+            assert_eq!(other.at(5100, k).fill, Some(9));
+            assert_eq!(all.at(5100, k).fill, Some(k));
+        }
+        assert_eq!(old.layers().len(), 3000);
+        assert_eq!(old.at(5100, 50).fill, None);
         for (r, c) in (0..5200)
             .step_by(13)
             .flat_map(|r| (0..12).map(move |c| (r, c)))

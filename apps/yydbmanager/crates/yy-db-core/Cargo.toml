@@ -13,7 +13,9 @@ thiserror.workspace = true
 tempfile.workspace = true
 rusqlite = { version = "=0.40.2", features = ["bundled", "column_decltype"] }
 duckdb = { version = "=1.4.1", features = ["bundled"] }
-rust-db2-driver = { git = "https://github.com/ykwyuta/rust-db2-driver.git", rev = "14999cd983a666b209f0446b398005b141bebb08" }
+# TLS を RustCrypto にした写し（ring・aws-lc を使わない）。元の版は各フォルダーの YYEDITOR-PATCH.md
+rust-db2-driver = { version = "=0.1.0", path = "../../../../vendor/rust-db2-driver" }
+yy-tls-crypto = { path = "../../../../crates/yy-tls-crypto" }
 webpki-roots = "1"
 postgres = { version = "=0.19.14", features = ["with-chrono-0_4"] }
 chrono = "0.4"
@@ -24,7 +26,7 @@ tiberius = { package = "tiberius-ng", version = "=0.13.1", features = ["chrono"]
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 futures-util = "0.3"
-oracledb = "=26.0.0-beta.4"
+oracledb = { version = "=26.0.0-beta.4", path = "../../../../vendor/oracledb" }
 csv = "1"
 parquet = { version = "=56.2.1", path = "../../vendor/parquet", default-features = false, features = ["arrow", "snap", "zstd-rust"] }
 roxmltree = "0.21"

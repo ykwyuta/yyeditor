@@ -8,19 +8,49 @@
 //! 状態 [`App`] は UI スレッドのスレッドローカルに置く。ダイアログ・待ち（`remote::wait`）の間は
 //! 状態を借りたままにしない。
 
+mod bar;
 mod bulkui;
 mod catalogui;
+mod cellui;
 mod chartui;
+mod clipui;
+mod condui;
+mod contentui;
+mod ctlui;
+mod dbread;
 mod delimui;
 mod entry;
 mod fillhandle;
 mod filter;
 mod fixedui;
+mod form;
 mod format;
+mod frame;
+mod inkui;
+mod linkui;
+mod look;
 mod multiui;
+mod nav;
+mod olepic;
+mod pageui;
 mod paint;
+mod palette;
+mod picui;
+mod pivotui;
+mod previewui;
+mod printui;
 mod remotefile;
+mod richui;
+mod ruleui;
+mod shapeui;
+mod sheetui;
+mod slicerui;
+mod sparkui;
+mod styleui;
+mod tableui;
+mod tabsui;
 mod view;
+mod whatifui;
 mod workspace;
 
 use std::cell::RefCell;
@@ -29,8 +59,9 @@ use std::sync::Arc;
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, DeleteObject, EndPaint, HFONT, HGDIOBJ, InvalidateRect, PAINTSTRUCT,
-    ScreenToClient, UpdateWindow,
+    BeginPaint, CreateFontW, DeleteObject, EndPaint, GetDC, GetMonitorInfoW, GetTextMetricsW, HDC,
+    HFONT, HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    PAINTSTRUCT, ReleaseDC, ScreenToClient, SelectObject, TEXTMETRICW, UpdateWindow,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
@@ -53,7 +84,7 @@ use yy_sheet::{Context as SheetCtx, Document, Value, Workbook, yys};
 
 use crate::util::{Context, error_box, info_box, wide};
 use crate::{default_proc, hiword, loword};
-use paint::{Align, ButtonState, Cell, GridPainter, Scene};
+use paint::{ButtonState, GridPainter, Scene};
 use yy_sheet::style::HAlign;
 
 /// 0xRRGGBB → (r, g, b)。
@@ -84,6 +115,15 @@ const ID_COL_WIDTH_RESET: u16 = 38;
 const ID_FIXED_LAYOUT: u16 = 26;
 const ID_UNDO: u16 = 10;
 const ID_REDO: u16 = 11;
+const ID_PASTE_VALUES: u16 = 68;
+const ID_PASTE_FORMATS: u16 = 69;
+const ID_AUTO_SUM: u16 = 600;
+const ID_GOTO: u16 = 601;
+const ID_TODAY: u16 = 602;
+const ID_TIME: u16 = 603;
+const ID_SELECT_COLS: u16 = 604;
+const ID_SELECT_ROWS: u16 = 605;
+const ID_FILL_RIGHT: u16 = 606;
 const ID_CUT: u16 = 12;
 const ID_COPY: u16 = 13;
 const ID_PASTE: u16 = 14;
@@ -134,9 +174,20 @@ const ID_ADD_MULTI: u16 = 47;
 const ID_CATALOG_APPLY: u16 = 48;
 const ID_CATALOG_SAVE: u16 = 49;
 const ID_CATALOG_FOLDER: u16 = 29;
+const ID_HIDE_ROWS: u16 = 400;
+const ID_SHOW_ROWS: u16 = 401;
+const ID_HIDE_COLS: u16 = 402;
+const ID_SHOW_COLS: u16 = 403;
+const ID_MERGE_CENTER: u16 = 404;
+const ID_MERGE: u16 = 405;
+const ID_UNMERGE: u16 = 406;
+const ID_UNDERLINE: u16 = 407;
+const ID_STRIKE: u16 = 408;
+const ID_WRAP: u16 = 409;
+const ID_GRIDLINES: u16 = 410;
+const ID_TAB_COLOR: u16 = 411;
+const ID_TAB_COLOR_NONE: u16 = 412;
 
-/// STATIC の文字を上下の中央に置く
-const SS_CENTERIMAGE: u32 = 0x200;
 /// マウスのメッセージの wParam（Shift・Ctrl）
 const MK_SHIFT: usize = 0x4;
 const MK_CONTROL: usize = 0x8;
@@ -147,9 +198,12 @@ const WM_APP_RECALC: u32 = WM_APP + 40;
 const WM_APP_ENTRY: u32 = WM_APP + 41;
 /// 使わなくなった、接続先から取り寄せたファイルの写しを消す
 const WM_APP_FORGET: u32 = WM_APP + 43;
+/// 条件付き書式の範囲を、別のスレッドで調べ終わった
+const WM_APP_CONDS: u32 = WM_APP + 44;
 
 const IDC_FORMULA: u16 = 100;
 const IDC_TABS: u16 = 101;
+const IDC_NAME: u16 = 102;
 
 /// 選択範囲の集計を同期で計算するセルの数の上限。
 const STATS_LIMIT: u64 = 200_000;
@@ -180,6 +234,19 @@ struct Editor {
     cell: (u64, u32),
     /// 文字の入力で始めた（矢印で確定して移動する）
     enter_mode: bool,
+    /// 文字ごとの書式を入れられる欄なら、セルの書式
+    rich: Option<Box<yy_sheet::style::Style>>,
+}
+
+/// 見ている所と選択範囲。
+#[derive(Clone, Copy, Debug, Default)]
+struct Place {
+    top: u64,
+    left: u32,
+    cur: (u64, u32),
+    anchor: (u64, u32),
+    end: (u64, u32),
+    whole: (bool, bool),
 }
 
 /// マウスでの操作。
@@ -213,8 +280,23 @@ struct App {
     sheet: usize,
     top: u64,
     left: u32,
+    /// アクティブなセル（入力するセル）
     cur: (u64, u32),
+    /// 選択範囲の、選び始めた角と、動かす角（Enter・Tab で範囲の中を回る間のほかは、`cur` は `anchor`）
     anchor: (u64, u32),
+    end: (u64, u32),
+    /// Tab で移り始めた列（Enter で戻る）
+    tab_from: Option<u32>,
+    /// シートごとの、最後に見ていた所
+    places: std::collections::HashMap<Arc<str>, Place>,
+    /// コピー・切り取りした範囲
+    clip: Option<clipui::CellClip>,
+    bar: bar::Bar,
+    /// 選択範囲の集計（ステータスバー）
+    stats: String,
+    /// `cur` に入ってきたときの行・列（結合したセルを通り抜けるときに使う）
+    lane: (u64, u32),
+    looks: look::Looks,
     painter: GridPainter,
     editor: Option<Editor>,
     drag: Option<Drag>,
@@ -222,6 +304,18 @@ struct App {
     cols: Vec<(u32, f32, f32)>,
     /// 見える行（行・上端・高さ。DIP）
     rows: Vec<(u64, f32, f32)>,
+    /// `rows`・`cols` のうち、固定した枠の行・列の数と、固定した部分の幅・高さ
+    fixed: (usize, usize),
+    split: (f32, f32),
+    /// グループの線を出す欄（行・列）と、その大きさ（DIP）
+    outline: [HWND; 2],
+    gutter: (f32, f32),
+    /// 閉じたグループ（行か・段・集計の行や列。外側を閉じても忘れないように）
+    folds: std::collections::HashSet<(bool, u8, u64)>,
+    /// パスワードで開いた範囲の名前
+    opened: std::collections::HashSet<String>,
+    /// マウスの下のセル
+    hover: Option<(u64, u32)>,
     header_w: f32,
     size_px: (i32, i32),
     /// 列全体・行全体を選んでいる（列見出し・行番号のクリック、すべて選択）
@@ -240,6 +334,8 @@ struct App {
     last_fill: Option<fillhandle::LastFill>,
     /// グラフの選択・表示
     charts: chartui::Charts,
+    /// 印刷・プレビュー
+    pages: printui::State,
     /// 最後に使った固定長ファイルの設定（ダイアログの文字コード・区切りの初期値）
     fixed_last: Option<yy_sheet::fixed::FixedSpec>,
     /// シート → 取り込んだ固定長ファイル（固定長のまま上書きする先。レイアウトはシートごと）
@@ -283,9 +379,17 @@ fn set_status(text: &str) {
     }
 }
 
+pub use dbread::DbReadFn;
+
 /// yysheet を起動する。`initial` は開くファイル（`ssh://…` なら接続先のファイル）。`ssh` は接続先の
-/// ファイル・フォルダに使う SSH の実装（なければリモートの機能は使えない）。
-pub fn run_sheet(initial: Option<PathBuf>, ssh: Option<yy_remote::ConnectorFactory>) -> Result<()> {
+/// ファイル・フォルダに使う SSH の実装（なければリモートの機能は使えない）。`db` はデータベースを
+/// 読む実装（なければ Windows のドライバーで読む）。
+pub fn run_sheet(
+    initial: Option<PathBuf>,
+    ssh: Option<yy_remote::ConnectorFactory>,
+    db: Option<DbReadFn>,
+) -> Result<()> {
+    dbread::set(db);
     crate::util::set_app_name("yysheet");
     let previous_crash = crate::crash::install("yysheet");
     PREVIOUS_CRASH.with(|p| *p.borrow_mut() = previous_crash);
@@ -349,6 +453,45 @@ fn run_inner(initial: Option<PathBuf>, ssh: Option<yy_remote::ConnectorFactory>)
     Ok(())
 }
 
+/// 入力の欄に入れる文字（改行を欄の形にする）。
+fn to_entry(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\n', "\r\n")
+}
+
+fn set_entry(h: HWND, text: &str) {
+    unsafe {
+        let _ = SetWindowTextW(h, &HSTRING::from(to_entry(text)));
+    }
+}
+
+/// 入力の欄の文字（セルに入れる形の改行）。
+fn entry_text(h: HWND) -> String {
+    window_text(h).replace("\r\n", "\n")
+}
+
+/// 入力の欄に改行を入れる。
+fn line_break(h: HWND) {
+    unsafe {
+        SendMessageW(
+            h,
+            EM_REPLACESEL,
+            Some(WPARAM(1)),
+            Some(LPARAM(w!("\r\n").as_ptr() as isize)),
+        );
+    }
+}
+
+/// 罫線の付け方（`ID_BORDER_BASE` の順）。
+const BORDERS: [&str; 7] = [
+    "罫線なし(&N)",
+    "格子(&A)",
+    "外枠(&O)",
+    "上罫線(&T)",
+    "下罫線(&B)",
+    "左罫線(&L)",
+    "右罫線(&R)",
+];
+
 fn create_menu() -> Result<HMENU> {
     unsafe {
         let bar = CreateMenu()?;
@@ -398,6 +541,10 @@ fn create_menu() -> Result<HMENU> {
         );
         add(file, ID_EXPORT_FIXED, "固定長ファイルに書き出し(&L)...");
         sep(file);
+        for (id, t) in pageui::FILE_MENU {
+            add(file, id, t);
+        }
+        sep(file);
         add(file, ID_EXIT, "終了(&X)");
         let edit = CreatePopupMenu()?;
         add(edit, ID_UNDO, "元に戻す(&U)\tCtrl+Z");
@@ -406,6 +553,8 @@ fn create_menu() -> Result<HMENU> {
         add(edit, ID_CUT, "切り取り(&T)\tCtrl+X");
         add(edit, ID_COPY, "コピー(&C)\tCtrl+C");
         add(edit, ID_PASTE, "貼り付け(&P)\tCtrl+V");
+        add(edit, ID_PASTE_VALUES, "値だけ貼り付け(&V)\tCtrl+Shift+V");
+        add(edit, ID_PASTE_FORMATS, "書式だけ貼り付け(&O)");
         add(
             edit,
             ID_PASTE_TRANSPOSE,
@@ -413,12 +562,16 @@ fn create_menu() -> Result<HMENU> {
         );
         add(edit, ID_DELETE, "内容を消す(&D)\tDelete");
         add(edit, ID_FILL_DOWN, "下へコピー(&W)\tCtrl+D");
+        add(edit, ID_FILL_RIGHT, "右へコピー(&G)\tCtrl+R");
         sep(edit);
         add(edit, ID_FIND, "検索(&F)...\tCtrl+F");
         add(edit, ID_FIND_NEXT, "次を検索(&N)\tF3");
         add(edit, ID_REPLACE, "置換(&H)...\tCtrl+H");
+        add(edit, ID_GOTO, "移動(&J)...\tCtrl+G");
         sep(edit);
         add(edit, ID_SELECT_ALL, "すべて選択(&A)\tCtrl+A");
+        add(edit, ID_SELECT_COLS, "列全体を選択(&L)\tCtrl+Space");
+        add(edit, ID_SELECT_ROWS, "行全体を選択(&S)\tShift+Space");
         let insert = CreatePopupMenu()?;
         add(insert, ID_INSERT_ROWS, "行を挿入(&R)\tCtrl++");
         add(insert, ID_INSERT_COLS, "列を挿入(&C)");
@@ -431,12 +584,75 @@ fn create_menu() -> Result<HMENU> {
             chartui::insert_menu()?.0 as usize,
             &HSTRING::from("グラフ(&G)"),
         )?;
+        AppendMenuW(
+            insert,
+            MF_POPUP,
+            shapeui::insert_menu()?.0 as usize,
+            &HSTRING::from("図形(&P)"),
+        )?;
+        let pivots = CreatePopupMenu()?;
+        for (id, t) in pivotui::MENU {
+            if id == 0 {
+                sep(pivots);
+            } else {
+                add(pivots, id, t);
+            }
+        }
+        add(insert, picui::ID_PICTURE, "画像(&I)...");
+        add(insert, picui::ID_GROUP, "図をグループ化(&B)");
+        add(insert, picui::ID_UNGROUP, "図のグループ解除(&N)");
+        let spark = CreatePopupMenu()?;
+        for (id, t) in sparkui::MENU {
+            if id == 0 {
+                sep(spark);
+            } else {
+                add(spark, id, t);
+            }
+        }
+        AppendMenuW(
+            insert,
+            MF_POPUP,
+            spark.0 as usize,
+            &HSTRING::from("スパークライン(&V)"),
+        )?;
         sep(insert);
-        add(insert, ID_ADD_SHEET, "シートを追加(&S)");
+        for (id, t) in cellui::INSERT_MENU {
+            if id == 0 {
+                sep(insert);
+            } else {
+                add(insert, id, t);
+            }
+        }
+        sep(insert);
+        add(insert, ID_AUTO_SUM, "合計（オート SUM）(&U)\tAlt+Shift+=");
+        add(insert, ID_TODAY, "今日の日付(&T)\tCtrl+;");
+        add(insert, ID_TIME, "今の時刻(&M)\tCtrl+:");
         let view = CreatePopupMenu()?;
-        add(view, ID_ZOOM_IN, "拡大(&I)\tCtrl++（ホイール）");
-        add(view, ID_ZOOM_OUT, "縮小(&O)\tCtrl+-（ホイール）");
+        add(view, ID_ZOOM_IN, "拡大(&I)\tCtrl+ホイール");
+        add(view, ID_ZOOM_OUT, "縮小(&O)\tCtrl+ホイール");
         add(view, ID_ZOOM_RESET, "100%(&R)\tCtrl+0");
+        sep(view);
+        add(view, ID_GRIDLINES, "枠線を表示(&G)");
+        AppendMenuW(
+            view,
+            MF_POPUP,
+            sheetui::freeze_menu()?.0 as usize,
+            &HSTRING::from("ウィンドウ枠の固定(&F)"),
+        )?;
+        let page = CreatePopupMenu()?;
+        for (id, t) in pageui::MENU {
+            if id == 0 {
+                sep(page);
+            } else {
+                add(page, id, t);
+            }
+        }
+        AppendMenuW(
+            view,
+            MF_POPUP,
+            page.0 as usize,
+            &HSTRING::from("ページ設定・改ページ(&P)"),
+        )?;
         let fmt = CreatePopupMenu()?;
         add(fmt, ID_FORMAT_CELLS, "セルの書式設定(&E)...\tCtrl+1");
         sep(fmt);
@@ -458,25 +674,57 @@ fn create_menu() -> Result<HMENU> {
         add(fmt, ID_ITALIC, "斜体(&I)\tCtrl+I");
         add(fmt, ID_FILL, "塗りつぶしの色(&F)...");
         add(fmt, ID_FONT_COLOR, "文字の色(&C)...");
+        add(fmt, ID_UNDERLINE, "下線(&U)\tCtrl+U");
+        add(fmt, ID_STRIKE, "取り消し線(&K)\tCtrl+5");
+        add(fmt, styleui::ID_SUPER, "上付き文字(&P)");
+        add(fmt, styleui::ID_SUB, "下付き文字(&Q)");
+        add(fmt, styleui::ID_EFFECT, "網かけ・グラデーション(&S)...");
+        add(fmt, styleui::ID_DIAGONAL, "斜めの罫線(&X)...");
+        add(fmt, ID_WRAP, "折り返して全体を表示(&W)");
+        sep(fmt);
+        add(fmt, ID_MERGE_CENTER, "セルを結合して中央揃え(&M)");
+        add(fmt, ID_MERGE, "セルを結合(&G)");
+        add(fmt, ID_UNMERGE, "セルの結合を解く(&J)");
+        AppendMenuW(
+            fmt,
+            MF_POPUP,
+            condui::menu()?.0 as usize,
+            &HSTRING::from("条件付き書式(&O)"),
+        )?;
+        sep(fmt);
+        let ruby = CreatePopupMenu()?;
+        for (id, t) in richui::RUBY {
+            if id == 0 {
+                sep(ruby);
+            } else {
+                add(ruby, id, t);
+            }
+        }
+        AppendMenuW(
+            fmt,
+            MF_POPUP,
+            ruby.0 as usize,
+            &HSTRING::from("ふりがな(&U)"),
+        )?;
         sep(fmt);
         add(fmt, ID_ROW_HEIGHT, "行の高さ(&H)...");
         add(fmt, ID_ROW_AUTOFIT, "行の高さを自動調整(&A)");
         add(fmt, ID_ROW_HEIGHT_RESET, "行の高さを既定に戻す(&D)");
         add(fmt, ID_COL_AUTOFIT, "列の幅を自動調整(&W)");
-        add(fmt, ID_COL_WIDTH_RESET, "列の幅を既定に戻す(&R)");
+        add(fmt, ID_COL_WIDTH_RESET, "列の幅を既定に戻す(&T)");
+        let hide = CreatePopupMenu()?;
+        add(hide, ID_HIDE_ROWS, "行を表示しない(&R)\tCtrl+9");
+        add(hide, ID_HIDE_COLS, "列を表示しない(&C)");
+        add(hide, ID_SHOW_ROWS, "行を再表示(&O)\tCtrl+Shift+9");
+        add(hide, ID_SHOW_COLS, "列を再表示(&L)");
+        AppendMenuW(
+            fmt,
+            MF_POPUP,
+            hide.0 as usize,
+            &HSTRING::from("非表示・再表示(&V)"),
+        )?;
         let border = CreatePopupMenu()?;
-        for (i, name) in [
-            "罫線なし(&N)",
-            "格子(&A)",
-            "外枠(&O)",
-            "上罫線(&T)",
-            "下罫線(&B)",
-            "左罫線(&L)",
-            "右罫線(&R)",
-        ]
-        .iter()
-        .enumerate()
-        {
+        for (i, name) in BORDERS.iter().enumerate() {
             add(border, ID_BORDER_BASE + i as u16, name);
         }
         AppendMenuW(fmt, MF_POPUP, border.0 as usize, &HSTRING::from("罫線(&R)"))?;
@@ -492,7 +740,62 @@ fn create_menu() -> Result<HMENU> {
         add(data, ID_STAGES, "絞り込みの段階(&G)...");
         add(data, ID_REAPPLY, "再適用(&R)\tCtrl+Alt+L");
         add(data, ID_CLEAR_VIEW, "絞り込み・並べ替えを解除(&X)");
+        let more = CreatePopupMenu()?;
+        for (id, t) in cellui::FILTER_MENU {
+            add(more, id, t);
+        }
+        AppendMenuW(
+            data,
+            MF_POPUP,
+            more.0 as usize,
+            &HSTRING::from("オートフィルター(&E)"),
+        )?;
         sep(data);
+        add(data, cellui::ID_CHECK, "データの入力規則(&L)...");
+        add(data, cellui::ID_CHECK_CLEAR, "入力規則を消す(&Z)");
+        sep(data);
+        AppendMenuW(
+            data,
+            MF_POPUP,
+            sheetui::outline_menu()?.0 as usize,
+            &HSTRING::from("グループ化・アウトライン(&O)"),
+        )?;
+        let table = CreatePopupMenu()?;
+        for (id, t) in tableui::MENU {
+            if id == 0 {
+                sep(table);
+            } else {
+                add(table, id, t);
+            }
+        }
+        AppendMenuW(
+            data,
+            MF_POPUP,
+            table.0 as usize,
+            &HSTRING::from("テーブルと名前(&B)"),
+        )?;
+        AppendMenuW(
+            data,
+            MF_POPUP,
+            pivots.0 as usize,
+            &HSTRING::from("ピボットテーブル(&P)"),
+        )?;
+        let whatif = CreatePopupMenu()?;
+        for (id, t) in whatifui::MENU {
+            if id == 0 {
+                sep(whatif);
+            } else {
+                add(whatif, id, t);
+            }
+        }
+        AppendMenuW(
+            data,
+            MF_POPUP,
+            whatif.0 as usize,
+            &HSTRING::from("What-If 分析(&I)"),
+        )?;
+        add(data, linkui::ID_LINKS, "ほかのブックへのリンク(&K)...");
+        add(data, pivotui::ID_TABLE, "データベースの表を更新(&Q)...");
         add(data, ID_DEDUP, "重複の削除(&U)...");
         add(data, ID_FIXED_LAYOUT, "固定長のレイアウト(&Y)...");
         add(data, ID_MULTI_LAYOUT, "マルチレイアウトの設定(&M)...");
@@ -525,12 +828,14 @@ fn create_menu() -> Result<HMENU> {
         add(help, ID_MEMORY, "メモリの使用状況(&M)");
         add(help, ID_CRASH_LOGS, "異常終了の記録のフォルダを開く(&L)");
         add(help, ID_ABOUT, "yysheet について(&A)");
+        let sheet = tabsui::menu()?;
         for (m, t) in [
             (file, "ファイル(&F)"),
             (edit, "編集(&E)"),
             (insert, "挿入・削除(&I)"),
             (view, "表示(&V)"),
             (fmt, "書式(&O)"),
+            (sheet, "シート(&S)"),
             (data, "データ(&D)"),
             (help, "ヘルプ(&H)"),
         ] {
@@ -587,6 +892,9 @@ fn create(ssh: Option<yy_remote::ConnectorFactory>) -> Result<HWND> {
         if RegisterClassExW(&assist_class) == 0 {
             return Err(windows::core::Error::from_thread());
         }
+        if !sheetui::register(instance, arrow) || !previewui::register(instance, arrow) {
+            return Err(windows::core::Error::from_thread());
+        }
         let (config, config_error) = Config::load();
         crate::font::register_gdi();
         let frame = CreateWindowExW(
@@ -605,6 +913,31 @@ fn create(ssh: Option<yy_remote::ConnectorFactory>) -> Result<HWND> {
         )
         .context("CreateWindowExW(frame)")?;
         let dpi = GetDpiForWindow(frame).max(96);
+        if dpi > 96 {
+            // 拡大した画面でも、同じ広さ（画面に収まる分）で開く
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let _ = GetMonitorInfoW(
+                MonitorFromWindow(frame, MONITOR_DEFAULTTONEAREST),
+                &mut info,
+            );
+            let (work, mut rc) = (info.rcWork, RECT::default());
+            let _ = GetWindowRect(frame, &mut rc);
+            let w = (1200 * dpi as i32 / 96).min(work.right - work.left);
+            let h = (800 * dpi as i32 / 96).min(work.bottom - work.top);
+            if w > 0 && h > 0 {
+                let _ = MoveWindow(
+                    frame,
+                    rc.left.min(work.right - w).max(work.left),
+                    rc.top.min(work.bottom - h).max(work.top),
+                    w,
+                    h,
+                    false,
+                );
+            }
+        }
         let ui_font = crate::util::ui_font(dpi);
         let child =
             |class: PCWSTR, text: PCWSTR, style: WINDOW_STYLE, ex: WINDOW_EX_STYLE, id: u16| {
@@ -632,16 +965,16 @@ fn create(ssh: Option<yy_remote::ConnectorFactory>) -> Result<HWND> {
                 h
             };
         let name_box = child(
-            w!("STATIC"),
+            w!("EDIT"),
             w!("A1"),
-            WINDOW_STYLE(SS_CENTERIMAGE),
+            WINDOW_STYLE(ES_AUTOHSCROLL as u32),
             WS_EX_CLIENTEDGE,
-            0,
+            IDC_NAME,
         );
         let formula = child(
             w!("EDIT"),
             w!(""),
-            WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+            WINDOW_STYLE((ES_AUTOHSCROLL | ES_AUTOVSCROLL | ES_MULTILINE) as u32),
             WS_EX_CLIENTEDGE,
             IDC_FORMULA,
         );
@@ -652,6 +985,17 @@ fn create(ssh: Option<yy_remote::ConnectorFactory>) -> Result<HWND> {
             WINDOW_EX_STYLE(0),
             0,
         );
+        let outline = [0; 2].map(|_| {
+            let h = child(
+                sheetui::OUTLINE_CLASS,
+                w!(""),
+                WINDOW_STYLE(0),
+                WINDOW_EX_STYLE(0),
+                0,
+            );
+            let _ = ShowWindow(h, SW_HIDE);
+            h
+        });
         let tabs = child(
             WC_TABCONTROLW,
             w!(""),
@@ -659,6 +1003,7 @@ fn create(ssh: Option<yy_remote::ConnectorFactory>) -> Result<HWND> {
             WINDOW_EX_STYLE(0),
             IDC_TABS,
         );
+        tabsui::watch(tabs);
         let status = child(
             STATUSCLASSNAMEW,
             w!(""),
@@ -692,6 +1037,7 @@ fn create(ssh: Option<yy_remote::ConnectorFactory>) -> Result<HWND> {
             Some(WPARAM(ui_font.0 as usize)),
             Some(LPARAM(1)),
         );
+        let bar = bar::Bar::create(frame, instance, dpi)?;
         DragAcceptFiles(frame, true);
         STATUS.with(|s| s.set(status));
         let app = App {
@@ -715,11 +1061,26 @@ fn create(ssh: Option<yy_remote::ConnectorFactory>) -> Result<HWND> {
             left: 0,
             cur: (0, 0),
             anchor: (0, 0),
+            end: (0, 0),
+            tab_from: None,
+            places: Default::default(),
+            clip: None,
+            bar,
+            stats: String::new(),
+            lane: (0, 0),
+            looks: Default::default(),
             painter,
             editor: None,
             drag: None,
             cols: Vec::new(),
             rows: Vec::new(),
+            fixed: (0, 0),
+            split: (0.0, 0.0),
+            outline,
+            gutter: (0.0, 0.0),
+            folds: Default::default(),
+            opened: Default::default(),
+            hover: None,
             header_w: 40.0,
             size_px: (0, 0),
             whole: (false, false),
@@ -730,6 +1091,7 @@ fn create(ssh: Option<yy_remote::ConnectorFactory>) -> Result<HWND> {
             home: None,
             last_fill: None,
             charts: Default::default(),
+            pages: Default::default(),
             fixed_last: None,
             fixed_paths: Default::default(),
             sidebar,
@@ -773,52 +1135,77 @@ fn now() -> yy_numfmt::DateTime {
 
 // ---- 表示 ----------------------------------------------------------------------------
 
-/// セルの表示（表示形式・寄せ方・色）。
+/// 表示形式を当てた値。
+#[derive(Debug, Default)]
+struct Shown {
+    text: String,
+    align: HAlign,
+    color: Option<(u8, u8, u8)>,
+    /// 表示形式の `*` の位置（UTF-16）と、繰り返す文字
+    stretch: Option<(usize, char)>,
+}
+
+/// セルの表示（表示形式・寄せ方・色）。`exact` なら、入るかどうかは描くときに測る。
 fn display(
     v: &Value,
     format: Option<&str>,
     width_chars: f32,
     sys: DateSystem,
-) -> (String, Align, Option<(u8, u8, u8)>) {
+    exact: bool,
+) -> Shown {
+    let plain = |text: String, align| Shown {
+        text,
+        align,
+        ..Shown::default()
+    };
     match v {
-        Value::Empty => (String::new(), Align::Left, None),
+        Value::Empty => Shown::default(),
         // CBL.LOW-VALUE()・CBL.HIGH-VALUE()（固定長の項目のすべてのバイト）
-        Value::Text(s) if yy_sheet::value::figurative_label(s).is_some() => (
-            yy_sheet::value::figurative_label(s)
-                .unwrap_or_default()
-                .into(),
-            Align::Center,
-            Some((31, 111, 208)),
-        ),
+        Value::Text(s) if yy_sheet::value::figurative_label(s).is_some() => Shown {
+            color: Some((31, 111, 208)),
+            ..plain(
+                yy_sheet::value::figurative_label(s)
+                    .unwrap_or_default()
+                    .into(),
+                HAlign::Center,
+            )
+        },
         Value::Text(s) => match format {
             Some(f) => {
                 let r = yy_numfmt::format::parsed(f).format(FmtValue::Text(s), sys);
-                (r.text, Align::Left, r.color.map(|c| c.rgb()))
+                Shown {
+                    color: r.color.map(|c| c.rgb()),
+                    ..plain(r.text, HAlign::Left)
+                }
             }
-            None => (s.to_string(), Align::Left, None),
+            None => plain(s.to_string(), HAlign::Left),
         },
-        Value::Bool(b) => (
-            (if *b { "TRUE" } else { "FALSE" }).into(),
-            Align::Center,
-            None,
-        ),
-        Value::Error(e) => (e.text().into(), Align::Center, None),
+        Value::Bool(b) => plain((if *b { "TRUE" } else { "FALSE" }).into(), HAlign::Center),
+        Value::Error(e) => plain(e.text().into(), HAlign::Center),
         Value::Number(n) => {
             let width = width_chars.floor().max(1.0) as usize;
             match format {
                 Some(f) if !yy_numfmt::format::parsed(f).is_general() => {
                     let r = yy_numfmt::format::parsed(f).format(FmtValue::Number(*n), sys);
-                    let text = if r.overflow || r.text.chars().count() > width + 2 {
-                        "#".repeat(width)
-                    } else {
-                        r.text
-                    };
-                    (text, Align::Right, r.color.map(|c| c.rgb()))
+                    let long = !exact && r.text.chars().count() > width + 2;
+                    Shown {
+                        color: r.color.map(|c| c.rgb()),
+                        stretch: r.fill.filter(|_| !r.overflow && !long).and_then(|(at, c)| {
+                            Some((r.text.get(..at)?.encode_utf16().count(), c))
+                        }),
+                        ..plain(
+                            if r.overflow || long {
+                                "#".repeat(width)
+                            } else {
+                                r.text
+                            },
+                            HAlign::Right,
+                        )
+                    }
                 }
-                _ => (
+                _ => plain(
                     yy_numfmt::general_fit(*n, width).unwrap_or_else(|| "#".repeat(width)),
-                    Align::Right,
-                    None,
+                    HAlign::Right,
                 ),
             }
         }
@@ -917,20 +1304,23 @@ impl App {
             .col_widths
             .get(&col)
             .copied()
-            .unwrap_or(self.config.sheet.column_width)
+            .unwrap_or_else(|| match &self.sheet().base {
+                Some(b) => b.col,
+                None => self.config.sheet.column_width,
+            })
     }
 
     fn col_dip(&self, col: u32) -> f32 {
-        self.painter.col_px(self.col_chars(col))
+        if self.sheet().col_hidden(col) {
+            return 0.0;
+        }
+        self.chars_px(self.col_chars(col))
     }
 
     /// 格子の行の高さ（DIP）。高さは絞り込み・並べ替えをしないときの行に付いている。
     fn row_dip(&self, row: u64) -> f32 {
         let s = self.sheet();
-        if s.row_heights.is_empty() {
-            return self.painter.row_h;
-        }
-        (self.painter.row_h * s.row_lines(s.source_row(row))).round()
+        self.row_px(s.row_lines(s.source_row(row)))
     }
 
     /// 行の高さを変える（格子の行。既定の何倍か）。
@@ -940,53 +1330,34 @@ impl App {
             .map(|&r| (self.sheet().source_row(r), lines(self, r)))
             .collect();
         let sheet = self.sheet;
+        let pins = self.pins();
+        let s = &mut self.doc.book.sheets[sheet];
         for (src, l) in values {
-            self.doc.book.sheets[sheet].set_row_lines(src, l);
+            if s.row_hidden(src) {
+                s.hide_rows(src, src, false);
+            }
+            s.set_row_lines(src, l);
         }
+        s.unpin_objects(&pins);
         self.doc.dirty = true;
         self.update_title();
         self.invalidate();
-    }
-
-    /// 行の中身が入る高さ（既定の何倍か）: 各セルを列の幅で折り返したときの行数の最大。
-    fn fit_lines(&self, row: u64) -> f32 {
-        let sys = self.sys();
-        let cols = self.sheet().extent().1.min(512);
-        let mut lines = 1u32;
-        for col in 0..cols {
-            let Ok(v) = self.sheet().get(&self.ctx, row, col) else {
-                continue;
-            };
-            if matches!(v, Value::Empty) {
-                continue;
-            }
-            let st = self.sheet().style_at(row, col);
-            let fmt = st.num_fmt.clone().or_else(|| self.format_of(row, col));
-            let (text, _, _) = display(&v, fmt.as_deref(), self.col_chars(col), sys);
-            lines = lines.max(self.painter.line_count(&text, self.col_dip(col)));
-        }
-        (lines as f32).min(yy_sheet::sheet::ROW_LINES_MAX)
     }
 
     /// 列の中身が入る幅（文字数）。見出しと、先頭から [`FIT_ROWS`] 行・見えている行の値を 1 行で出したときの
     /// 一番広いもの。何もなければ `None`（既定の幅）。
     fn fit_col_chars(&self, col: u32) -> Option<f32> {
         const FIT_ROWS: u64 = 10_000;
-        let sys = self.sys();
         let rows = self.sheet().extent().0;
         let mut widest: f32 = 0.0;
         let mut measure = |row: u64| {
             let Ok(v) = self.sheet().get(&self.ctx, row, col) else {
                 return;
             };
-            if matches!(v, Value::Empty) {
+            if matches!(v, Value::Empty) || self.merged(row, col).is_some() {
                 return;
             }
-            let st = self.sheet().style_at(row, col);
-            let fmt = st.num_fmt.clone().or_else(|| self.format_of(row, col));
-            // 幅に合わせて丸めない（広い列として表示した文字で測る）
-            let (text, _, _) = display(&v, fmt.as_deref(), 255.0, sys);
-            widest = widest.max(self.painter.text_width(&text));
+            widest = widest.max(self.natural_width(row, col));
         };
         for row in 0..rows.min(FIT_ROWS) {
             measure(row);
@@ -1002,24 +1373,26 @@ impl App {
         } else {
             0.0
         };
-        (widest > 0.0).then(|| {
-            self.painter
-                .col_chars(widest + 8.0 + button)
-                .clamp(1.0, 255.0)
-        })
+        (widest > 0.0).then(|| self.px_chars(widest + 8.0 + button).clamp(1.0, 255.0))
     }
 
     /// 列の幅を変える（`None` なら既定に戻す）。
     fn set_col_chars(&mut self, cols: &[u32], chars: impl Fn(&Self, u32) -> Option<f32>) {
         let values: Vec<(u32, Option<f32>)> = cols.iter().map(|&c| (c, chars(self, c))).collect();
         let sheet = self.sheet;
-        let map = std::sync::Arc::make_mut(&mut self.doc.book.sheets[sheet].col_widths);
+        let pins = self.pins();
+        let s = &mut self.doc.book.sheets[sheet];
+        for (c, _) in &values {
+            s.hide_cols(*c, *c, false);
+        }
+        let map = std::sync::Arc::make_mut(&mut s.col_widths);
         for (c, w) in values {
             match w {
                 Some(w) => map.insert(c, w),
                 None => map.remove(&c),
             };
         }
+        s.unpin_objects(&pins);
         self.doc.dirty = true;
         self.update_title();
         self.update_scrollbars();
@@ -1045,18 +1418,26 @@ impl App {
     fn ask_row_height(&mut self) {
         let rows = self.selected_rows();
         let cur = self.sheet().row_lines(self.sheet().source_row(self.cur.0));
+        // Excel のファイルのシートは、Excel と同じくポイントで決める
+        let unit = self.sheet().base.as_ref().map(|b| b.row_pt);
+        let label = match unit {
+            Some(pt) => format!("行の高さ（ポイント。既定は {pt}）"),
+            None => "行の高さ（既定の行の何倍か。例: 3 で 3 行分。1 で既定）".into(),
+        };
+        let unit = unit.unwrap_or(1.0);
         let Some(text) = crate::goto::prompt_text(
             self.frame,
             "行の高さ",
-            "行の高さ（既定の行の何倍か。例: 3 で 3 行分。1 で既定）",
-            &format!("{}", (cur * 100.0).round() / 100.0),
+            &label,
+            &format!("{}", (cur * unit * 100.0).round() / 100.0),
         ) else {
             return;
         };
         let Ok(lines) = text.trim().parse::<f32>() else {
-            crate::util::error_box(self.frame, "数を入れてください（例: 3）");
+            crate::util::error_box(self.frame, "数を入れてください（例: 30）");
             return;
         };
+        let lines = lines / unit;
         self.set_row_lines(&rows, |_, _| lines);
     }
     /// セルの表示形式（セルの書式、なければ表の列の既定の形式）。
@@ -1069,29 +1450,102 @@ impl App {
         let (wpx, hpx) = self.size_px;
         let w = self.painter.to_dip(wpx);
         let h = self.painter.to_dip(hpx);
+        self.clamp_view();
+        let (fr, fc) = self.frozen();
         let mut rows = Vec::new();
         let mut y = 0.0;
-        let mut r = self.top;
-        while y < h - self.painter.row_h || rows.is_empty() {
+        // 固定した行（動く行が 1 行は見えるところまで）
+        let mut r = self.next_row(0);
+        while r < fr && y < h - self.painter.row_h * 3.0 {
             let rh = self.row_dip(r);
             rows.push((r, y, rh));
             y += rh;
-            r += 1;
+            r = self.next_row(r + 1);
         }
-        let last_row = r;
-        let digits = (last_row + 1).to_string().len().max(3) as f32;
+        self.fixed.0 = rows.len();
+        self.split.1 = y;
+        let mut r = self.next_row(self.top);
+        while y < h - self.painter.row_h || rows.len() == self.fixed.0 {
+            let rh = self.row_dip(r);
+            rows.push((r, y, rh));
+            y += rh;
+            let next = self.next_row(r + 1);
+            // 残りの行がすべて非表示なら、そこで終わる
+            if next > r + 1 && next == 1_048_576 {
+                r = next;
+                break;
+            }
+            r = next;
+        }
+        let digits = r.min(rows.last().map_or(r, |x| x.0 + 1)) + 1;
+        let digits = digits.to_string().len().max(3) as f32;
         self.header_w = (digits * self.painter.char_w + 14.0).round();
         self.rows = rows;
         let mut cols = Vec::new();
         let mut x = 0.0;
-        let mut c = self.left;
-        while x < w - self.header_w && c < 16_384 {
-            let cw = self.col_dip(c);
-            cols.push((c, x, cw));
+        let mut c = self.next_col(0).filter(|c| *c < fc);
+        while let Some(col) = c.filter(|_| x < w - self.header_w - 60.0) {
+            let cw = self.col_dip(col);
+            cols.push((col, x, cw));
             x += cw;
-            c += 1;
+            c = self.next_col(col + 1).filter(|c| *c < fc);
+        }
+        self.fixed.1 = cols.len();
+        self.split.0 = x;
+        let mut c = self.next_col(self.left);
+        while let Some(col) = c.filter(|_| x < w - self.header_w) {
+            let cw = self.col_dip(col);
+            cols.push((col, x, cw));
+            x += cw;
+            c = self.next_col(col + 1);
         }
         self.cols = cols;
+    }
+
+    /// グラフだけのシートか。
+    fn chart_sheet(&self) -> bool {
+        let s = self.sheet();
+        s.extra.is_chart_sheet(s)
+    }
+
+    /// 固定した枠の行・列の数。
+    fn frozen(&self) -> (u64, u32) {
+        if self.pages.on {
+            return (0, 0);
+        }
+        let f = self.sheet().frozen;
+        (u64::from(f.0), f.1)
+    }
+
+    /// 動く部分の始まりを、固定した枠の外にする。
+    fn clamp_view(&mut self) {
+        let (r, c) = self.frozen();
+        self.top = self.top.max(r);
+        self.left = self.left.max(c);
+    }
+
+    /// 固定した部分の幅・高さ。
+    fn frozen_size(&self) -> (f32, f32) {
+        let (r, c) = self.frozen();
+        (self.cols_width(0, c), self.rows_height(0, r))
+    }
+
+    /// 列の左端の、格子の左端からの位置（`fixed` は固定した側に置くか）。
+    fn col_x(&self, col: u32, fixed: bool) -> f32 {
+        if fixed {
+            self.cols_width(0, col)
+        } else {
+            self.frozen_size().0 + self.cols_width(self.left, col)
+        }
+    }
+
+    /// 行の上端の、格子の上端からの位置。
+    fn row_y(&self, row: u64, fixed: bool) -> f32 {
+        if fixed {
+            self.rows_height(0, row)
+        } else {
+            self.frozen_size().1 + self.rows_height(self.top, row)
+        }
     }
 
     /// 上の行から、全体が見えている行の数（少なくとも 1）。
@@ -1101,24 +1555,24 @@ impl App {
 
     /// `top` から下へ、全体が見える行の数（少なくとも 1）。
     fn rows_fitting_from(&self, top: u64) -> u64 {
-        let avail = self.painter.to_dip(self.size_px.1) - self.painter.row_h;
-        if self.sheet().row_heights.is_empty() {
-            return (avail / self.painter.row_h).floor().max(1.0) as u64;
-        }
-        let (mut y, mut n) = (0.0, 0u64);
-        while n < 10_000 {
-            let rh = self.row_dip(top + n);
+        let high = self.painter.to_dip(self.size_px.1) - self.painter.row_h;
+        let avail = high - self.frozen_size().1;
+        let (mut y, mut r) = (0.0, self.next_row(top));
+        let mut last = top;
+        for _ in 0..10_000 {
+            let rh = self.row_dip(r);
             if y + rh > avail {
                 break;
             }
             y += rh;
-            n += 1;
+            last = r;
+            r = self.next_row(r + 1);
         }
-        n.max(1)
+        last - top + 1
     }
 
     fn visible_cols(&self) -> u32 {
-        let w = self.painter.to_dip(self.size_px.0) - self.header_w;
+        let w = self.painter.to_dip(self.size_px.0) - self.header_w - self.frozen_size().0;
         let mut x = 0.0;
         let mut n = 0;
         let mut c = self.left;
@@ -1134,74 +1588,46 @@ impl App {
         self.sync_grid_size();
         self.compute_layout();
         self.place_charts();
-        let sys = self.sys();
         // マルチレイアウト: レイアウト未確定の行（背景を赤く、レイアウトの列にエラーを出す）
         let multi_lc = yy_sheet::fixed::layout_column(self.sheet());
-        let head = self.sheet().table.header as u64;
-        // 固定長の範囲の外の列だけに何かある行は、レコードでない
-        let last_row = multi_lc.map_or(0, |_| self.sheet().record_rows());
-        let mut cells = Vec::with_capacity(self.rows.len());
-        for &(row, _, _) in &self.rows {
-            let undetermined = match multi_lc {
-                Some(_) if row >= head && self.sheet().source_row(row) < last_row => {
-                    match yy_sheet::fixed::row_layout(
-                        &self.ctx,
-                        self.sheet(),
-                        self.sheet().source_row(row),
-                    ) {
-                        yy_sheet::fixed::RowLayout::Undetermined(n) => Some(n),
-                        _ => None,
-                    }
+        let mut drawn = self.draw_cells();
+        if let Some(lc) = multi_lc {
+            let head = self.sheet().table.header as u64;
+            // 固定長の範囲の外の列だけに何かある行は、レコードでない
+            let last_row = self.sheet().record_rows();
+            let lines: Vec<_> = drawn
+                .iter_mut()
+                .flat_map(|p| {
+                    let cols = &self.cols[p.cols.clone()];
+                    let rows = &self.rows[p.rows.clone()];
+                    p.cells.iter_mut().zip(rows).map(move |(l, r)| (l, r, cols))
+                })
+                .collect();
+            for (line, &(row, _, _), cols) in lines {
+                let src = self.sheet().source_row(row);
+                if row < head || src >= last_row {
+                    continue;
                 }
-                _ => None,
-            };
-            let mut line = Vec::with_capacity(self.cols.len());
-            for &(col, _, _) in &self.cols {
-                let v = self
-                    .sheet()
-                    .get(&self.ctx, row, col)
-                    .unwrap_or(Value::Error(yy_sheet::CellError::Value));
-                let st = self.sheet().style_at(row, col);
-                let fmt = st.num_fmt.clone().or_else(|| self.format_of(row, col));
-                let chars = self.col_chars(col);
-                let (text, align, color) = display(&v, fmt.as_deref(), chars, sys);
-                let table_head = matches!(self.sheet().place(row, col), yy_sheet::Place::Header(_));
-                let align = match st.align {
-                    Some(HAlign::Left) => Align::Left,
-                    Some(HAlign::Center) => Align::Center,
-                    Some(HAlign::Right) => Align::Right,
-                    _ => align,
+                let yy_sheet::fixed::RowLayout::Undetermined(name) =
+                    yy_sheet::fixed::row_layout(&self.ctx, self.sheet(), src)
+                else {
+                    continue;
                 };
-                let mut borders = [None; 4];
-                for (side, b) in borders.iter_mut().enumerate() {
-                    *b = st.line(side).map(|l| (l.style, rgb(l.color)));
-                }
-                let mut cell = Cell {
-                    text,
-                    align,
-                    // 表示形式の色（[赤] など）が書式の文字の色より優先（Excel と同じ）
-                    color: color.or(st.color_rgb().map(rgb)),
-                    table_head,
-                    fill: st.fill_rgb().map(rgb),
-                    bold: st.bold.unwrap_or(false),
-                    italic: st.italic.unwrap_or(false),
-                    borders,
-                };
-                if let Some(name) = &undetermined {
+                for (cell, &(col, _, _)) in line.iter_mut().zip(cols) {
                     cell.fill = Some(UNDETERMINED_FILL);
-                    if Some(col) == multi_lc {
-                        cell.text = match name {
+                    if col == lc {
+                        cell.text = match &name {
                             Some(n) => format!("#レイアウト未確定（{n}）"),
                             None => "#レイアウト未確定".into(),
                         };
                         cell.color = Some(UNDETERMINED_FG);
-                        cell.align = Align::Left;
+                        cell.align = HAlign::Left;
                         cell.bold = true;
+                        cell.used = true;
+                        cell.spill = true;
                     }
                 }
-                line.push(cell);
             }
-            cells.push(line);
         }
         let (t, l, b, r) = self.selection();
         let sh = self.sheet();
@@ -1230,6 +1656,9 @@ impl App {
                 }
             })
             .collect();
+        let font = self.sheet_font().map(|f| (f.0.to_owned(), f.1));
+        let tips = self.tips();
+        let breaks = self.break_marks();
         let scene = Scene {
             col_types: &col_types,
             row_labels: &row_labels,
@@ -1237,7 +1666,7 @@ impl App {
             cols: &self.cols,
             rows: &self.rows,
             header_w: self.header_w,
-            cells: &cells,
+            cells: &[],
             sel: (t, l, b, r),
             active: self.cur,
             editing: self.editor.is_some() && self.home.is_none(),
@@ -1251,10 +1680,29 @@ impl App {
                 Some(Drag::Fill(t, _)) => Some(t),
                 _ => None,
             },
+            clip: self.clip_range(),
             handle: self.handle_shown(),
             fill_button: self.fill_button_dip(),
+            excel: self.sheet().base.is_some(),
+            font: font.as_ref().map(|f| (f.0.as_str(), f.1)),
+            indent: self.indent_px(),
+            no_grid: self.sheet().no_grid,
+            only_pictures: self.chart_sheet(),
+            spans: &[],
+            outside: &[],
+            panes: &drawn,
+            split: self.split,
+            pick: self.pick_button(),
+            tips: &tips,
+            breaks: &breaks,
+            pen: 0.0,
         };
         let (w, h) = self.size_px;
+        for h in self.outline {
+            unsafe {
+                let _ = InvalidateRect(Some(h), None, false);
+            }
+        }
         if let Err(e) = self.painter.paint(self.grid, w as u32, h as u32, &scene) {
             set_status(&format!(
                 "描画できません: {}",
@@ -1264,18 +1712,24 @@ impl App {
     }
 
     fn selection(&self) -> (u64, u32, u64, u32) {
-        (
-            self.cur.0.min(self.anchor.0),
-            self.cur.1.min(self.anchor.1),
-            self.cur.0.max(self.anchor.0),
-            self.cur.1.max(self.anchor.1),
-        )
+        let r = (
+            self.end.0.min(self.anchor.0),
+            self.end.1.min(self.anchor.1),
+            self.end.0.max(self.anchor.0),
+            self.end.1.max(self.anchor.1),
+        );
+        if self.whole != (false, false) {
+            return r;
+        }
+        self.covering(r)
     }
 
     fn invalidate(&self) {
         unsafe {
             let _ = InvalidateRect(Some(self.grid), None, false);
         }
+        self.pages.preview.touch();
+        self.bar_later();
     }
 
     fn update_title(&self) {
@@ -1307,9 +1761,19 @@ impl App {
         }
     }
 
-    fn update_scrollbars(&self) {
+    fn update_scrollbars(&mut self) {
+        if self.gutter != self.gutter() {
+            self.gutter = self.gutter();
+            self.layout();
+        }
+        self.clamp_view();
+        let (fr, fc) = self.frozen();
         let (mut rows, mut cols) = self.sheet().extent();
         for c in self.sheet().charts.iter() {
+            rows = rows.max(c.to.row + 1);
+            cols = cols.max(c.to.col + 1);
+        }
+        for c in self.sheet().shapes.iter() {
             rows = rows.max(c.to.row + 1);
             cols = cols.max(c.to.col + 1);
         }
@@ -1319,7 +1783,7 @@ impl App {
             let si = SCROLLINFO {
                 cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
                 fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
-                nMin: 0,
+                nMin: fr.min(i32::MAX as u64) as i32,
                 nMax: vmax,
                 nPage: self.visible_rows() as u32,
                 nPos: self.top.min(i32::MAX as u64) as i32,
@@ -1329,7 +1793,7 @@ impl App {
             let si = SCROLLINFO {
                 cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
                 fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
-                nMin: 0,
+                nMin: fc as i32,
                 nMax: hmax,
                 nPage: self.visible_cols(),
                 nPos: self.left as i32,
@@ -1340,28 +1804,24 @@ impl App {
     }
 
     /// アクティブなセルの名前と値を数式バーに出し、ステータスに選択範囲の集計を出す。
-    fn sync_formula(&self) {
+    fn sync_formula(&mut self) {
         let (r, c) = self.cur;
         let (t, l, b, rr) = self.selection();
-        let name = if (t, l) == (b, rr) {
-            format!(
-                "{}{}",
-                yy_sheet::col_name(c),
-                self.sheet().source_row(r) + 1
-            )
-        } else {
-            format!("{}R × {}C", b - t + 1, rr - l + 1)
-        };
-        let text = self.cell_edit_text(r, c);
+        let one = self.one_cell();
+        let name = self.place_name();
+        let text = self.bar_text(r, c);
         unsafe {
-            let _ = SetWindowTextW(self.name_box, &HSTRING::from(name));
+            if GetFocus() != self.name_box {
+                let _ = SetWindowTextW(self.name_box, &HSTRING::from(name));
+            }
             if GetFocus() != self.formula {
-                let _ = SetWindowTextW(self.formula, &HSTRING::from(text));
+                set_entry(self.formula, &text);
             }
         }
         // 選択範囲の集計（Excel と同じ: 個数・数値の合計・平均）
         let cells = (b - t + 1) * (rr - l + 1) as u64;
-        if cells > 1 {
+        self.stats.clear();
+        if cells > 1 && !one {
             let msg = if cells <= STATS_LIMIT {
                 let (mut count, mut n, mut sum) = (0u64, 0u64, 0.0f64);
                 for row in t..=b {
@@ -1401,13 +1861,13 @@ impl App {
                     _ => format!("{} セルを選択", crate::util::group_digits(cells)),
                 }
             };
-            set_status(&msg);
+            self.stats = msg;
         }
         self.update_fixed_status();
     }
 
-    /// ステータスバーの右の欄: 固定長の設定（文字コード・レコード長）と、アクティブなセルの列の
-    /// 項目（名前・型・位置）。固定長でないシートでは欄を出さない。
+    /// ステータスバーの右の欄: 固定長の設定（文字コード・レコード長。アクティブなセルの列の項目の
+    /// 名前・型・位置も）と、選択範囲の集計・表示の大きさ。
     fn update_fixed_status(&self) {
         let sh = self.sheet();
         let text = sh.fixed.as_ref().map(|spec| {
@@ -1449,22 +1909,37 @@ impl App {
             let dpi = GetDpiForWindow(self.frame).max(96) as i32;
             let mut rc = RECT::default();
             let _ = GetClientRect(self.status, &mut rc);
-            let parts: Vec<i32> = match text {
-                Some(_) => vec![(rc.right - 560 * dpi / 96).max(rc.right / 3), -1],
-                None => vec![-1],
+            // 知らせ・固定長の設定・選択範囲の集計・表示の大きさ
+            let zoom = rc.right - 78 * dpi / 96;
+            let chars = self.stats.chars().count() as i32;
+            let stats = zoom - (chars * 11 * dpi / 96).min(rc.right / 2);
+            let stats = if chars > 0 {
+                stats - 12 * dpi / 96
+            } else {
+                zoom
             };
+            let fixed = match text {
+                Some(_) => (stats - 560 * dpi / 96).max(rc.right / 3).min(stats),
+                None => stats,
+            };
+            let parts = [fixed, stats, zoom, -1];
             SendMessageW(
                 self.status,
                 SB_SETPARTS,
                 Some(WPARAM(parts.len())),
                 Some(LPARAM(parts.as_ptr() as isize)),
             );
-            if let Some(t) = text {
+            let list = [
+                text.unwrap_or_default(),
+                self.stats.clone(),
+                self.zoom_text(),
+            ];
+            for (i, t) in list.into_iter().enumerate() {
                 let w = HSTRING::from(t);
                 SendMessageW(
                     self.status,
                     SB_SETTEXTW,
-                    Some(WPARAM(1)),
+                    Some(WPARAM(i + 1)),
                     Some(LPARAM(w.as_ptr() as isize)),
                 );
             }
@@ -1473,8 +1948,18 @@ impl App {
 
     fn refresh_tabs(&self) {
         unsafe {
+            // 見出しに色のあるシートがあれば、自分で描く
+            let colored = self.doc.book.sheets.iter().any(|s| s.tab.is_some());
+            let style = GetWindowLongPtrW(self.tabs, GWL_STYLE);
+            let draw = TCS_OWNERDRAWFIXED as isize;
+            let new = if colored { style | draw } else { style & !draw };
+            if new != style {
+                SetWindowLongPtrW(self.tabs, GWL_STYLE, new);
+                let _ = InvalidateRect(Some(self.tabs), None, true);
+            }
             SendMessageW(self.tabs, TCM_DELETEALLITEMS, None, None);
-            for (i, s) in self.doc.book.sheets.iter().enumerate() {
+            let shown = self.shown_sheets();
+            for (i, s) in shown.iter().map(|n| &self.doc.book.sheets[*n]).enumerate() {
                 let mut text = wide(&s.name);
                 let item = TCITEMW {
                     mask: TCIF_TEXT,
@@ -1488,7 +1973,19 @@ impl App {
                     Some(LPARAM(&item as *const _ as isize)),
                 );
             }
-            SendMessageW(self.tabs, TCM_SETCURSEL, Some(WPARAM(self.sheet)), None);
+            let mut text = wide(tabsui::PLUS);
+            let item = TCITEMW {
+                mask: TCIF_TEXT,
+                pszText: windows::core::PWSTR(text.as_mut_ptr()),
+                ..Default::default()
+            };
+            SendMessageW(
+                self.tabs,
+                TCM_INSERTITEMW,
+                Some(WPARAM(shown.len())),
+                Some(LPARAM(&item as *const _ as isize)),
+            );
+            self.show_tab();
         }
     }
 
@@ -1506,7 +2003,8 @@ impl App {
             let tabs_h = 26 * dpi / 96;
             let name_w = 90 * dpi / 96;
             let h = rc.bottom - status_h;
-            // 左にワークスペースのサイドバー
+            // 上にツールバー、左にワークスペースのサイドバー
+            let y = self.bar.layout(rc.right);
             let side = if self.sidebar.visible {
                 (workspace::SIDEBAR_WIDTH * dpi / 96).min(rc.right / 2)
             } else {
@@ -1515,21 +2013,37 @@ impl App {
             let x = if side > 0 { side + 4 * dpi / 96 } else { 0 };
             let _ = ShowWindow(self.sidebar.tree, if side > 0 { SW_SHOW } else { SW_HIDE });
             if side > 0 {
-                let _ = MoveWindow(self.sidebar.tree, 0, 0, side, h.max(0), true);
+                let _ = MoveWindow(self.sidebar.tree, 0, y, side, (h - y).max(0), true);
             }
             let w = (rc.right - x).max(1);
-            let _ = MoveWindow(self.name_box, x + 2, 2, name_w, bar_h - 4, true);
+            let _ = MoveWindow(self.name_box, x + 2, y + 2, name_w, bar_h - 4, true);
             let _ = MoveWindow(
                 self.formula,
                 x + name_w + 6,
-                2,
+                y + 2,
                 w - name_w - 8,
                 bar_h - 4,
                 true,
             );
-            let grid_h = (h - bar_h - tabs_h).max(1);
-            let _ = MoveWindow(self.grid, x, bar_h, w, grid_h, true);
-            let _ = MoveWindow(self.tabs, x, bar_h + grid_h, w, tabs_h, true);
+            let top = y + bar_h;
+            let grid_h = (h - top - tabs_h).max(1);
+            self.gutter = self.gutter();
+            let (gw, gh) = (
+                self.painter.to_px(self.gutter.0).min(w / 2),
+                self.painter.to_px(self.gutter.1).min(grid_h / 2),
+            );
+            let places = [
+                (gw, x, top + gh, gw, grid_h - gh),
+                (gh, x + gw, top, w - gw, gh),
+            ];
+            for (h, (size, x, y, w, high)) in self.outline.into_iter().zip(places) {
+                let _ = ShowWindow(h, if size > 0 { SW_SHOWNA } else { SW_HIDE });
+                if size > 0 {
+                    let _ = MoveWindow(h, x, y, w, high, true);
+                }
+            }
+            let _ = MoveWindow(self.grid, x + gw, top + gh, w - gw, grid_h - gh, true);
+            let _ = MoveWindow(self.tabs, x, top + grid_h, w, tabs_h, true);
         }
         self.update_fixed_status();
         // MoveWindow は格子の WM_SIZE をその場で送るが、そのとき状態は借りられていて受け取れないので、
@@ -1554,16 +2068,121 @@ impl App {
         }
     }
 
+    /// 横へ `by` 列動かす（非表示の列は数えない）。
+    fn scroll_cols(&mut self, by: i32) {
+        for _ in 0..by.unsigned_abs() {
+            let to = if by > 0 {
+                self.next_col(self.left + 1)
+            } else {
+                self.left.checked_sub(1).and_then(|c| self.prev_col(c))
+            };
+            self.left = to.unwrap_or(self.left).max(self.frozen().1);
+        }
+        self.update_scrollbars();
+        self.place_editor();
+        self.invalidate();
+    }
+
     // ---- 移動・選択 --------------------------------------------------------------------
 
-    fn ensure_visible(&mut self) {
+    /// `from` から `to` までを選ぶ（アクティブなセルは `from`）。
+    fn select(&mut self, from: (u64, u32), to: (u64, u32)) {
+        self.cur = from;
+        self.anchor = from;
+        self.end = to;
+        self.lane = from;
+        self.whole = (false, false);
+        self.tab_from = None;
+    }
+
+    fn here(&self) -> Place {
+        Place {
+            top: self.top,
+            left: self.left,
+            cur: self.cur,
+            anchor: self.anchor,
+            end: self.end,
+            whole: self.whole,
+        }
+    }
+
+    fn go_place(&mut self, p: Place) {
+        self.top = p.top;
+        self.left = p.left;
+        self.cur = p.cur;
+        self.anchor = p.anchor;
+        self.end = p.end;
+        self.whole = p.whole;
+        self.lane = p.cur;
+        self.tab_from = None;
+    }
+
+    /// 選んでいるのは 1 つのセル（結合したセルを含む）か。
+    fn one_cell(&self) -> bool {
         let (r, c) = self.cur;
+        self.covering((r, c, r, c)) == self.selection()
+    }
+
+    /// Enter・Tab での移動。範囲を選んでいれば、その中を回る（Excel と同じ）。
+    fn advance(&mut self, dr: i64, dc: i64) {
+        if self.one_cell() {
+            if (dr, dc) == (0, 1) && self.table_tab() {
+                return;
+            }
+            let tab = self.tab_from;
+            let keep = (dc != 0).then(|| tab.unwrap_or(self.cur.1));
+            let (r, c) = self.step(dr, dc);
+            // Tab で右へ進んだあとの Enter は、始めの列の次の行へ
+            let c = tab.filter(|_| dr > 0).unwrap_or(c);
+            self.move_to(r, c, false);
+            self.tab_from = keep;
+            return;
+        }
+        let (t, l, b, r) = self.selection();
+        let (mut row, mut col) = self.cur;
+        for _ in 0..100_000 {
+            if dc != 0 {
+                (row, col) = match (dc > 0, col == if dc > 0 { r } else { l }) {
+                    (true, false) => (row, col + 1),
+                    (false, false) => (row, col - 1),
+                    (true, true) => (if row == b { t } else { row + 1 }, l),
+                    (false, true) => (if row == t { b } else { row - 1 }, r),
+                };
+            } else {
+                (row, col) = match (dr > 0, row == if dr > 0 { b } else { t }) {
+                    (true, false) => (row + 1, col),
+                    (false, false) => (row - 1, col),
+                    (true, true) => (t, if col == r { l } else { col + 1 }),
+                    (false, true) => (b, if col == l { r } else { col - 1 }),
+                };
+            }
+            let s = self.sheet();
+            if !s.row_hidden(s.source_row(row))
+                && !s.col_hidden(col)
+                && self.anchor_of((row, col)) == (row, col)
+            {
+                break;
+            }
+        }
+        self.cur = (row, col);
+        self.lane = self.cur;
+        self.ensure_visible(self.cur);
+        self.update_scrollbars();
+        self.sync_formula();
+        self.invalidate();
+    }
+
+    fn ensure_visible(&mut self, (r, c): (u64, u32)) {
         let vr = self.visible_rows();
-        if r < self.top {
+        let (fr, fc) = self.frozen();
+        if r < fr {
+            // 固定した枠の中は、いつも見えている
+        } else if r < self.top {
             self.top = r;
         } else if r >= self.top + vr {
             // r が一番下に来るように、上へたどって入るだけ入れる
-            let avail = self.painter.to_dip(self.size_px.1) - self.painter.row_h;
+            let high = self.painter.to_dip(self.size_px.1) - self.painter.row_h;
+            let avail = high - self.frozen_size().1;
             let mut top = r;
             let mut y = self.row_dip(r);
             while top > 0 && top > self.top {
@@ -1576,7 +2195,8 @@ impl App {
             }
             self.top = top;
         }
-        if c < self.left {
+        if c < fc {
+        } else if c < self.left {
             self.left = c;
         } else {
             while c >= self.left + self.visible_cols() && self.left < c {
@@ -1586,21 +2206,24 @@ impl App {
     }
 
     fn move_to(&mut self, r: u64, c: u32, extend: bool) {
-        self.cur = (r, c.min(16_383));
+        self.lane = (r, c.min(16_383));
+        self.end = self.anchor_of(self.lane);
         if !extend {
-            self.anchor = self.cur;
+            self.cur = self.end;
             self.whole = (false, false);
         }
-        self.ensure_visible();
+        self.anchor = self.cur;
+        self.tab_from = None;
+        self.ensure_visible(self.end);
         self.update_scrollbars();
         self.sync_formula();
         self.invalidate();
     }
 
     /// Ctrl+矢印: データの端へ（値のあるセルの並びの端、なければ次の値のあるセル・端）。
-    fn edge(&self, dr: i64, dc: i64) -> (u64, u32) {
+    fn edge(&self, from: (u64, u32), dr: i64, dc: i64) -> (u64, u32) {
         let (rows, cols) = self.sheet().extent();
-        let (mut r, mut c) = (self.cur.0 as i64, self.cur.1 as i64);
+        let (mut r, mut c) = (from.0 as i64, i64::from(from.1));
         let max_r = rows.max(1) as i64 - 1;
         let max_c = cols.max(1) as i64 - 1;
         let filled = |r: i64, c: i64| {
@@ -1641,17 +2264,31 @@ impl App {
         if budget == 0 && dc > 0 {
             c = max_c;
         }
-        (
-            r.clamp(0, max_r.max(self.cur.0 as i64)) as u64,
+        let (r, c) = (
+            r.clamp(0, max_r.max(from.0 as i64)) as u64,
             c.clamp(0, 16_383) as u32,
+        );
+        // 隠れている行・列には止まらない
+        let s = self.sheet();
+        (
+            if s.row_hidden(s.source_row(r)) {
+                self.prev_row(r).unwrap_or_else(|| self.next_row(r))
+            } else {
+                r
+            },
+            self.prev_col(c).or_else(|| self.next_col(c)).unwrap_or(c),
         )
     }
 
     // ---- 編集 ----------------------------------------------------------------------------
 
     fn cell_rect_px(&self, row: u64, col: u32) -> Option<RECT> {
-        let &(_, x, w) = self.cols.iter().find(|c| c.0 == col)?;
-        let &(_, y, h) = self.rows.iter().find(|r| r.0 == row)?;
+        let &(_, x, mut w) = self.cols.iter().find(|c| c.0 == col)?;
+        let &(_, y, mut h) = self.rows.iter().find(|r| r.0 == row)?;
+        if let Some(m) = self.merged(row, col) {
+            w = self.cols_width(col, m.right.saturating_add(1));
+            h = self.rows_height(row, m.bottom.saturating_add(1));
+        }
         let p = &self.painter;
         Some(RECT {
             left: p.to_px(self.header_w + x),
@@ -1662,10 +2299,17 @@ impl App {
     }
 
     fn begin_edit(&mut self, initial: Option<&str>) {
+        if self.chart_sheet() {
+            return;
+        }
+        let (r, c) = self.cur;
+        if self.editor.is_none() && self.locked((r, c, r, c)) {
+            return;
+        }
         if self.editor.is_some() {
             return;
         }
-        self.ensure_visible();
+        self.ensure_visible(self.cur);
         self.compute_layout();
         let (r, c) = self.cur;
         let Some(rc) = self.cell_rect_px(r, c) else {
@@ -1676,20 +2320,24 @@ impl App {
             Some(t) => t.to_owned(),
             None => self.cell_edit_text(r, c),
         };
+        let text = to_entry(&text);
         unsafe {
-            let font_h = -((self.painter.size_pt() * self.painter.dpi() / 72.0).round() as i32);
-            let face = if self.config.sheet.font_family.is_empty() {
-                "Yu Gothic UI".to_owned()
-            } else {
-                self.config.sheet.font_family.clone()
+            // セルの書式のフォントで入力する
+            let (face, pt, bold, italic) = self.cell_font(r, c);
+            let size = pt * self.painter.size_pt() / 11.0;
+            let font_h = -((size * self.painter.dpi() / 72.0).round() as i32);
+            let face = match (face.is_empty(), self.config.sheet.font_family.is_empty()) {
+                (false, _) => face,
+                (_, true) => "Yu Gothic UI".to_owned(),
+                _ => self.config.sheet.font_family.clone(),
             };
             let font = CreateFontW(
                 font_h,
                 0,
                 0,
                 0,
-                400,
-                0,
+                if bold { 700 } else { 400 },
+                u32::from(italic),
                 0,
                 0,
                 windows::Win32::Graphics::Gdi::DEFAULT_CHARSET,
@@ -1704,7 +2352,10 @@ impl App {
                 WINDOW_EX_STYLE(0),
                 w!("EDIT"),
                 &HSTRING::from(text.as_str()),
-                WS_CHILD | WS_VISIBLE | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+                WS_CHILD
+                    | WS_VISIBLE
+                    | WS_BORDER
+                    | WINDOW_STYLE((ES_AUTOHSCROLL | ES_AUTOVSCROLL | ES_MULTILINE) as u32),
                 rc.left,
                 rc.top,
                 (rc.right - rc.left).max(60),
@@ -1731,15 +2382,65 @@ impl App {
                 font,
                 cell: (r, c),
                 enter_mode,
+                rich: None,
             });
         }
+        if initial.is_none() {
+            self.rich_open();
+        }
+        self.fit_editor();
         self.invalidate();
         self.refresh_assist();
     }
 
+    /// 編集の欄の、入力した行がすべて入る高さ。
+    fn editor_height(&self, h: HWND) -> i32 {
+        let Some(ed) = self.editor.as_ref().filter(|e| e.hwnd == h) else {
+            return 0;
+        };
+        unsafe {
+            let lines = SendMessageW(h, EM_GETLINECOUNT, None, None).0.max(1) as i32;
+            if lines == 1 {
+                return 0;
+            }
+            let dc = GetDC(Some(h));
+            let old = SelectObject(dc, HGDIOBJ(ed.font.0));
+            let mut m = TEXTMETRICW::default();
+            let _ = GetTextMetricsW(dc, &mut m);
+            SelectObject(dc, old);
+            ReleaseDC(Some(h), dc);
+            lines * m.tmHeight + 6
+        }
+    }
+
+    /// 入力した行が増えたら、編集の欄を下へ広げる。
+    fn fit_editor(&self) {
+        let Some(h) = self.editor.as_ref().map(|e| e.hwnd) else {
+            return;
+        };
+        let need = self.editor_height(h);
+        unsafe {
+            let mut rc = RECT::default();
+            let _ = GetWindowRect(h, &mut rc);
+            if rc.bottom - rc.top < need {
+                let _ = SetWindowPos(
+                    h,
+                    None,
+                    0,
+                    0,
+                    rc.right - rc.left,
+                    need,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                // 改行で送られた分を戻す
+                SendMessageW(h, EM_LINESCROLL, Some(WPARAM(0)), Some(LPARAM(-1000)));
+            }
+        }
+    }
+
     fn close_editor(&mut self) -> Option<String> {
         let ed = self.editor.take()?;
-        let text = window_text(ed.hwnd);
+        let text = entry_text(ed.hwnd);
         self.entry_reset();
         unsafe {
             let _ = DestroyWindow(ed.hwnd);
@@ -1755,13 +2456,13 @@ impl App {
         let Some(ed) = self.editor.take() else {
             return;
         };
-        let text = window_text(ed.hwnd);
+        let text = entry_text(ed.hwnd);
         self.point = None;
         unsafe {
             let _ = DestroyWindow(ed.hwnd);
             let _ = DeleteObject(HGDIOBJ(ed.font.0));
-            if window_text(self.formula) != text {
-                let _ = SetWindowTextW(self.formula, &HSTRING::from(text.as_str()));
+            if entry_text(self.formula) != text {
+                set_entry(self.formula, &text);
             }
         }
         self.invalidate();
@@ -1772,10 +2473,10 @@ impl App {
         if unsafe { GetFocus() } != self.formula {
             return;
         }
-        let text = window_text(self.formula);
+        let text = entry_text(self.formula);
         self.entry_reset();
         let (r, c) = self.cur;
-        if text != self.cell_edit_text(r, c) {
+        if text != self.bar_text(r, c) {
             self.set_cell(r, c, &text);
         }
     }
@@ -1783,12 +2484,19 @@ impl App {
     /// 編集を確定する（`false` なら取り消す）。
     /// 入力が受け付けられなかったら `false`。
     fn end_edit(&mut self, commit: bool) -> bool {
+        self.shape_text_end();
         let cell = self.editor.as_ref().map(|e| e.cell);
+        let base = |e: &Editor| Some(richui::read_runs(e.hwnd, e.rich.as_deref()?));
+        let runs = self.editor.as_ref().filter(|_| commit).and_then(base);
         let Some(text) = self.close_editor() else {
             return true;
         };
         if commit && let Some((r, c)) = cell {
-            self.set_cell(r, c, &text)
+            let ok = self.set_cell(r, c, &text);
+            if let Some(runs) = runs.filter(|_| ok) {
+                self.rich_commit((r, c), runs);
+            }
+            ok
         } else {
             // 数式バーに映していた入力を戻す
             self.sync_formula();
@@ -1806,8 +2514,7 @@ impl App {
         if self.end_edit(true) {
             return true;
         }
-        self.cur = cell;
-        self.anchor = cell;
+        self.select(cell, cell);
         self.begin_edit(Some(&text));
         if let Some(e) = self.editor.as_mut() {
             e.enter_mode = false;
@@ -1832,6 +2539,15 @@ impl App {
     /// セルに入力する（式・値）。式の誤り・固定長の項目の型に合わない値なら知らせて、入れずに
     /// `false` を返す。
     fn set_cell(&mut self, r: u64, c: u32, text: &str) -> bool {
+        if self.locked((r, c, r, c)) {
+            self.sync_formula();
+            return true;
+        }
+        if let Some(done) = self.reject(r, c, text) {
+            return done;
+        }
+        let at = (self.sheet().source_row(r), c);
+        let runs = self.sheet().rich.get(&at).cloned();
         let sheet = self.sheet;
         let res = if is_formula(text) {
             let mut bad = None;
@@ -1898,6 +2614,35 @@ impl App {
         let ok = res.is_ok();
         if let Err(e) = res {
             error_box(self.frame, &format!("入力できませんでした: {e}"));
+        } else if text.contains('\n') && !is_formula(text) && self.sheet().fixed.is_none() {
+            // セルの中で改行したら、折り返して全体を表示する（Excel と同じ）
+            let src = self.sheet().source_row(r);
+            let done = self.doc.edit(|b, _| {
+                b.sheets[sheet].styles.set(
+                    yy_sheet::style::Rect::new(src, c, src, c),
+                    yy_sheet::style::Style {
+                        more: yy_sheet::style::More {
+                            wrap: Some(true),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                );
+                Ok(())
+            });
+            if done.is_ok() {
+                self.doc.join_last();
+            }
+            self.set_row_lines(&[r], |a, r| a.fit_lines(r).max(a.sheet().row_lines(r)));
+        }
+        // 文字を直しても、変えていない所の書式は残す（Excel と同じ）
+        if ok && let Some(x) = runs.and_then(|x| richui::follow(&x, text)) {
+            self.rich_commit((r, c), x.runs);
+        }
+        if ok && !text.is_empty() {
+            let src = self.sheet().source_row(r);
+            let at = yy_sheet::style::Rect::new(src, c, src, c);
+            self.table_follow(at, is_formula(text));
         }
         self.after_edit();
         ok
@@ -1917,6 +2662,9 @@ impl App {
 
     fn clear_selection(&mut self) {
         let (t, l, b, r) = self.selection();
+        if self.locked((t, l, b, r)) {
+            return;
+        }
         let cells = (b - t + 1) * (r - l + 1) as u64;
         if cells > CLIP_LIMIT {
             error_box(
@@ -1932,12 +2680,10 @@ impl App {
         let res = self.doc.edit(|bk, ctx| {
             let s = &mut bk.sheets[sheet];
             let (rows, cols) = s.extent();
-            for row in t..=b.min(rows.saturating_sub(1)) {
-                for col in l..=r.min(cols.saturating_sub(1)) {
-                    s.set(ctx, row, col, Value::Empty)?;
-                }
+            if t >= rows || l >= cols {
+                return Ok(());
             }
-            Ok(())
+            s.clear_cells(ctx, (t, l, b.min(rows - 1), r.min(cols - 1)))
         });
         if let Err(e) = res {
             error_box(self.frame, &format!("消せませんでした: {e}"));
@@ -2005,6 +2751,16 @@ impl App {
             return;
         }
         let (r0, c0) = (self.selection().0, self.selection().1);
+        let to = yy_sheet::style::Rect::new(
+            r0,
+            c0,
+            r0 + rows.len().max(1) as u64 - 1,
+            c0 + rows.iter().map(Vec::len).max().unwrap_or(1).max(1) as u32 - 1,
+        );
+        // 結合したセル 1 つへの、値 1 つの貼り付けはできる
+        if (cells > 1 || self.anchor_of((r0, c0)) != (r0, c0)) && self.refuse_merged(&to) {
+            return;
+        }
         let sheet = self.sheet;
         let sys = self.sys();
         // 固定長の項目の型に合わない値があれば、貼り付けない
@@ -2055,8 +2811,7 @@ impl App {
         }
         let h = rows.len().max(1) as u64;
         let w = rows.iter().map(Vec::len).max().unwrap_or(1).max(1) as u32;
-        self.anchor = (r0, c0);
-        self.cur = (r0 + h - 1, c0 + w - 1);
+        self.select((r0, c0), (r0 + h - 1, c0 + w - 1));
         self.after_edit();
     }
 
@@ -2072,6 +2827,9 @@ impl App {
                 self.frame,
                 "絞り込み・並べ替えの表示中は下へコピーできません。解除してから行ってください。",
             );
+            return;
+        }
+        if self.refuse_merged(&yy_sheet::style::Rect::new(t, l, b, r)) {
             return;
         }
         // 値のコピーはセルごとに書くので、数を抑える
@@ -2096,6 +2854,36 @@ impl App {
         });
         if let Err(e) = res {
             error_box(self.frame, &format!("下へコピーできませんでした: {e}"));
+        }
+        self.after_edit();
+    }
+
+    /// 選択範囲の左端の列を右へコピーする。
+    fn fill_right(&mut self) {
+        self.end_edit(true);
+        let (t, l, b, r) = self.selection();
+        if r <= l {
+            return;
+        }
+        if self.sheet().view.rows.is_some() || self.sheet().fixed.is_some() {
+            info_box(
+                self.frame,
+                "絞り込み・並べ替えの表示中と、固定長のシートでは右へコピーできません。",
+            );
+            return;
+        }
+        if (b - t + 1) * u64::from(r - l) > CLIP_LIMIT
+            || self.refuse_merged(&yy_sheet::style::Rect::new(t, l, b, r))
+        {
+            return;
+        }
+        let (sheet, from) = (self.sheet, self.sheet().clone());
+        let res = self.doc.edit(|bk, ctx| {
+            let all = yy_sheet::paste::What::All;
+            bk.paste(ctx, &from, (t, l, b, l), sheet, (t, l + 1, b, r), all)
+        });
+        if let Err(e) = res {
+            error_box(self.frame, &format!("右へコピーできませんでした: {e}"));
         }
         self.after_edit();
     }
@@ -2129,6 +2917,7 @@ impl App {
             Some(d) => self.painter.size_pt() + d,
             None => self.config.sheet.font_size,
         };
+        self.shape_text_end();
         let _ = self.painter.set_size(size);
         self.compute_layout();
         self.update_scrollbars();
@@ -2181,12 +2970,13 @@ impl App {
         }
         self.commit_formula_bar();
         self.end_edit(true);
+        let (name, here) = (self.sheet().name.clone(), self.here());
+        self.places.insert(name, here);
         self.sheet = i;
-        self.charts.selected = None;
-        self.top = 0;
-        self.left = 0;
-        self.cur = (0, 0);
-        self.anchor = (0, 0);
+        self.charts.selected.clear();
+        self.charts.draft = None;
+        let place = self.places.get(&self.sheet().name).copied();
+        self.go_place(place.unwrap_or_default());
         self.update_scrollbars();
         self.sync_formula();
         self.invalidate();
@@ -2197,7 +2987,11 @@ impl App {
         if let (Origin::Fixed, Some(p)) = (&origin, &doc.path) {
             self.fixed_paths.insert(0, p.clone());
         }
+        self.shape_text_end();
+        let clip = self.clip_kept();
         self.charts = Default::default();
+        self.charts.clip = clip;
+        self.forget_looks();
         self.doc = doc;
         self.doc.defer_recalc = true;
         self.origin = origin;
@@ -2205,11 +2999,12 @@ impl App {
         unsafe {
             let _ = PostMessageW(Some(self.frame), WM_APP_FORGET, WPARAM(0), LPARAM(0));
         }
-        self.sheet = 0;
-        self.top = 0;
-        self.left = 0;
-        self.cur = (0, 0);
-        self.anchor = (0, 0);
+        self.sheet = self.shown_sheets()[0];
+        self.folds.clear();
+        self.opened.clear();
+        self.places.clear();
+        self.go_place(Place::default());
+        self.clip = None;
         self.refresh_tabs();
         self.update_title();
         self.update_scrollbars();
@@ -2238,7 +3033,8 @@ impl App {
                 self.rows
                     .iter()
                     .find(|r| yd >= r.1 && yd < r.1 + r.2)
-                    .map_or(self.top + self.rows.len() as u64, |r| r.0),
+                    .or(self.rows.last())
+                    .map_or(self.top, |r| r.0),
             )
         };
         (row, col)
@@ -2498,7 +3294,7 @@ fn extension(p: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// Excel のファイル（`.xls`・`.xlsb` は、開けないことを知らせるために含める）。
+/// Excel のファイル（保存できるのは `.xlsx` だけ）。
 fn is_excel_path(p: &Path) -> bool {
     matches!(
         extension(p).as_str(),
@@ -2616,6 +3412,26 @@ fn open_path(path: &Path) {
 
 /// Excel のファイルを開く。引き継げないものはステータスバーに出し、上書きの前にも確かめる。
 fn open_xlsx(path: &Path) {
+    open_locked(path, None);
+}
+
+/// パスワードを尋ねる。`again` は、前のものが違ったとき。
+fn ask_password(frame: HWND, path: &Path, again: bool) -> Option<String> {
+    let mut f = form::Form::new("パスワード");
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    f.note(
+        &format!("「{name}」には、開くためのパスワードが付いています。"),
+        2,
+    );
+    if again {
+        f.note("パスワードが違います。大文字と小文字も区別します。", 1);
+    }
+    let k = f.secret("パスワード(&P):");
+    f.ok("開く");
+    Some(f.show(frame, &|_| Ok(()))?.text(k).to_owned())
+}
+
+fn open_locked(path: &Path, password: Option<String>) {
     let Some((frame, ctx)) = with(|a| (a.frame, a.ctx.clone())) else {
         return;
     };
@@ -2623,7 +3439,7 @@ fn open_xlsx(path: &Path) {
     let ctx2 = ctx.clone();
     set_status(&format!("{} を開いています…（Esc で中止）", path.display()));
     let r = crate::remote::wait(&set_status, move |w| {
-        yy_sheet::xlsx::open(&ctx2, &p, &mut |done, total| {
+        yy_sheet::xlsx::open_with(&ctx2, &p, password.as_deref(), &mut |done, total| {
             w.report(format!(
                 "開いています… {}%（Esc で中止）",
                 done.min(total) * 100 / total.max(1)
@@ -2653,11 +3469,20 @@ fn open_xlsx(path: &Path) {
                         told: Vec::new(),
                     },
                 );
+                a.fit_new_rows();
+                a.invalidate();
             });
             set_status(&msg);
         }
         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
             set_status("開くのを中止しました");
+        }
+        Err(e) if yy_sheet::xlsx::wants_password(&e).is_some() => {
+            set_status("");
+            let again = yy_sheet::xlsx::wants_password(&e) == Some(true);
+            if let Some(p) = ask_password(frame, path, again) {
+                open_locked(path, Some(p));
+            }
         }
         Err(e) => {
             set_status("");
@@ -3118,6 +3943,7 @@ fn recalc_in_background() {
         return;
     };
     let mut book = book;
+    let before = window_text(STATUS.with(|s| s.get()));
     let started = std::time::Instant::now();
     let book = crate::remote::wait(&set_status, move |w| {
         w.report("再計算中…".into());
@@ -3135,7 +3961,8 @@ fn recalc_in_background() {
     if secs >= 0.5 {
         set_status(&format!("再計算しました（{secs:.1} 秒）"));
     } else {
-        set_status("");
+        // すぐに終わったら、編集の結果の知らせを残す
+        set_status(&before);
     }
 }
 
@@ -3178,7 +4005,26 @@ fn command(id: u16) {
         }
     }
 
-    if workspace::command(id) || delimui::command(id) || chartui::command(id) {
+    if sheetui::refused(id) {
+        return;
+    }
+    if bar::command(id)
+        || tabsui::command(id)
+        || sheetui::command(id)
+        || cellui::command(id)
+        || sparkui::command(id)
+        || pivotui::command(id)
+        || linkui::command(id)
+        || slicerui::command(id)
+        || pageui::command(id)
+        || tableui::command(id)
+        || styleui::command(id)
+        || ruleui::command(id)
+    {
+        return;
+    }
+    if workspace::command(id) || delimui::command(id) || chartui::command(id) || condui::command(id)
+    {
         return;
     }
     match id {
@@ -3217,31 +4063,51 @@ fn command(id: u16) {
         ID_UNDO | ID_REDO => {
             with(|a| {
                 a.end_edit(false);
+                let names = |a: &App| -> Vec<Arc<str>> {
+                    a.doc.book.sheets.iter().map(|s| s.name.clone()).collect()
+                };
+                let before = names(a);
                 let ok = if id == ID_UNDO {
                     a.doc.undo()
                 } else {
                     a.doc.redo()
                 };
                 if ok {
-                    if a.sheet >= a.doc.book.sheets.len() {
-                        a.sheet = 0;
+                    let after = names(a);
+                    if before != after {
+                        // シートの並びが変わった: 同じ名前のシート、なければ戻ったシートを出す
+                        a.fixed_paths.clear();
+                        let clip = a.clip_kept();
+                        a.charts.clip = clip;
+                        let old = &before[a.sheet];
+                        let to = after
+                            .iter()
+                            .position(|n| !before.contains(n))
+                            .or_else(|| after.iter().position(|n| n == old));
+                        a.show_sheet(to.unwrap_or(a.sheet));
                     }
                     a.refresh_tabs();
                     a.after_edit();
                 }
             });
         }
-        ID_COPY => {
-            with(|a| a.copy());
+        ID_COPY | ID_CUT => {
+            with(|a| a.cells_copy(id == ID_CUT));
         }
-        ID_CUT => {
-            with(|a| {
-                if a.copy() {
-                    a.clear_selection();
-                }
-            });
+        ID_PASTE_FORMATS => {
+            if with(|a| a.cells_paste(yy_sheet::paste::What::Formats)) == Some(false) {
+                set_status("書式を貼り付けるには、先に yysheet のセルをコピーしてください");
+            }
         }
-        ID_PASTE => {
+        ID_PASTE | ID_PASTE_VALUES => {
+            let what = if id == ID_PASTE {
+                yy_sheet::paste::What::All
+            } else {
+                yy_sheet::paste::What::Values
+            };
+            if with(|a| a.cells_paste(what)) == Some(true) {
+                return;
+            }
             let Some(frame) = with(|a| a.frame) else {
                 return;
             };
@@ -3266,6 +4132,48 @@ fn command(id: u16) {
         ID_FILL_DOWN => {
             with(|a| a.fill_down());
         }
+        ID_FILL_RIGHT => {
+            with(|a| a.fill_right());
+        }
+        ID_AUTO_SUM => {
+            with(|a| a.auto_sum());
+        }
+        ID_TODAY | ID_TIME => {
+            with(|a| a.enter_now(id == ID_TIME));
+        }
+        ID_SELECT_COLS | ID_SELECT_ROWS => {
+            with(|a| {
+                let (rows, cols) = a.sheet().extent();
+                let (t, l, b, r) = a.selection();
+                let cur = a.cur;
+                let whole = if id == ID_SELECT_COLS {
+                    a.select((0, l), (rows.max(1) - 1, r));
+                    (true, false)
+                } else {
+                    a.select((t, 0), (b, cols.max(1) - 1));
+                    (false, true)
+                };
+                a.cur = cur;
+                a.whole = whole;
+                a.sync_formula();
+                a.invalidate();
+            });
+        }
+        ID_GOTO => {
+            let name = with(|a| {
+                a.commit_formula_bar();
+                a.end_edit(true);
+                a.name_box
+            });
+            if let Some(h) = name {
+                unsafe {
+                    let _ = SetFocus(Some(h));
+                }
+                set_status(
+                    "移る先を入力して Enter を押してください（B5・A1:C3・Sheet2!A1・名前・テーブル）",
+                );
+            }
+        }
         ID_FIND => bulkui::find_dialog(),
         ID_FIND_NEXT => bulkui::find_next(),
         ID_REPLACE => bulkui::replace_dialog(),
@@ -3275,8 +4183,7 @@ fn command(id: u16) {
         ID_SELECT_ALL => {
             with(|a| {
                 let (rows, cols) = a.sheet().extent();
-                a.anchor = (0, 0);
-                a.cur = (rows.saturating_sub(1), cols.saturating_sub(1));
+                a.select((0, 0), (rows.saturating_sub(1), cols.saturating_sub(1)));
                 a.whole = (true, true);
                 a.sync_formula();
                 a.invalidate();
@@ -3293,7 +4200,10 @@ fn command(id: u16) {
                     .find(|s| !a.doc.book.sheets.iter().any(|x| &*x.name == s.as_str()))
                     .unwrap_or_else(|| "Sheet".into());
                 let _ = a.doc.edit(|b, _| {
-                    b.sheets.push(yy_sheet::Sheet::new(&name));
+                    let mut s = yy_sheet::Sheet::new(&name);
+                    // 標準のフォントと寸法はブックで共通
+                    s.base = b.sheets.first().and_then(|s| s.base.clone());
+                    b.sheets.push(s);
                     Ok(())
                 });
                 a.refresh_tabs();
@@ -3348,8 +4258,22 @@ fn command(id: u16) {
                 a.set_row_lines(&rows, |_, _| 1.0);
             });
         }
-        ID_BOLD => format::toggle(true),
-        ID_ITALIC => format::toggle(false),
+        ID_BOLD | ID_ITALIC | ID_UNDERLINE | ID_STRIKE | ID_WRAP => format::toggle(id),
+        ID_HIDE_ROWS | ID_SHOW_ROWS => {
+            with(|a| a.hide(true, id == ID_HIDE_ROWS));
+        }
+        ID_HIDE_COLS | ID_SHOW_COLS => {
+            with(|a| a.hide(false, id == ID_HIDE_COLS));
+        }
+        ID_MERGE_CENTER | ID_MERGE => {
+            with(|a| a.merge_cells(id == ID_MERGE_CENTER));
+        }
+        ID_UNMERGE => {
+            with(|a| a.unmerge_cells());
+        }
+        ID_GRIDLINES => format::sheet_look(|s| s.no_grid = !s.no_grid),
+        ID_TAB_COLOR => format::tab_color(),
+        ID_TAB_COLOR_NONE => format::sheet_look(|s| s.tab = None),
         ID_FILL => format::choose_color(true),
         ID_FONT_COLOR => format::choose_color(false),
         ID_CLEAR_FORMAT => format::clear_format(),
@@ -3419,6 +4343,9 @@ fn key_hook(msg: &MSG) -> bool {
         command(ID_HELP);
         return true;
     }
+    if let Some(used) = previewui::key(msg) {
+        return used;
+    }
     let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
     let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
     // 式の入力（候補の一覧・F4・矢印での参照）
@@ -3441,13 +4368,21 @@ fn key_hook(msg: &MSG) -> bool {
                 if !a.commit_or_reopen() {
                     return;
                 }
-                let (r, c) = a.cur;
-                let nr = (r as i64 + dr).max(0) as u64;
-                let nc = (c as i64 + dc).max(0) as u32;
-                a.move_to(nr, nc, false);
+                if vk == VK_RETURN || vk == VK_TAB {
+                    a.advance(dr, dc);
+                    return;
+                }
+                let (r, c) = a.step(dr, dc);
+                a.move_to(r, c, false);
             });
         };
+        let alt = unsafe { GetKeyState(VK_MENU.0 as i32) } < 0;
         match vk {
+            // セルの中の改行
+            VK_RETURN if alt => line_break(h),
+            VK_RETURN if ctrl => {
+                with(|a| a.fill_entry());
+            }
             VK_RETURN => mv(if shift { -1 } else { 1 }, 0),
             VK_TAB => mv(0, if shift { -1 } else { 1 }),
             VK_ESCAPE => {
@@ -3457,7 +4392,24 @@ fn key_hook(msg: &MSG) -> bool {
             VK_DOWN if enter_mode => mv(1, 0),
             VK_LEFT if enter_mode => mv(0, -1),
             VK_RIGHT if enter_mode => mv(0, 1),
-            _ => return false,
+            _ if richui::key(h, vk, shift, ctrl) => {}
+            _ => return ctrl && now_key(vk, shift),
+        }
+        return true;
+    }
+    // 図形の文字の編集
+    if with(|a| a.charts.text.as_ref().is_some_and(|t| t.hwnd == msg.hwnd)) == Some(true) {
+        match vk {
+            VK_ESCAPE => {
+                with(|a| a.shape_text_end());
+            }
+            VK_A if ctrl && !shift => unsafe {
+                SendMessageW(msg.hwnd, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+            },
+            VK_Z if ctrl && !shift => command(ID_UNDO),
+            VK_C | VK_X | VK_V if ctrl => return false,
+            _ if !ctrl => return false,
+            _ => return shortcut(msg, vk, shift),
         }
         return true;
     }
@@ -3466,16 +4418,20 @@ fn key_hook(msg: &MSG) -> bool {
         && msg.hwnd == f
     {
         match vk {
-            VK_RETURN => {
+            VK_RETURN if unsafe { GetKeyState(VK_MENU.0 as i32) } < 0 => {
+                line_break(f);
+                return true;
+            }
+            VK_RETURN | VK_TAB => {
                 with(|a| {
-                    let text = window_text(a.formula);
+                    let text = entry_text(a.formula);
                     // 別のシートを表示していれば元のシートに戻してから
                     a.entry_reset();
                     let (r, c) = a.cur;
                     if !a.set_cell(r, c, &text) {
                         // 直せるよう数式バーに入力を残す
                         unsafe {
-                            let _ = SetWindowTextW(a.formula, &HSTRING::from(text.as_str()));
+                            set_entry(a.formula, &text);
                             let _ = SetFocus(Some(a.formula));
                         }
                         return;
@@ -3483,7 +4439,12 @@ fn key_hook(msg: &MSG) -> bool {
                     unsafe {
                         let _ = SetFocus(Some(a.grid));
                     }
-                    a.move_to(r + 1, c, false);
+                    let d = if shift { -1 } else { 1 };
+                    if vk == VK_TAB {
+                        a.advance(0, d);
+                    } else {
+                        a.advance(d, 0);
+                    }
                 });
                 return true;
             }
@@ -3497,16 +4458,66 @@ fn key_hook(msg: &MSG) -> bool {
                 });
                 return true;
             }
-            _ => return false,
+            _ => return ctrl && now_key(vk, shift),
         }
     }
-    if vk == VK_F3 && !ctrl && msg.message == WM_KEYDOWN {
-        command(ID_FIND_NEXT);
+    if with(|a| a.bar.has(msg.hwnd)) == Some(true) {
+        return bar::combo_key(msg.hwnd, vk);
+    }
+    // 名前ボックス
+    if with(|a| a.name_box == msg.hwnd) == Some(true) {
+        match vk {
+            VK_RETURN => with(|a| a.name_enter()),
+            VK_ESCAPE | VK_TAB => with(|a| a.name_leave()),
+            _ if !ctrl || matches!(vk, VK_A | VK_C | VK_V | VK_X | VK_Z) => return false,
+            _ => return shortcut(msg, vk, shift),
+        };
         return true;
     }
-    if !ctrl {
-        return false;
+    if msg.message == WM_KEYDOWN {
+        let grid = with(|a| a.grid == msg.hwnd) == Some(true);
+        let id = match vk {
+            VK_F3 if !ctrl => ID_FIND_NEXT,
+            VK_F3 if shift => tableui::ID_NAMES_FROM,
+            VK_F3 => tableui::ID_NAMES,
+            VK_F2 if grid && shift && !ctrl => cellui::ID_NOTE,
+            VK_F2 if ctrl && !shift => pageui::ID_PREVIEW,
+            VK_F5 if !ctrl && !shift => ID_GOTO,
+            VK_F11 if shift && !ctrl => ID_ADD_SHEET,
+            VK_F12 if !ctrl && !shift => ID_SAVE_AS,
+            VK_SPACE if grid && ctrl != shift => {
+                if ctrl {
+                    ID_SELECT_COLS
+                } else {
+                    ID_SELECT_ROWS
+                }
+            }
+            _ => 0,
+        };
+        if id != 0 {
+            command(id);
+            return true;
+        }
     }
+    ctrl && (now_key(vk, shift) || shortcut(msg, vk, shift))
+}
+
+/// Ctrl+;（今日の日付）・Ctrl+:（今の時刻）。キーの並びは言語で違うので、文字で見分ける。
+fn now_key(vk: VIRTUAL_KEY, shift: bool) -> bool {
+    let c = unsafe { MapVirtualKeyW(u32::from(vk.0), MAPVK_VK_TO_CHAR) };
+    let id = match (char::from_u32(c), shift) {
+        (Some(';'), false) => ID_TODAY,
+        // 日本語のキーボードの「:」と、英語のキーボードの Shift+「;」
+        (Some(':'), false) => ID_TIME,
+        (Some(';'), true) if vk != VK_OEM_PLUS => ID_TIME,
+        _ => return false,
+    };
+    command(id);
+    true
+}
+
+/// Ctrl を押しながらのショートカット。
+fn shortcut(msg: &MSG, vk: VIRTUAL_KEY, shift: bool) -> bool {
     let alt = unsafe { GetKeyState(VK_MENU.0 as i32) } < 0;
     // 行列を入れ替えて貼り付け（格子にフォーカスがあるときだけ）
     if vk == VK_V && alt && !shift {
@@ -3520,16 +4531,27 @@ fn key_hook(msg: &MSG) -> bool {
         command(if alt { ID_REAPPLY } else { ID_FILTER });
         return true;
     }
+    // 列全体を選んでいれば列を、ほかは行を
+    let cols = with(|a| a.whole == (true, false)) == Some(true);
     let id = match (vk, shift) {
+        (VK_V, true) => ID_PASTE_VALUES,
+        (VK_G, false) => ID_GOTO,
+        (VK_R, false) => ID_FILL_RIGHT,
+        (VK_PRIOR, false) => tabsui::ID_PREV,
+        (VK_NEXT, false) => tabsui::ID_NEXT,
+        (VK_OEM_PLUS | VK_ADD, _) if cols => ID_INSERT_COLS,
+        (VK_OEM_MINUS | VK_SUBTRACT, false) if cols => ID_DELETE_COLS,
+        (VK_0 | VK_NUMPAD0, true) => ID_SHOW_COLS,
         (VK_N, false) => ID_NEW,
         (VK_O, false) => ID_OPEN,
         (VK_S, false) => ID_SAVE,
+        (VK_P, false) => pageui::ID_PRINT,
         (VK_S, true) => ID_SAVE_AS,
         (VK_Z, false) => ID_UNDO,
         (VK_Y, false) => ID_REDO,
         (VK_A, false) => ID_SELECT_ALL,
         (VK_OEM_PLUS | VK_ADD, _) => ID_INSERT_ROWS,
-        (VK_OEM_MINUS | VK_SUBTRACT, _) => ID_DELETE_ROWS,
+        (VK_OEM_MINUS | VK_SUBTRACT, false) => ID_DELETE_ROWS,
         (VK_0 | VK_NUMPAD0, false) => ID_ZOOM_RESET,
         (VK_1, false) => ID_FORMAT_CELLS,
         (VK_B, false) => ID_BOLD,
@@ -3537,7 +4559,14 @@ fn key_hook(msg: &MSG) -> bool {
         (VK_F, false) => ID_FIND,
         (VK_H, false) => ID_REPLACE,
         (VK_I, false) => ID_ITALIC,
+        (VK_U, false) => ID_UNDERLINE,
+        (VK_5, false) => ID_STRIKE,
+        (VK_9, false) => ID_HIDE_ROWS,
+        (VK_9, true) => ID_SHOW_ROWS,
         (VK_E, true) => workspace::ID_SIDEBAR,
+        (VK_K, false) => cellui::ID_LINK,
+        (VK_T, false) => tableui::ID_TABLE,
+        (VK_T, true) => tableui::ID_TABLE_TOTALS,
         // コピー・貼り付けは格子にフォーカスがあるときだけ（数式バーの EDIT では EDIT に任せる）
         (VK_C | VK_X | VK_V, false) => {
             let Some(grid) = with(|a| a.grid) else {
@@ -3560,6 +4589,77 @@ fn key_hook(msg: &MSG) -> bool {
 
 // ---- ウィンドウプロシージャ ------------------------------------------------------------
 
+/// 右クリックのメニュー（列全体・行全体を選んでいれば、それに合うもの）。
+fn cell_menu(whole: (bool, bool)) -> Vec<(u16, &'static str)> {
+    let mut m = vec![
+        (ID_CUT, "切り取り(&T)\tCtrl+X"),
+        (ID_COPY, "コピー(&C)\tCtrl+C"),
+        (ID_PASTE, "貼り付け(&P)\tCtrl+V"),
+        (ID_PASTE_VALUES, "値だけ貼り付け(&V)\tCtrl+Shift+V"),
+        (ID_PASTE_FORMATS, "書式だけ貼り付け(&R)"),
+        (ID_PASTE_TRANSPOSE, "行列を入れ替えて貼り付け"),
+        (0, ""),
+    ];
+    let rows = [
+        (ID_INSERT_ROWS, "行を挿入(&I)\tCtrl++"),
+        (ID_DELETE_ROWS, "行を削除(&D)\tCtrl+-"),
+    ];
+    let cols = [(ID_INSERT_COLS, "列を挿入"), (ID_DELETE_COLS, "列を削除")];
+    match whole {
+        (true, false) => {
+            m.extend([
+                (ID_INSERT_COLS, "列を挿入(&I)\tCtrl++"),
+                (ID_DELETE_COLS, "列を削除(&D)\tCtrl+-"),
+                (ID_DELETE, "内容を消す(&N)\tDelete"),
+                (0, ""),
+                (ID_COL_AUTOFIT, "列の幅を自動調整(&W)"),
+                (ID_COL_WIDTH_RESET, "列の幅を既定に戻す"),
+                (ID_HIDE_COLS, "列を表示しない(&H)"),
+                (ID_SHOW_COLS, "列を再表示(&U)"),
+                (0, ""),
+                (ID_SORT_ASC, "昇順に並べ替え"),
+                (ID_SORT_DESC, "降順に並べ替え"),
+                (ID_FILTER, "列の絞り込み(&E)...\tCtrl+Shift+L"),
+            ]);
+        }
+        (false, true) => {
+            m.extend(rows);
+            m.extend([
+                (ID_DELETE, "内容を消す(&N)\tDelete"),
+                (0, ""),
+                (ID_ROW_HEIGHT, "行の高さ(&W)..."),
+                (ID_ROW_AUTOFIT, "行の高さを自動調整"),
+                (ID_HIDE_ROWS, "行を表示しない(&H)\tCtrl+9"),
+                (ID_SHOW_ROWS, "行を再表示(&U)\tCtrl+Shift+9"),
+            ]);
+        }
+        _ => {
+            m.extend(rows);
+            m.extend(cols);
+            m.extend([
+                (ID_DELETE, "内容を消す(&N)\tDelete"),
+                (0, ""),
+                (ID_SORT_ASC, "昇順に並べ替え"),
+                (ID_SORT_DESC, "降順に並べ替え"),
+                (ID_FILTER, "列の絞り込み(&E)...\tCtrl+Shift+L"),
+            ]);
+        }
+    }
+    if whole == (false, false) {
+        m.extend([
+            (0, ""),
+            (cellui::ID_NOTE, "メモの挿入・編集(&M)...\tShift+F2"),
+            (cellui::ID_COMMENT, "コメント・返信(&B)..."),
+            (cellui::ID_NOTE_DELETE, "メモ・コメントを削除"),
+            (cellui::ID_LINK, "リンク(&K)...\tCtrl+K"),
+            (cellui::ID_LINK_DELETE, "リンクを外す"),
+            (cellui::ID_PICK, "リストから選ぶ(&Q)\tAlt+↓"),
+        ]);
+    }
+    m.extend([(0, ""), (ID_FORMAT_CELLS, "セルの書式設定(&F)...\tCtrl+1")]);
+    m
+}
+
 extern "system" fn frame_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_SIZE => {
@@ -3568,6 +4668,19 @@ extern "system" fn frame_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                 a.place_editor();
             });
             LRESULT(0)
+        }
+        bar::WM_APP_BAR => {
+            with(|a| {
+                if wparam.0 == 1 {
+                    a.bar.redraw();
+                }
+                a.sync_bar();
+            });
+            LRESULT(0)
+        }
+        WM_INITMENUPOPUP => {
+            with(|a| a.menu_marks());
+            default_proc(hwnd, msg, wparam, lparam)
         }
         WM_SETFOCUS => {
             if let Some(g) = with(|a| a.grid) {
@@ -3580,6 +4693,22 @@ extern "system" fn frame_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
         WM_COMMAND => {
             let id = loword(wparam.0) as u16;
             let code = hiword(wparam.0);
+            if id == bar::IDC_FONT || id == bar::IDC_SIZE {
+                bar::on_combo(id, code);
+                return LRESULT(0);
+            }
+            if id == IDC_NAME {
+                if code == EN_SETFOCUS {
+                    // クリックした位置に置かれたカーソルのあとで、すべて選ぶ
+                    let h = HWND(lparam.0 as *mut _);
+                    unsafe {
+                        let _ = PostMessageW(Some(h), EM_SETSEL, WPARAM(0), LPARAM(-1));
+                    }
+                } else if code == EN_KILLFOCUS {
+                    with(|a| a.sync_formula());
+                }
+                return LRESULT(0);
+            }
             if id == IDC_FORMULA {
                 if code == EN_SETFOCUS {
                     with(|a| a.move_edit_to_formula_bar());
@@ -3596,15 +4725,54 @@ extern "system" fn frame_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
         }
         WM_NOTIFY => {
             let hdr = unsafe { &*(lparam.0 as *const NMHDR) };
+            if hdr.idFrom == usize::from(bar::IDC_BAR) {
+                match hdr.code {
+                    NM_CUSTOMDRAW => {
+                        let d = unsafe { &*(lparam.0 as *const NMTBCUSTOMDRAW) };
+                        return with(|a| a.bar.draw(d)).unwrap_or_else(|| {
+                            // 状態を使っている間に描かれた: 描き直す
+                            if d.nmcd.dwDrawStage == CDDS_PREPAINT {
+                                unsafe {
+                                    let _ = PostMessageW(
+                                        Some(hwnd),
+                                        bar::WM_APP_BAR,
+                                        WPARAM(1),
+                                        LPARAM(0),
+                                    );
+                                }
+                            }
+                            LRESULT(CDRF_SKIPDEFAULT as isize)
+                        });
+                    }
+                    TBN_DROPDOWN => {
+                        bar::on_drop(unsafe { &*(lparam.0 as *const NMTOOLBARW) });
+                    }
+                    _ => {}
+                }
+                return LRESULT(0);
+            }
+            if hdr.code == NM_CLICK && Some(hdr.hwndFrom) == with(|a| a.status) {
+                let part = unsafe { (*(lparam.0 as *const NMMOUSE)).dwItemSpec };
+                if part == 3 {
+                    bar::zoom_menu();
+                }
+                return LRESULT(0);
+            }
             if hdr.idFrom == crate::wsbar::ID_TREE as usize {
                 return workspace::on_notify(hwnd, hdr, lparam);
             }
             if hdr.idFrom == IDC_TABS as usize && hdr.code == TCN_SELCHANGE {
-                with(|a| {
+                let plus = with(|a| {
                     let i = unsafe { SendMessageW(a.tabs, TCM_GETCURSEL, None, None) }.0;
+                    let shown = a.shown_sheets();
+                    if i as usize == shown.len() {
+                        a.show_tab();
+                        return true;
+                    }
+                    let i = shown.get(i.max(0) as usize).map_or(-1, |n| *n as isize);
                     // 式の入力中なら、そのシートのセルを参照として選べるようにする
                     if i >= 0 && a.point_sheet(i as usize) {
-                        return;
+                        return false;
                     }
                     if i >= 0 {
                         a.switch_sheet(i as usize);
@@ -3612,9 +4780,21 @@ extern "system" fn frame_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                     unsafe {
                         let _ = SetFocus(Some(a.grid));
                     }
+                    false
                 });
+                if plus == Some(true) {
+                    command(ID_ADD_SHEET);
+                }
             }
             LRESULT(0)
+        }
+        WM_DRAWITEM => {
+            let d = unsafe { &*(lparam.0 as *const DRAWITEMSTRUCT) };
+            if d.CtlID == u32::from(IDC_TABS) {
+                with(|a| look::draw_tab(a, d));
+                return LRESULT(1);
+            }
+            default_proc(hwnd, msg, wparam, lparam)
         }
         WM_DROPFILES => {
             let drop = HDROP(wparam.0 as *mut _);
@@ -3625,6 +4805,10 @@ extern "system" fn frame_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
             if n > 0 && p.is_dir() {
                 // フォルダはワークスペースに加える
                 workspace::add_local_folder(&p);
+            } else if n > 0 && picui::is_image(&p) {
+                if with(|a| a.denied("objects")) == Some(false) {
+                    picui::insert_files(&[p]);
+                }
             } else if n > 0 && confirm_discard() {
                 open_path(&p);
             }
@@ -3686,6 +4870,10 @@ extern "system" fn frame_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
         }
         WM_APP_RECALC => {
             recalc_in_background();
+            LRESULT(0)
+        }
+        WM_APP_CONDS => {
+            with(|a| a.conds_ready());
             LRESULT(0)
         }
         WM_APP_ENTRY => {
@@ -3770,7 +4958,19 @@ extern "system" fn grid_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 let _ = SetFocus(Some(hwnd));
                 SetCapture(hwnd);
             }
-            if with(|a| a.chart_down(x, y)) == Some(true) {
+            if with(|a| a.chart_down(x, y, msg == WM_LBUTTONDBLCLK)) == Some(true) {
+                if with(|a| a.charts.open.is_some()) == Some(true) {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                    ctlui::open_list();
+                }
+                if with(|a| a.charts.level.is_some()) == Some(true) {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                    slicerui::open_level();
+                }
                 return LRESULT(0);
             }
             // フィルハンドル
@@ -3782,6 +4982,15 @@ extern "system" fn grid_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 }
                 return LRESULT(0);
             }
+            if msg == WM_LBUTTONDOWN
+                && let Some(p) = with(|a| a.pressed(x, y)).flatten()
+            {
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                cellui::press(p);
+                return LRESULT(0);
+            }
             let button = with(|a| a.header_button_at(x, y)).flatten();
             if let Some(c) = button {
                 unsafe {
@@ -3789,8 +4998,8 @@ extern "system" fn grid_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 }
                 with(|a| {
                     a.end_edit(true);
-                    a.anchor = (a.cur.0, c);
-                    a.cur = a.anchor;
+                    let at = (a.cur.0, c);
+                    a.select(at, at);
                     a.sync_formula();
                     a.invalidate();
                 });
@@ -3799,7 +5008,7 @@ extern "system" fn grid_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             }
             with(|a| {
                 a.end_edit(true);
-                if let Some(c) = a.col_border(x, y) {
+                if let Some(c) = a.col_border(x, y).filter(|_| !a.denied("formatColumns")) {
                     if msg == WM_LBUTTONDBLCLK {
                         // ダブルクリック: 中身に合わせる（列全体を選んでいて、その中の列なら選んだ列すべて）
                         let (_, l, _, r) = a.selection();
@@ -3815,10 +5024,11 @@ extern "system" fn grid_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                         return;
                     }
                     let start = a.painter.to_dip(x);
+                    a.charts.pins = None;
                     a.drag = Some(Drag::ColWidth(c, start, a.col_dip(c)));
                     return;
                 }
-                if let Some(r) = a.row_border(x, y) {
+                if let Some(r) = a.row_border(x, y).filter(|_| !a.denied("formatRows")) {
                     // 行全体を選んでいて、その中の行なら選んだ行すべて
                     let (t, _, b, _) = a.selection();
                     let (first, last) = if a.whole.1 && (t..=b).contains(&r) {
@@ -3836,6 +5046,7 @@ extern "system" fn grid_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                         return;
                     }
                     let start = a.painter.to_dip(y);
+                    a.charts.pins = None;
                     a.drag = Some(Drag::RowHeight(first, last, start, a.row_dip(r)));
                     return;
                 }
@@ -3844,6 +5055,17 @@ extern "system" fn grid_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                     (Some(r), Some(c)) => {
                         a.move_to(r, c, shift);
                         if msg == WM_LBUTTONDBLCLK {
+                            if a.pivot_here().is_some() {
+                                unsafe {
+                                    let _ = PostMessageW(
+                                        Some(a.frame),
+                                        WM_COMMAND,
+                                        WPARAM(usize::from(pivotui::ID_DOUBLE)),
+                                        LPARAM(0),
+                                    );
+                                }
+                                return;
+                            }
                             a.begin_edit(None);
                             return;
                         }
@@ -3851,16 +5073,16 @@ extern "system" fn grid_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                     (None, Some(c)) => {
                         // 列全体
                         let rows = a.sheet().extent().0.max(1);
-                        a.anchor = (0, if shift { a.anchor.1 } else { c });
-                        a.cur = (rows - 1, c);
+                        let from = if shift { a.anchor.1 } else { c };
+                        a.select((0, from), (rows - 1, c));
                         a.whole = (true, false);
                         a.sync_formula();
                         a.invalidate();
                     }
                     (Some(r), None) => {
                         let cols = a.sheet().extent().1.max(1);
-                        a.anchor = (if shift { a.anchor.0 } else { r }, 0);
-                        a.cur = (r, cols - 1);
+                        let from = if shift { a.anchor.0 } else { r };
+                        a.select((from, 0), (r, cols - 1));
                         a.whole = (false, true);
                         a.sync_formula();
                         a.invalidate();
@@ -3876,6 +5098,15 @@ extern "system" fn grid_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             with(|a| match a.drag {
                 Some(Drag::Point) => a.point_drag(x, y),
                 Some(Drag::Chart(_)) => a.chart_drag(x, y),
+                None if a
+                    .charts
+                    .draft
+                    .and_then(|k| yy_sheet::shape::KINDS.get(k))
+                    .is_some_and(|k| k.line) =>
+                {
+                    let at = (a.painter.to_dip(x), a.painter.to_dip(y));
+                    a.show_sites(Some(at), None);
+                }
                 Some(Drag::Fill(..)) => {
                     unsafe {
                         if let Ok(c) = LoadCursorW(None, IDC_CROSS) {
@@ -3888,9 +5119,20 @@ extern "system" fn grid_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                     let (row, col) = a.hit(x, y);
                     let r = row.unwrap_or(a.top);
                     let c = col.unwrap_or(a.cols.last().map(|c| c.0).unwrap_or(0));
-                    if (r, c) != a.cur {
-                        a.cur = (r, c);
-                        a.ensure_visible();
+                    let to = a.anchor_of((r, c));
+                    if to != a.end {
+                        a.lane = (r, c);
+                        // 見出しから引いたら、列全体・行全体のまま広げる
+                        a.end = match a.whole {
+                            (true, _) => (a.end.0, to.1),
+                            (_, true) => (to.0, a.end.1),
+                            _ => to,
+                        };
+                        a.ensure_visible(match a.whole {
+                            (true, _) => (a.top, to.1),
+                            (_, true) => (to.0, a.left),
+                            _ => to,
+                        });
                         a.update_scrollbars();
                         a.sync_formula();
                         a.invalidate();
@@ -3898,20 +5140,24 @@ extern "system" fn grid_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 }
                 Some(Drag::ColWidth(c, start, w0)) => {
                     let w = (w0 + a.painter.to_dip(x) - start).max(8.0);
-                    let chars = a.painter.col_chars(w);
+                    let chars = a.px_chars(w);
                     let sheet = a.sheet;
-                    std::sync::Arc::make_mut(&mut a.doc.book.sheets[sheet].col_widths)
-                        .insert(c, chars);
+                    let pins = a.pins();
+                    let s = &mut a.doc.book.sheets[sheet];
+                    std::sync::Arc::make_mut(&mut s.col_widths).insert(c, chars);
+                    s.unpin_objects(&pins);
                     a.doc.dirty = true;
                     a.invalidate();
                 }
                 Some(Drag::RowHeight(first, last, start, h0)) => {
-                    let h = (h0 + a.painter.to_dip(y) - start).max(a.painter.row_h * 0.5);
-                    let lines = h / a.painter.row_h;
+                    let unit = a.row_px(1.0);
+                    let h = (h0 + a.painter.to_dip(y) - start).max(unit * 0.5);
+                    let lines = h / unit;
                     let rows: Vec<u64> = (first..=last).collect();
                     a.set_row_lines(&rows, |_, _| lines);
                 }
                 None => {
+                    a.hover_at(x, y);
                     let cursor = if let Some(c) = a.chart_cursor(x, y) {
                         Some(c)
                     } else if a.col_border(x, y).is_some() {
@@ -3920,6 +5166,8 @@ extern "system" fn grid_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                         Some(IDC_SIZENS)
                     } else if a.on_handle(x, y) {
                         Some(IDC_CROSS)
+                    } else if a.on_link(x, y) {
+                        Some(IDC_HAND)
                     } else {
                         None
                     };
@@ -3939,6 +5187,9 @@ extern "system" fn grid_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 let _ = ReleaseCapture();
             }
             let ctrl = wparam.0 & MK_CONTROL != 0;
+            // 動かさずに放したリンクのセルは、リンク先を開く
+            let (x, y) = mouse_pos(lparam);
+            let link = with(|a| a.clicked_link(x, y)).flatten();
             with(|a| {
                 a.chart_drop();
                 if matches!(a.drag, Some(Drag::ColWidth(..) | Drag::RowHeight(..))) {
@@ -3948,27 +5199,65 @@ extern "system" fn grid_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 if matches!(a.drag, Some(Drag::Fill(_, false))) {
                     a.handle_up(ctrl);
                 } else if !matches!(a.drag, Some(Drag::Fill(_, true))) {
+                    let picked = matches!(a.drag, Some(Drag::Select));
                     a.drag = None;
+                    if picked {
+                        a.sync_formula();
+                    }
                 }
                 a.invalidate();
             });
+            if let Some(at) = link {
+                cellui::open_link(at);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            with(|a| a.hover_end());
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let ctrl = wparam.0 & MK_CONTROL != 0;
+            let shift = wparam.0 & MK_SHIFT != 0;
+            let mut at = {
+                let (x, y) = mouse_pos(lparam);
+                POINT { x, y }
+            };
+            unsafe {
+                let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut at);
+            }
             with(|a| {
                 if ctrl {
                     a.zoom(Some(if delta > 0 { 1.0 } else { -1.0 }));
                     return;
                 }
-                let lines = (delta / 120 * 3) as i64;
-                a.top = (a.top as i64 - lines).max(0) as u64;
+                if !shift && a.slicer_wheel(at.x, at.y, i64::from(-delta.signum())) {
+                    return;
+                }
+                if shift {
+                    a.scroll_cols(-delta.signum() * 3);
+                    return;
+                }
+                // 非表示の行は数えない
+                for _ in 0..(delta / 120 * 3).unsigned_abs() {
+                    a.top = if delta < 0 {
+                        a.next_row(a.next_row(a.top) + 1)
+                    } else {
+                        let up = a.top.saturating_sub(1);
+                        a.prev_row(up).unwrap_or(0).max(a.frozen().0)
+                    };
+                }
                 a.update_scrollbars();
                 a.invalidate();
                 // 編集中はそのまま（式に入れる参照を選べるように）。欄をセルに合わせる
                 a.place_editor();
             });
+            LRESULT(0)
+        }
+        WM_MOUSEHWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
+            with(|a| a.scroll_cols(i32::from(delta.signum())));
             LRESULT(0)
         }
         WM_VSCROLL | WM_HSCROLL => {
@@ -4005,9 +5294,48 @@ extern "system" fn grid_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 } else {
                     a.left = (new as u32).min(16_383);
                 }
+                a.clamp_view();
                 a.update_scrollbars();
                 a.place_editor();
                 a.invalidate();
+            });
+            LRESULT(0)
+        }
+        // Alt+矢印（図形を回す）。上・下は F10 のようなメニューのキーではないので、扱わなければ既定へ
+        WM_SYSKEYDOWN
+            if matches!(VIRTUAL_KEY(wparam.0 as u16), VK_LEFT | VK_RIGHT)
+                && unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0
+                && with(|a| a.picked().is_empty()) == Some(true) =>
+        {
+            let left = VIRTUAL_KEY(wparam.0 as u16) == VK_LEFT;
+            command(if left {
+                sheetui::ID_UNGROUP
+            } else {
+                sheetui::ID_GROUP
+            });
+            LRESULT(0)
+        }
+        WM_SYSKEYDOWN
+            if VIRTUAL_KEY(wparam.0 as u16) == VK_DOWN
+                && with(|a| a.picked().is_empty()) == Some(true) =>
+        {
+            command(cellui::ID_PICK);
+            LRESULT(0)
+        }
+        WM_SYSKEYDOWN if with(|a| a.chart_key(VIRTUAL_KEY(wparam.0 as u16))) == Some(true) => {
+            LRESULT(0)
+        }
+        WM_CTLCOLOREDIT => {
+            let (h, dc) = (HWND(lparam.0 as *mut _), HDC(wparam.0 as *mut _));
+            match with(|a| a.shape_text_color(h, dc)).flatten() {
+                Some(b) => LRESULT(b.0 as isize),
+                None => default_proc(hwnd, msg, wparam, lparam),
+            }
+        }
+        WM_COMMAND if hiword(wparam.0) == EN_CHANGE => {
+            with(|a| {
+                a.shape_text_place();
+                a.fit_editor();
             });
             LRESULT(0)
         }
@@ -4019,12 +5347,13 @@ extern "system" fn grid_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 return LRESULT(0);
             }
             with(|a| {
-                let (r, c) = a.cur;
+                // Shift を押していれば、動かす角から
+                let (r, c) = if shift { a.end } else { a.cur };
                 let step = |a: &mut App, dr: i64, dc: i64| {
                     let (nr, nc) = if ctrl {
-                        a.edge(dr, dc)
+                        a.edge((r, c), dr, dc)
                     } else {
-                        ((r as i64 + dr).max(0) as u64, (c as i64 + dc).max(0) as u32)
+                        a.step_from((r, c), dr, dc)
                     };
                     a.move_to(nr, nc, shift);
                 };
@@ -4049,17 +5378,34 @@ extern "system" fn grid_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                         let (rows, cols) = a.sheet().extent();
                         a.move_to(rows.saturating_sub(1), cols.saturating_sub(1), shift);
                     }
-                    VK_TAB => a.move_to(r, if shift { c.saturating_sub(1) } else { c + 1 }, false),
-                    VK_RETURN => {
-                        a.move_to(if shift { r.saturating_sub(1) } else { r + 1 }, c, false)
+                    VK_TAB | VK_RETURN => {
+                        let d = if shift { -1 } else { 1 };
+                        if vk == VK_TAB {
+                            a.advance(0, d);
+                        } else if !a.clip_enter() {
+                            a.advance(d, 0);
+                        }
                     }
                     VK_F2 => a.begin_edit(None),
                     VK_DELETE => a.clear_selection(),
-                    VK_ESCAPE => {
-                        a.anchor = a.cur;
-                        a.invalidate();
+                    VK_ESCAPE if !a.clip_forget() && !a.one_cell() => {
+                        a.move_to(a.cur.0, a.cur.1, false);
                     }
                     _ => {}
+                }
+            });
+            LRESULT(0)
+        }
+        // Alt+Shift+=（オート SUM）
+        WM_SYSCHAR if wparam.0 == '=' as usize => {
+            command(ID_AUTO_SUM);
+            LRESULT(0)
+        }
+        // BackSpace: 空にして入力を始める
+        WM_CHAR if wparam.0 == 8 => {
+            with(|a| {
+                if a.picked().is_empty() {
+                    a.begin_edit(Some(""));
                 }
             });
             LRESULT(0)
@@ -4072,13 +5418,21 @@ extern "system" fn grid_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             {
                 let mut b = [0u8; 4];
                 let s = c.encode_utf8(&mut b).to_owned();
-                with(|a| a.begin_edit(Some(&s)));
+                with(|a| {
+                    if !a.chart_char(&s) {
+                        a.begin_edit(Some(&s));
+                    }
+                });
             }
             LRESULT(0)
         }
         WM_IME_STARTCOMPOSITION => {
             // 日本語の入力を始めたら、セルの編集を始めて IME の入力を編集の欄に移す
-            with(|a| a.begin_edit(Some("")));
+            with(|a| {
+                if !a.chart_char("") {
+                    a.begin_edit(Some(""));
+                }
+            });
             default_proc(hwnd, msg, wparam, lparam)
         }
         WM_SETFOCUS | WM_KILLFOCUS => {
@@ -4092,19 +5446,12 @@ extern "system" fn grid_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             }
             unsafe {
                 if let Ok(menu) = CreatePopupMenu() {
-                    for (id, t) in [
-                        (ID_CUT, "切り取り"),
-                        (ID_COPY, "コピー"),
-                        (ID_PASTE, "貼り付け"),
-                        (ID_PASTE_TRANSPOSE, "行列を入れ替えて貼り付け"),
-                        (0, ""),
-                        (ID_INSERT_ROWS, "行を挿入"),
-                        (ID_DELETE_ROWS, "行を削除"),
-                        (ID_INSERT_COLS, "列を挿入"),
-                        (ID_DELETE_COLS, "列を削除"),
-                        (0, ""),
-                        (ID_DELETE, "内容を消す"),
-                    ] {
+                    let whole = with(|a| a.whole).unwrap_or_default();
+                    let mut list = cell_menu(whole);
+                    if with(|a| a.pivot_here().is_some()) == Some(true) {
+                        list.extend(pivotui::CELL_MENU);
+                    }
+                    for (id, t) in list {
                         if id == 0 {
                             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
                         } else {
@@ -4113,6 +5460,13 @@ extern "system" fn grid_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                     }
                     let mut pt = POINT { x, y };
                     if x == -1 && y == -1 {
+                        // キーボードから: アクティブなセルの下
+                        if let Some(Some(r)) = with(|a| a.cell_rect_px(a.cur.0, a.cur.1)) {
+                            pt = POINT {
+                                x: r.left,
+                                y: r.bottom,
+                            };
+                        }
                         let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut pt);
                     }
                     let cmd = TrackPopupMenu(
@@ -4169,12 +5523,28 @@ extern "system" fn grid_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             }
             with(|a| {
                 let (row, col) = a.hit(x, y);
-                if let (Some(r), Some(c)) = (row, col) {
-                    let (t, l, b, rr) = a.selection();
-                    if !((t..=b).contains(&r) && (l..=rr).contains(&c)) {
-                        a.move_to(r, c, false);
+                let (t, l, b, rr) = a.selection();
+                let (rows, cols) = a.sheet().extent();
+                match (row, col) {
+                    (Some(r), Some(c)) => {
+                        if !((t..=b).contains(&r) && (l..=rr).contains(&c)) {
+                            a.move_to(r, c, false);
+                        }
+                        return;
                     }
+                    // 見出し: 選んでいなければ、その列・行を選ぶ
+                    (None, Some(c)) if !(a.whole.0 && (l..=rr).contains(&c)) => {
+                        a.select((0, c), (rows.max(1) - 1, c));
+                        a.whole = (true, false);
+                    }
+                    (Some(r), None) if !(a.whole.1 && (t..=b).contains(&r)) => {
+                        a.select((r, 0), (r, cols.max(1) - 1));
+                        a.whole = (false, true);
+                    }
+                    _ => return,
                 }
+                a.sync_formula();
+                a.invalidate();
             });
             let _ = ScreenToClient;
             LRESULT(0)
@@ -4256,9 +5626,9 @@ mod tests {
             Value::Error(yy_sheet::CellError::NA)
         );
         assert_eq!(parse_entry("2026/10/7", sys), Value::Number(46302.0));
-        let (t, a, _) = display(&Value::Number(46302.0), Some("yyyy/m/d"), 10.0, sys);
-        assert_eq!((t.as_str(), a), ("2026/10/7", Align::Right));
-        let (t, _, _) = display(&Value::Number(1234567890123.0), None, 8.0, sys);
+        let s = display(&Value::Number(46302.0), Some("yyyy/m/d"), 10.0, sys, false);
+        assert_eq!((s.text.as_str(), s.align), ("2026/10/7", HAlign::Right));
+        let t = display(&Value::Number(1234567890123.0), None, 8.0, sys, false).text;
         assert_eq!(t, "1.23E+12");
         assert_eq!(
             edit_text(&Value::Number(46302.0), Some("yyyy/m/d"), sys),

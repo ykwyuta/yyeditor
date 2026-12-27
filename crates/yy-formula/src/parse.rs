@@ -7,6 +7,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::Error;
+use crate::assist::is_name_char;
 
 /// 範囲（両端を含む）。列全体は行が `0..=u64::MAX`、行全体は列が `0..=u32::MAX`。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -958,7 +959,7 @@ impl Parser<'_> {
 
     fn ident(&mut self) -> Result<Expr, ParseError> {
         let start = self.i;
-        while matches!(self.peek(), Some(c) if c.is_alphanumeric() || c == '_' || c == '.') {
+        while matches!(self.peek(), Some(c) if is_name_char(c)) {
             self.i += 1;
         }
         if self.i == start {
@@ -1047,7 +1048,7 @@ impl Parser<'_> {
             match self.part() {
                 // `A1:IF(…)`・`A1:INDEX(…)`・`A1:名前` の右は参照ではない（`:` は後で読む）
                 Some(p)
-                    if !matches!(self.peek(), Some(c) if c.is_alphanumeric() || matches!(c, '(' | '_' | '.' | '!'))
+                    if !matches!(self.peek(), Some(c) if is_name_char(c) || matches!(c, '(' | '!'))
                         && (matches!(p, Part::Cell(..)) || !matches!(first, Part::Cell(..))) =>
                 {
                     Some(p)
@@ -1115,7 +1116,7 @@ impl Parser<'_> {
             }
         };
         // 名前の続き（`A1B`）なら参照ではない
-        if matches!(self.peek(), Some(c) if c.is_alphanumeric() || c == '_') {
+        if matches!(self.peek(), Some(c) if c != '.' && is_name_char(c)) {
             self.i = start;
             return Ok(None);
         }
@@ -1143,8 +1144,29 @@ impl Parser<'_> {
         }
         let name = j + 1;
         j = name;
-        while matches!(self.s.get(j), Some(c) if c.is_alphanumeric() || matches!(c, '_' | '.' | '\\'))
-        {
+        // ほかのアプリの項目（`'R1C1:R2C2'`）は囲んである
+        if self.s.get(j) == Some(&'\'') {
+            let mut out: String = self.s[from..end].iter().collect();
+            out.push('!');
+            let empty = out.len();
+            loop {
+                j += 1;
+                match self.s.get(j)? {
+                    '\'' if self.s.get(j + 1) == Some(&'\'') => {
+                        out.push('\'');
+                        j += 1;
+                    }
+                    '\'' => break,
+                    c => out.push(*c),
+                }
+            }
+            if out.len() == empty {
+                return None;
+            }
+            self.i = j + 1;
+            return Some(Arc::from(out));
+        }
+        while matches!(self.s.get(j), Some(c) if is_name_char(*c) || *c == '\\') {
             j += 1;
         }
         if j == name || matches!(self.s.get(j), Some('(' | '!' | '[')) {
@@ -1288,8 +1310,7 @@ impl Parser<'_> {
             return Ok(Some(Arc::from(name)));
         }
         let word = |mut j: usize| {
-            while matches!(self.s.get(j), Some(c) if c.is_alphanumeric() || *c == '_' || *c == '.')
-            {
+            while matches!(self.s.get(j), Some(c) if is_name_char(*c)) {
                 j += 1;
             }
             j
@@ -1386,4 +1407,27 @@ fn parse_col(s: &str) -> Option<u32> {
         n = n * 26 + (b.to_ascii_uppercase() - b'A' + 1) as u32;
     }
     (1..=16_384).contains(&n).then(|| n - 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_unquoted_names_with_marks() {
+        for (s, sheet) in [
+            ("=売上・原価!A1", "売上・原価"),
+            ("=※1!$B$2", "※1"),
+            ("=①②!A1", "①②"),
+            ("=[1]売上･原価!A1", "[1]売上･原価"),
+        ] {
+            match parse(s).unwrap() {
+                Expr::Ref(r) => assert_eq!(r.sheet.as_deref(), Some(sheet), "{s}"),
+                e => panic!("{s}: {e:?}"),
+            }
+        }
+        assert!(matches!(parse("=売上・原価+1").unwrap(), Expr::Bin(..)));
+        assert!(parse("=A1＋B1").is_err());
+        assert!(parse("=“a”").is_err());
+    }
 }
