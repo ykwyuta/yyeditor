@@ -1,10 +1,10 @@
 //! 塗り分けた地図のグラフ。
 //!
-//! 土地の形は、Excel がファイルに入れたもの（`cx:geoCache`）か、同梱した国の形（[`world`]）を使い、外には
-//! 取りに行かない。どちらにもない名前だけなら、値の一覧を代わりに出す。
+//! 土地の形は、Excel がファイルに入れたもの（`cx:geoCache`）か、同梱した国の形（[`world`]）・都道府県と州の形
+//! （[`super::states`]）を使い、外には取りに行かない。どちらにもない名前だけなら、値の一覧を代わりに出す。
 
 use std::io::Read;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use flate2::read::DeflateDecoder;
 
@@ -21,10 +21,10 @@ const MAX_PLACES: usize = 50_000;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Place {
     /// 番号と、比べるために整えた名前
-    id: String,
-    names: Vec<String>,
+    pub(super) id: String,
+    pub(super) names: Vec<String>,
     /// 外周（経度・緯度）
-    rings: Vec<Vec<(f32, f32)>>,
+    pub(super) rings: Vec<Vec<(f32, f32)>>,
 }
 
 /// ファイルに入っていた地図。
@@ -36,77 +36,117 @@ pub struct Geo {
     /// 経度・緯度と場所の番号
     points: Vec<((f32, f32), String)>,
     credit: String,
-    /// 同梱した世界地図か
+    /// 同梱した地図か
     own: bool,
+    /// 同梱した都道府県・州の地図か
+    states: bool,
 }
 
 /// 国の形（Natural Earth。パブリック ドメイン）。`tools/world-map/generate.py` で作る。
 static WORLD: &[u8] = include_bytes!("world.bin");
 
 /// 同梱した世界地図。
-fn world() -> Option<&'static Geo> {
-    static MAP: OnceLock<Option<Geo>> = OnceLock::new();
-    MAP.get_or_init(|| read_world(WORLD)).as_ref()
+fn world() -> Option<&'static Arc<Geo>> {
+    static MAP: OnceLock<Option<Arc<Geo>>> = OnceLock::new();
+    MAP.get_or_init(|| read_world(WORLD).map(Arc::new)).as_ref()
 }
 
-fn read_world(packed: &[u8]) -> Option<Geo> {
-    let mut b = Vec::new();
-    let mut from = DeflateDecoder::new(packed).take(MAX_BYTES);
-    from.read_to_end(&mut b).ok()?;
-    let mut b = b.into_iter();
-    let short = |b: &mut std::vec::IntoIter<u8>| Some(u16::from_le_bytes([b.next()?, b.next()?]));
-    let number = |b: &mut std::vec::IntoIter<u8>| -> Option<i32> {
+/// 同梱の地図の読み取り。
+pub(super) struct Bytes(pub std::vec::IntoIter<u8>);
+
+impl Bytes {
+    pub(super) fn short(&mut self) -> Option<u16> {
+        Some(u16::from_le_bytes([self.0.next()?, self.0.next()?]))
+    }
+
+    pub(super) fn four(&mut self) -> Option<[u8; 4]> {
+        let b = &mut self.0;
+        Some([b.next()?, b.next()?, b.next()?, b.next()?])
+    }
+
+    pub(super) fn text(&mut self, n: usize) -> Option<String> {
+        String::from_utf8(self.0.by_ref().take(n).collect()).ok()
+    }
+
+    /// 可変長の数（符号付き）。
+    fn number(&mut self) -> Option<i32> {
         let (mut n, mut shift) = (0u32, 0);
         loop {
-            let v = b.next()?;
+            let v = self.0.next()?;
             n |= u32::from(v & 127).checked_shl(shift)?;
             if v < 128 {
                 return Some((n >> 1) as i32 ^ -((n & 1) as i32));
             }
             shift += 7;
         }
-    };
+    }
+
+    /// 番号と名前（形は空）。
+    pub(super) fn place(&mut self) -> Option<Place> {
+        let n = self.short()?;
+        let text = self.text(n.into())?;
+        Some(Place {
+            id: text.split('|').next()?.to_owned(),
+            names: text.split('|').map(plain).collect(),
+            rings: Vec::new(),
+        })
+    }
+
+    /// 1 つの場所の形。`unit` は 1 目盛りの度。
+    pub(super) fn rings(&mut self, unit: f32) -> Option<Vec<Vec<(f32, f32)>>> {
+        let mut rings = Vec::new();
+        for _ in 0..self.short()? {
+            let n = self.number()?;
+            let (mut x, mut y) = (0i32, 0i32);
+            let mut ring = Vec::new();
+            for _ in 0..n {
+                x = x.checked_add(self.number()?)?;
+                y = y.checked_add(self.number()?)?;
+                ring.push((x as f32 * unit, y as f32 * unit));
+            }
+            rings.push(ring);
+        }
+        Some(rings)
+    }
+}
+
+fn read_world(packed: &[u8]) -> Option<Geo> {
+    let mut b = Vec::new();
+    let mut from = DeflateDecoder::new(packed).take(MAX_BYTES);
+    from.read_to_end(&mut b).ok()?;
+    let mut b = Bytes(b.into_iter());
     let mut g = Geo {
         own: true,
         ..Geo::default()
     };
-    for _ in 0..short(&mut b)? {
-        let n = usize::from(short(&mut b)?);
-        let text = String::from_utf8(b.by_ref().take(n).collect()).ok()?;
-        let mut p = Place {
-            id: text.split('|').next()?.to_owned(),
-            names: text.split('|').map(plain).collect(),
-            rings: Vec::new(),
-        };
-        for _ in 0..short(&mut b)? {
-            let n = number(&mut b)?;
-            let (mut x, mut y) = (0i32, 0i32);
-            let mut ring = Vec::new();
-            for _ in 0..n {
-                x = x.checked_add(number(&mut b)?)?;
-                y = y.checked_add(number(&mut b)?)?;
-                ring.push((x as f32 / 100.0, y as f32 / 100.0));
-            }
-            p.rings.push(ring);
-        }
+    for _ in 0..b.short()? {
+        let mut p = b.place()?;
+        p.rings = b.rings(0.01)?;
         g.places.push(p);
     }
     Some(g)
 }
 
 /// 使う地図。ファイルの地図より同梱の地図のほうが多くの名前に合えば（項目を変えたとき）、そちらにする。
-fn pick<'a>(c: &'a Chart, d: &Points) -> Option<&'a Geo> {
+/// 国の名前にも都道府県・州の名前にも同じ数だけ合えば、国とみなす。
+fn pick(c: &Chart, d: &Points) -> Option<Arc<Geo>> {
     let count = |g: &Geo| d.cats.iter().filter(|n| g.find(n).is_some()).count();
-    let file = c.geo.as_deref();
+    let file = c.geo.as_ref();
     let most = d.cats.iter().filter(|n| !n.is_empty()).count();
-    let had = file.map_or(0, count);
+    let had = file.map_or(0, |g| count(g));
     if had == most && file.is_some() {
-        return file;
+        return file.cloned();
     }
-    match world() {
-        Some(w) if count(w) > had => Some(w),
-        _ => file,
+    let (best, had) = match world() {
+        Some(w) if count(w) > had => (Some(w), count(w)),
+        _ => (file, had),
+    };
+    if had < most
+        && let Some(g) = super::states::find(&d.cats, had)
+    {
+        return Some(g);
     }
+    best.cloned()
 }
 
 fn base64(s: &str) -> Option<Vec<u8>> {
@@ -172,7 +212,7 @@ fn unpack(s: &str) -> Option<Vec<(f32, f32)>> {
 }
 
 /// 比べるための名前（大文字・小文字、空白と記号、「県」などの違いをなくす）。
-fn plain(s: &str) -> String {
+pub(super) fn plain(s: &str) -> String {
     let s = s.split(" (").next().unwrap_or(s);
     let t: String = s
         .to_lowercase()
@@ -382,8 +422,32 @@ impl Geo {
         Some(())
     }
 
+    /// 同梱した都道府県・州の地図。
+    pub(super) fn states(places: Vec<Place>) -> Geo {
+        Geo {
+            places,
+            own: true,
+            states: true,
+            ..Geo::default()
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn id(&self, i: usize) -> &str {
+        &self.places[i].id
+    }
+
+    /// 形が範囲の中にあるかを確かめ、形のない場所を数える。
+    #[cfg(test)]
+    pub(super) fn check(&self) -> usize {
+        for (x, y) in self.places.iter().flat_map(|p| p.rings.iter().flatten()) {
+            assert!((-215.0..=215.0).contains(x) && (-90.0..=90.0).contains(y));
+        }
+        self.places.iter().filter(|p| p.rings.is_empty()).count()
+    }
+
     /// 名前に合う場所。
-    fn find(&self, name: &str) -> Option<usize> {
+    pub(super) fn find(&self, name: &str) -> Option<usize> {
         let n = plain(name);
         if n.is_empty() {
             return None;
@@ -404,9 +468,8 @@ impl Geo {
     }
 }
 
-/// 本土と近くの島だけの範囲（離れた領土は、寄せるときに使わない）。
-fn mainland(p: &Place) -> Option<(f32, f32, f32, f32)> {
-    const NEAR: f32 = 15.0;
+/// 本土と、`near` 度より近くの島だけの範囲（離れた領土は、寄せるときに使わない）。
+fn mainland(p: &Place, near: f32) -> Option<(f32, f32, f32, f32)> {
     let one = |r: &Vec<(f32, f32)>| {
         bounds(&Place {
             rings: vec![r.clone()],
@@ -416,10 +479,10 @@ fn mainland(p: &Place) -> Option<(f32, f32, f32, f32)> {
     let all: Vec<_> = p.rings.iter().filter_map(one).collect();
     let size = |b: &(f32, f32, f32, f32)| (b.2 - b.0) * (b.3 - b.1);
     let m = *all.iter().max_by(|a, b| size(a).total_cmp(&size(b)))?;
-    let near = |b: &&(f32, f32, f32, f32)| {
-        b.0 < m.2 + NEAR && b.2 > m.0 - NEAR && b.1 < m.3 + NEAR && b.3 > m.1 - NEAR
+    let close = |b: &&(f32, f32, f32, f32)| {
+        b.0 < m.2 + near && b.2 > m.0 - near && b.1 < m.3 + near && b.3 > m.1 - near
     };
-    (all.iter().filter(near).copied())
+    (all.iter().filter(close).copied())
         .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)))
 }
 
@@ -642,7 +705,8 @@ pub(super) fn draw(c: &Chart, d: &Points, mut area: Box4, o: &mut Out<'_>) {
     };
     for t in [&g.credit, &c.plus.credit] {
         let h = o.height(small);
-        if !t.is_empty() && area.3 - area.1 > h * 8.0 {
+        // 同梱の形は、ファイルにある提供元のものではない
+        if !g.own && !t.is_empty() && area.3 - area.1 > h * 8.0 {
             o.text((area.0, area.3 - h, area.2, area.3), t, Anchor::End, small);
             area.3 -= h;
         }
@@ -653,10 +717,11 @@ pub(super) fn draw(c: &Chart, d: &Points, mut area: Box4, o: &mut Out<'_>) {
             hits[i].get_or_insert(j);
         }
     }
+    let g = &*g;
     let boxes: Vec<Option<(f32, f32, f32, f32)>> = g.places.iter().map(bounds).collect();
     let near: Vec<_> = if g.own {
         (g.places.iter().zip(&hits))
-            .map(|(p, h)| h.and_then(|_| mainland(p)))
+            .map(|(p, h)| h.and_then(|_| mainland(p, if g.states { 4.0 } else { 15.0 })))
             .collect()
     } else {
         boxes.clone()
@@ -671,11 +736,12 @@ pub(super) fn draw(c: &Chart, d: &Points, mut area: Box4, o: &mut Out<'_>) {
         return listed(d, area, &fill, o);
     };
     // 値のある所だけが狭ければ、そこに寄せる
+    let edge = if g.states { 0.04 } else { 0.15 };
     let view = match (&*c.plus.region, around(true)) {
         ("world", _) | (_, None) => whole,
         ("dataOnly", Some(b)) => b,
-        (_, Some(b)) if b.2 - b.0 < 100.0 => {
-            let m = ((b.2 - b.0).max(b.3 - b.1) * 0.15).max(1.0);
+        (_, Some(b)) if g.states || b.2 - b.0 < 100.0 => {
+            let m = ((b.2 - b.0).max(b.3 - b.1) * edge).max(edge * 6.0);
             (b.0 - m, (b.1 - m).max(-85.0), b.2 + m, (b.3 + m).min(85.0))
         }
         _ => whole,
@@ -685,6 +751,8 @@ pub(super) fn draw(c: &Chart, d: &Points, mut area: Box4, o: &mut Out<'_>) {
         "miller" => Flat::Miller,
         "robinson" => Flat::Robinson,
         "albers" if view.2 - view.0 < 180.0 => Flat::albers(view),
+        // 東西に広い国は、傾いて見えないように
+        _ if g.states && view.2 - view.0 >= 40.0 && view.2 - view.0 < 180.0 => Flat::albers(view),
         _ if view.2 - view.0 < 100.0 => Flat::Mercator,
         _ => Flat::Robinson,
     };
@@ -890,7 +958,7 @@ mod tests {
             "{b:?}"
         );
         let f = &g.places[g.find("フランス").unwrap()];
-        assert!(bounds(f).unwrap().0 < -50.0 && mainland(f).unwrap().0 > -10.0);
+        assert!(bounds(f).unwrap().0 < -50.0 && mainland(f, 15.0).unwrap().0 > -10.0);
         for n in (0..WORLD.len()).step_by(999) {
             read_world(&WORLD[..n]);
             let mut b = WORLD.to_vec();

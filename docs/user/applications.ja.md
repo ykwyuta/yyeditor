@@ -168,7 +168,7 @@ yyfilemanager のジョブ・索引・操作記録は共通設定フォルダの
 
 [GNU General Public License v3 またはそれ以降](../../COPYING)（GPL-3.0-or-later）で配布します。Microsoft Edge WebView2 Loader とのリンク・頒布には、GPL 第7条に基づく [追加の許可](../../COPYING.EXCEPTION) を付けています。
 
-同梱する第三者の素材には、それぞれのライセンスが適用されます。yysheet の国の形は [Natural Earth](https://www.naturalearthdata.com/)（パブリック ドメイン）から作っています。
+同梱する第三者の素材には、それぞれのライセンスが適用されます。yysheet の国と都道府県・州の形は [Natural Earth](https://www.naturalearthdata.com/)（パブリック ドメイン）から作っています。
 
 | 素材 | ライセンス・参照先 |
 | --- | --- |

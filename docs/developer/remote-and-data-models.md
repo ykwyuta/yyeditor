@@ -39,6 +39,9 @@ CSV取り込み・固定長レイアウト・クエリ・数式・`.yys`保存�
 （拡張など）は、関連する部品ごと`Frag`で持ち、`Elem`で必要な属性だけを直して書き戻します。
 地図のグラフの国の形は[world.bin](../../crates/yy-sheet/src/chart/world.bin)で、Natural Earth（パブリックドメイン）から
 [generate.py](../../tools/world-map/generate.py)で作ります（元のファイルのURLとSHA-256もそこにあります）。
+都道府県・州は[states.bin](../../crates/yy-sheet/src/chart/states.bin)（約1.1MB）で、[states.py](../../tools/world-map/states.py)が、隣との境が
+ずれないように境を共有する線に分けてから点を減らして作ります。名前の目次だけを先に読み、多く合う国の形だけを広げます
+（[states](../../crates/yy-sheet/src/chart/states.rs)）。
 図の中身の編集は、SmartArtが[smart](../../crates/yy-sheet/src/shape/smart.rs)（項目の構成を変えたら描画済みの部品を外し、Excelに並べ直させる）、
 手書きが[ink](../../crates/yy-sheet/src/shape/ink.rs)（InkMLと、代わりの図形）、フォームの部品が[ctlmake](../../crates/yy-sheet/src/ctlmake.rs)、
 埋め込みが[ole](../../crates/yy-sheet/src/ole.rs)と[cfb](../../crates/yy-sheet/src/cfb.rs)（複合ファイル）です。部品の番号は、図形の`cNvPr`とVMLの番号を

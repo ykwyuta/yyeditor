@@ -9,6 +9,7 @@ mod ex;
 pub(crate) mod geo;
 pub mod layout;
 mod plus;
+mod states;
 mod trend;
 
 use std::sync::Arc;
@@ -924,7 +925,7 @@ pub fn from_selection(
         }
     }
     if kind == ChartKind::Map && series[0].cats.is_none() {
-        return Err("地図には、国の名前の列と、その右に数値の列が要ります".into());
+        return Err("地図には、国や都道府県・州の名前の列と、その右に数値の列が要ります".into());
     }
     let keyed = matches!(kind, ChartKind::Waterfall | ChartKind::Map);
     let legend = if series.len() > 1 || kind.is_round() || keyed {

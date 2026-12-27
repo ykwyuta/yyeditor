@@ -168,7 +168,7 @@ yyfilemanager stores jobs, indexes, and operation records in `filemanager/` unde
 
 Distributed under the [GNU General Public License v3 or later](../../COPYING) (GPL-3.0-or-later), with an [additional permission](../../COPYING.EXCEPTION) under GPL section 7 for linking and distributing the Microsoft Edge WebView2 Loader.
 
-Bundled third-party materials retain their own licenses. The country outlines in yysheet are made with [Natural Earth](https://www.naturalearthdata.com/) (public domain).
+Bundled third-party materials retain their own licenses. The country and state outlines in yysheet are made with [Natural Earth](https://www.naturalearthdata.com/) (public domain).
 
 | Material | License / reference |
 | --- | --- |
