@@ -3,12 +3,120 @@
 //! 書式を付ける（または、付いている）ときだけ、入力の欄をリッチエディットに替える。確定するときに、
 //! 文字ごとの書式を読み取ってセルに入れる。
 
+use std::collections::HashMap;
+
 use windows::Win32::System::LibraryLoader::LoadLibraryW;
 use windows::Win32::UI::Controls::RichEdit::*;
 use yy_sheet::rich::Rich;
+use yy_sheet::ruby::{Align, Kind, Ruby};
 use yy_sheet::style::{Script, Style, Underline};
 
 use super::*;
+
+/// ふりがなの表示・配置・字の種類
+pub(super) const ID_RUBY: u16 = 880;
+pub(super) const RUBY_LAST: u16 = ID_RUBY + 7;
+pub(super) const RUBY: [(u16, &str); 10] = [
+    (ID_RUBY, "ふりがなの表示(&S)"),
+    (0, ""),
+    (ID_RUBY + 1, "左揃え(&L)"),
+    (ID_RUBY + 2, "中央揃え(&C)"),
+    (ID_RUBY + 3, "均等割り付け(&D)"),
+    (ID_RUBY + 4, "続けて並べる(&N)"),
+    (0, ""),
+    (ID_RUBY + 5, "ひらがな(&H)"),
+    (ID_RUBY + 6, "全角カタカナ(&K)"),
+    (ID_RUBY + 7, "半角カタカナ(&F)"),
+];
+
+/// ふりがなのメニュー。
+pub(super) fn ruby_command(id: u16) -> bool {
+    if !(ID_RUBY..=RUBY_LAST).contains(&id) {
+        return false;
+    }
+    with(|a| {
+        a.end_edit(true);
+        let rects = match super::format::selection_rects(a) {
+            Ok(r) => r,
+            Err(e) => {
+                info_box(a.frame, &e);
+                return;
+            }
+        };
+        let s = a.sheet();
+        let inside = |r: u64, c: u32| {
+            (rects.iter())
+                .any(|a| (a.top..=a.bottom).contains(&r) && (a.left..=a.right).contains(&c))
+        };
+        let list: Vec<_> = (s.rubies.iter())
+            .filter(|((r, c), _)| inside(*r, *c))
+            .map(|(at, x)| (*at, x.clone()))
+            .collect();
+        if list.is_empty() {
+            set_status("選んだセルには、ふりがながありません");
+            return;
+        }
+        let show = !list.iter().all(|(_, x)| x.look.show);
+        let change = |x: &Ruby| {
+            let mut x = x.clone();
+            match id - ID_RUBY {
+                0 => x.look.show = show,
+                1 => x.look.align = Align::Left,
+                2 => x.look.align = Align::Center,
+                3 => x.look.align = Align::Spread,
+                4 => x.look.align = Align::Free,
+                5 => x.kind = Kind::Hiragana,
+                6 => x.kind = Kind::Katakana,
+                _ => x.kind = Kind::Half,
+            }
+            Arc::new(x)
+        };
+        // 同じふりがなは、直した後も 1 つにする
+        let mut made: HashMap<*const Ruby, Arc<Ruby>> = HashMap::new();
+        let sheet = a.sheet;
+        let _ = a.doc.edit(|b, _| {
+            let all = Arc::make_mut(&mut b.sheets[sheet].rubies);
+            for (at, x) in &list {
+                let new = made.entry(Arc::as_ptr(x)).or_insert_with(|| change(x));
+                all.insert(*at, new.clone());
+            }
+            Ok(())
+        });
+        if id == ID_RUBY && show {
+            // 高さを決めていない行は、ふりがなの分だけ高くする
+            let s = a.sheet();
+            let rows = a.selected_rows().into_iter().filter(|r| {
+                let at = s.source_row(*r);
+                !s.row_heights.contains_key(&at) && !s.row_hidden(at)
+            });
+            let rows: Vec<u64> = rows.collect();
+            if rows.len() <= 1000 {
+                a.set_row_lines(&rows, |a, r| a.fit_lines(r));
+            }
+        }
+        a.after_edit();
+    });
+    true
+}
+
+impl App {
+    /// メニューの印（今のセルのふりがな）。
+    pub(super) fn ruby_marks(&self) -> [(u16, bool); 8] {
+        let s = self.sheet();
+        let x = s.rubies.get(&(s.source_row(self.cur.0), self.cur.1));
+        let on = |i: u16, f: fn(&Ruby) -> bool| (ID_RUBY + i, x.is_some_and(|x| f(x)));
+        [
+            on(0, |x| x.look.show),
+            on(1, |x| x.look.align == Align::Left),
+            on(2, |x| x.look.align == Align::Center),
+            on(3, |x| x.look.align == Align::Spread),
+            on(4, |x| x.look.align == Align::Free),
+            on(5, |x| x.kind == Kind::Hiragana),
+            on(6, |x| x.kind == Kind::Katakana),
+            on(7, |x| x.kind == Kind::Half),
+        ]
+    }
+}
 
 type Runs = Vec<(u32, Option<Style>)>;
 

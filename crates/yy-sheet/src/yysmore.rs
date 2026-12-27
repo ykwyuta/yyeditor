@@ -351,14 +351,34 @@ pub(crate) struct Ext15 {
     apps: Vec<(u32, String)>,
     /// 色・テーマの色の番号・明るさ
     colors: Vec<(u32, u8, f64)>,
+    /// ふりがなの見え方と、それを使うセル（シート・行・列・番号）
+    ruby_looks: Vec<crate::ruby::Look>,
+    ruby_cells: Vec<(u32, u64, u32, u32)>,
 }
 
 /// 書く結果の数の上限。
 const RESULTS_MAX: usize = 1_000_000;
 
 pub(crate) fn ext15(book: &Workbook) -> Ext15 {
+    let mut ruby_looks = Vec::new();
+    let mut ruby_cells = Vec::new();
+    let mut index = HashMap::new();
+    for (i, s) in book.sheets.iter().enumerate() {
+        for (&(r, c), x) in s.rubies.iter() {
+            if x.look == Default::default() {
+                continue;
+            }
+            let n = *index.entry(&x.look).or_insert_with(|| {
+                ruby_looks.push(x.look.clone());
+                ruby_looks.len() as u32 - 1
+            });
+            ruby_cells.push((i as u32, r, c, n));
+        }
+    }
     let all = book.sheets.iter().enumerate();
     Ext15 {
+        ruby_looks,
+        ruby_cells,
         iterate: book.iterate,
         tables: all
             .filter(|(_, s)| !s.extra.tables.is_empty())
@@ -404,6 +424,26 @@ pub(crate) fn put15(book: &mut Workbook, ext: Ext15) {
         if let Some(s) = book.sheets.get_mut(i as usize) {
             list.retain(crate::whatif::DataTable::sound);
             Arc::make_mut(&mut s.extra).tables = list;
+        }
+    }
+    // 同じふりがなは、書式を付けた後も 1 つにする
+    let mut same: HashMap<(usize, u32), Arc<crate::ruby::Ruby>> = HashMap::new();
+    let mut old = Vec::new();
+    for (i, r, c, n) in ext.ruby_cells {
+        let (Some(s), Some(look)) = (
+            book.sheets.get_mut(i as usize),
+            ext.ruby_looks.get(n as usize),
+        ) else {
+            continue;
+        };
+        if let Some(x) = Arc::make_mut(&mut s.rubies).get_mut(&(r, c)) {
+            let new = same.entry((Arc::as_ptr(x) as usize, n)).or_insert_with(|| {
+                old.push(x.clone());
+                let mut y = (**x).clone();
+                y.look = look.clone();
+                Arc::new(y)
+            });
+            *x = new.clone();
         }
     }
     let colors = ext.colors.into_iter();

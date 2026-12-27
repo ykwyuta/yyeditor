@@ -111,6 +111,8 @@ pub struct Cell {
     pub diagonal: Option<Diagonal>,
     /// 文字ごとの書式（始まりの UTF-16 の位置）
     pub runs: Vec<(u32, Option<Style>)>,
+    /// ふりがな（出すときだけ）
+    pub ruby: Option<std::sync::Arc<yy_sheet::ruby::Ruby>>,
     /// 表示形式の `*` の位置（UTF-16）と、繰り返す文字
     pub stretch: Option<(usize, char)>,
     pub bar: Option<BarOut>,

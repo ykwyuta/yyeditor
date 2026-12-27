@@ -369,6 +369,8 @@ pub(crate) struct Xfs {
     pub(crate) colors: Colors,
     /// ブックに書かれた表示形式（番号 → 記号）
     pub(crate) codes: HashMap<u32, Arc<str>>,
+    /// フォント（ふりがなが番号で指す）
+    pub(crate) fonts: Vec<Style>,
 }
 
 /// 差分の書式と、テーブルの中の罫線（横・縦）。
@@ -888,6 +890,7 @@ pub(crate) fn read(b: &[u8], theme: &Theme, base: &BaseFont) -> io::Result<Xfs> 
         tables,
         colors,
         codes: formats,
+        fonts: fonts.into_iter().map(|f| f.0).collect(),
     })
 }
 
@@ -1333,6 +1336,20 @@ impl Writer {
                 });
             176 + i as u32
         })
+    }
+
+    /// ふりがなの文字のフォントの番号。
+    pub(crate) fn face(&mut self, f: &crate::ruby::Face) -> usize {
+        let mut s = Style {
+            color: f.color.or(Some(NO_COLOR)),
+            bold: Some(f.bold),
+            italic: Some(f.italic),
+            ..Style::default()
+        };
+        s.more.size = Some(f.size as f32 / 100.0);
+        s.more.font = (!f.name.is_empty()).then(|| f.name.clone());
+        let font = format!("<font>{}</font>", font_xml(&s, &self.base, true, "name"));
+        self.fonts.add(font)
     }
 
     /// 書式の番号。

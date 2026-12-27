@@ -24,7 +24,7 @@ use crate::geom::BaseFont;
 use crate::links::Link;
 use crate::qtable;
 use crate::rich::{MAX_RUNS, Rich};
-use crate::ruby::{Kind, Ruby};
+use crate::ruby::{Align, Face, Kind, Ruby};
 use crate::shape::Look;
 use crate::style::Style;
 use crate::tables::find_table;
@@ -143,11 +143,17 @@ impl Strings {
         self.rubies.get(&i)
     }
 
-    fn push(&mut self, s: &str, runs: Runs, ruby: Option<RubyXml>) -> io::Result<()> {
+    fn push(
+        &mut self,
+        s: &str,
+        runs: Runs,
+        ruby: Option<RubyXml>,
+        fonts: &[Style],
+    ) -> io::Result<()> {
         let s = &*decode_x(s);
         self.text.push_str(s);
         if self.ruby_bytes < MAX_RUBY
-            && let Some(r) = ruby.and_then(|r| r.finish(s))
+            && let Some(r) = ruby.and_then(|r| r.finish(s, fonts))
         {
             self.ruby_bytes += s.len() + r.runs.iter().map(|r| 32 + r.2.len()).sum::<usize>();
             self.rubies.insert(self.ends.len(), Arc::new(r));
@@ -171,14 +177,25 @@ impl Strings {
 pub(super) struct RubyXml {
     runs: Vec<(u32, u32, String)>,
     kind: Kind,
+    align: Align,
+    font: Option<usize>,
 }
 
 impl RubyXml {
-    pub(super) fn finish(mut self, text: &str) -> Option<Ruby> {
+    pub(super) fn finish(mut self, text: &str, fonts: &[Style]) -> Option<Ruby> {
         for r in &mut self.runs {
             r.2 = decode_x(&r.2).into_owned();
         }
-        Ruby::new(text, self.runs, self.kind)
+        let mut r = Ruby::new(text, self.runs, self.kind)?;
+        r.look.align = self.align;
+        r.look.face = self.font.and_then(|i| fonts.get(i)).map(|s| Face {
+            name: s.more.font.clone().unwrap_or_default(),
+            size: (s.more.size.unwrap_or(6.0).clamp(1.0, 409.0) * 100.0).round() as u32,
+            bold: s.bold == Some(true),
+            italic: s.italic == Some(true),
+            color: s.color.filter(|c| *c != crate::style::NO_COLOR),
+        });
+        Some(r)
     }
 }
 
@@ -224,6 +241,13 @@ pub(super) fn rich_text<R: io::Read>(
                             Some("noConversion") => Kind::Plain,
                             _ => Kind::Katakana,
                         };
+                        reads.align = match t.raw("alignment") {
+                            Some("noControl") => Align::Free,
+                            Some("center") => Align::Center,
+                            Some("distributed") => Align::Spread,
+                            _ => Align::Left,
+                        };
+                        reads.font = t.num("fontId");
                     }
                     "r" if ruby == 0 && runs.len() < MAX_RUNS => {
                         units += decode_x(&out[seen..]).encode_utf16().count() as u32;
@@ -296,7 +320,7 @@ impl Meter<'_> {
     }
 }
 
-fn strings(zip: &Zip, part: &str, colors: &Colors, m: &mut Meter<'_>) -> io::Result<Strings> {
+fn strings(zip: &Zip, part: &str, xfs: &styles::Xfs, m: &mut Meter<'_>) -> io::Result<Strings> {
     let mut out = Strings::default();
     let Some(r) = zip.stream(part)? else {
         return Ok(out);
@@ -306,8 +330,8 @@ fn strings(zip: &Zip, part: &str, colors: &Colors, m: &mut Meter<'_>) -> io::Res
     loop {
         match x.next()? {
             Event::Start(t) if t.name == "si" => {
-                let (runs, ruby) = rich_text(&mut x, &mut buf, colors)?;
-                out.push(&buf, runs, ruby)?;
+                let (runs, ruby) = rich_text(&mut x, &mut buf, &xfs.colors)?;
+                out.push(&buf, runs, ruby, &xfs.fonts)?;
                 if out.ends.len() % 4096 == 0 {
                     m.at(x.inner().consumed())?;
                 }
@@ -494,7 +518,7 @@ pub fn open_with(
     };
     meter.at(0)?;
     let strings = match &strings_part {
-        Some(p) => strings(&zip, p, &xfs.colors, &mut meter)?,
+        Some(p) => strings(&zip, p, &xfs, &mut meter)?,
         None => Strings::default(),
     };
     // ほかのブックの値（式の中の番号は、ブックに書かれた順）

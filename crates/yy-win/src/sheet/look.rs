@@ -478,6 +478,14 @@ impl App {
         {
             cell.runs = rich.runs.clone();
         }
+        if let Value::Text(t) = &v
+            && let Some(ruby) = s.rubies.get(&(s.source_row(row), col))
+            && ruby.look.show
+            && ruby.text == *t
+            && *cell.text == **t
+        {
+            cell.ruby = Some(ruby.clone());
+        }
         cell
     }
 
@@ -772,6 +780,10 @@ impl App {
                 })
                 .map(|(r, _)| *r)
                 .collect();
+            let ruby = s.rubies.iter().filter(|(_, x)| x.look.show);
+            let ruby = ruby.map(|(&(r, _), _)| r).take(FIT_CELLS);
+            rows.extend(ruby.filter(|r| !s.row_heights.contains_key(r) && !s.row_hidden(*r)));
+            rows.sort_unstable();
             rows.dedup();
             let fit: Vec<(u64, f32)> = rows
                 .into_iter()

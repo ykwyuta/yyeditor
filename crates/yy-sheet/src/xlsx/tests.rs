@@ -202,13 +202,13 @@ fn keeps_furigana() {
         "<row r=\"1\"><c r=\"A1\" t=\"s\"><v>0</v></c><c r=\"B1\"><f>PHONETIC(A1)</f><v>0</v></c></row>\
          <row r=\"2\"><c r=\"A2\" t=\"s\"><v>1</v></c><c r=\"B2\"><f>PHONETIC(A2)</f><v>0</v></c></row>\
          <row r=\"3\"><c r=\"A3\" t=\"s\"><v>2</v></c><c r=\"B3\"><f>PHONETIC(A3)</f><v>0</v></c></row>\
-         <row r=\"4\"><c r=\"A4\" t=\"inlineStr\"><is><t>漢x</t><rPh sb=\"0\" eb=\"1\"><t>カン</t></rPh></is></c><c r=\"B4\"><f>PHONETIC(A4)</f><v>0</v></c></row>\
+         <row r=\"4\"><c r=\"A4\" ph=\"1\" t=\"inlineStr\"><is><t>漢x</t><rPh sb=\"0\" eb=\"1\"><t>カン</t></rPh></is></c><c r=\"B4\"><f>PHONETIC(A4)</f><v>0</v></c></row>\
          <row r=\"5\"><c r=\"A5\" t=\"s\"><v>3</v></c><c r=\"B5\"><f>PHONETIC(A5)</f><v>0</v></c></row>",
     );
     b.strings(
         "<si><t>東</t><rPh sb=\"0\" eb=\"1\"><t>ヒガシ</t></rPh><phoneticPr fontId=\"1\"/></si>\
          <si><t>東</t></si>\
-         <si><t>東</t><rPh sb=\"0\" eb=\"1\"><t>あずま&amp;</t></rPh><phoneticPr fontId=\"1\" type=\"Hiragana\"/></si>\
+         <si><t>東</t><rPh sb=\"0\" eb=\"1\"><t>あずま&amp;</t></rPh><phoneticPr fontId=\"1\" type=\"Hiragana\" alignment=\"center\"/></si>\
          <si><t>壊</t><rPh sb=\"5\" eb=\"4294967295\"><t>ア</t></rPh><rPh><t/></rPh></si>",
     );
     let (ctx, l) = b.open();
@@ -222,9 +222,17 @@ fn keeps_furigana() {
         book
     };
     let book = check(l.book);
-    assert_eq!(book.sheets[0].rubies.len(), 3);
+    // 出す・出さないはセルごと、置き方は文字列ごと
+    let looks = |b: &Workbook| {
+        let look = |x: &Arc<crate::ruby::Ruby>| (x.look.show, x.look.align);
+        b.sheets[0].rubies.values().map(look).collect::<Vec<_>>()
+    };
+    use crate::ruby::Align::{Center, Left};
+    let want = [(false, Left), (false, Center), (true, Left)];
+    assert_eq!(looks(&book), want);
     let (l, lost) = round(&ctx, &book);
     assert!(lost.is_empty(), "{lost:?}");
+    assert_eq!(looks(&l.book), want);
     check(l.book);
 }
 

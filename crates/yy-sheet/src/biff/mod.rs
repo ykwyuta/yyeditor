@@ -17,6 +17,24 @@ use std::fmt::Write as _;
 
 use crate::xlsx::xml::esc;
 
+/// ふりがなの設定（フォントの番号と、字の種類・配置）。
+fn phonetic(font: u32, flags: u16) -> String {
+    let kind = pick(
+        &[
+            "halfwidthKatakana",
+            "fullwidthKatakana",
+            "Hiragana",
+            "noConversion",
+        ],
+        (flags & 3).into(),
+    );
+    let align = pick(
+        &["noControl", "left", "center", "distributed"],
+        (flags >> 2 & 3).into(),
+    );
+    format!("<phoneticPr fontId=\"{font}\" type=\"{kind}\" alignment=\"{align}\"/>")
+}
+
 /// 端を確かめながら読む。
 #[derive(Clone, Copy)]
 struct Rd<'a>(&'a [u8]);

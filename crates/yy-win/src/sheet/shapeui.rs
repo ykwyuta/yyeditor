@@ -1013,6 +1013,9 @@ pub(super) fn command(id: u16) -> bool {
     if super::picui::command(id) {
         return true;
     }
+    if super::richui::ruby_command(id) {
+        return true;
+    }
     if super::inkui::command(id) || super::contentui::command(id) || super::whatifui::command(id) {
         return true;
     }

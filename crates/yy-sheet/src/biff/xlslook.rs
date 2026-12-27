@@ -16,16 +16,23 @@ type Ext<'a> = (u16, Rd<'a>);
 struct List {
     all: String,
     at: HashMap<String, usize>,
+    count: usize,
 }
 
 impl List {
     fn add(&mut self, x: String) -> usize {
-        let n = self.at.len();
-        if let Some(i) = self.at.get(&x) {
-            return *i;
+        match self.at.get(&x) {
+            Some(i) => *i,
+            None => self.push(x),
         }
+    }
+
+    /// 同じものがあっても足す（もとの番号のままにするため）。
+    fn push(&mut self, x: String) -> usize {
+        let n = self.count;
+        self.count += 1;
         self.all.push_str(&x);
-        self.at.insert(x, n);
+        self.at.entry(x).or_insert(n);
         n
     }
 }
@@ -385,6 +392,10 @@ impl Look {
         // 決まった番号のもの
         fills.add("<fill><patternFill patternType=\"none\"/></fill>".into());
         fills.add("<fill><patternFill patternType=\"gray125\"/></fill>".into());
+        // ふりがなは、ファイルの番号で指す
+        for f in &self.fonts {
+            fonts.push(format!("<font>{}</font>", f.xml("name")));
+        }
         let mut cells = String::new();
         let mut base = String::new();
         // 書式を足した古いアプリで保存されたときは、拡張の書式が合わない
@@ -398,9 +409,6 @@ impl Look {
                 base.clone_from(&one);
             }
             cells.push_str(&one);
-        }
-        for f in &self.fonts {
-            fonts.add(format!("<font>{}</font>", f.xml("name")));
         }
         let mut palette = self.palette;
         if !palette.is_empty() {

@@ -1689,13 +1689,25 @@ mod tests {
 
     #[test]
     fn keeps_furigana_and_moves_it_with_cells() {
-        use crate::ruby::{Kind, Ruby};
+        use crate::ruby::{Align, Face, Kind, Ruby};
         let ctx = Context::for_tests();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("r.yys");
         let mut b = Workbook::default();
         let ruby = |t: &str, read: &str| {
-            Arc::new(Ruby::new(t, vec![(0, 1, read.into())], Kind::Katakana).unwrap())
+            let mut x = Ruby::new(t, vec![(0, 1, read.into())], Kind::Katakana).unwrap();
+            if read == "アズマ" {
+                x.look.show = true;
+                x.look.align = Align::Spread;
+                x.look.face = Some(Face {
+                    name: "游明朝".into(),
+                    size: 750,
+                    bold: true,
+                    italic: false,
+                    color: Some(0xFF),
+                });
+            }
+            Arc::new(x)
         };
         let s = &mut b.sheets[0];
         for (r, read) in [(1, "ひがし"), (3, "アズマ")] {
@@ -1709,6 +1721,7 @@ mod tests {
         let mut doc = Document::with_book(ctx.clone(), b);
         save(&mut doc, &path, &mut |_, _| true).unwrap();
         let mut d = open(ctx.clone(), &path).unwrap();
+        assert_eq!(d.book.sheets[0].rubies, doc.book.sheets[0].rubies);
         d.edit(|b, ctx| b.edit_rows_cols(ctx, 0, yy_formula::Edit::InsertRows(2, 5)))
             .unwrap();
         d.edit(|b, ctx| b.edit_rows_cols(ctx, 0, yy_formula::Edit::InsertCols(0, 1)))

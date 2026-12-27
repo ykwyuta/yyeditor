@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 
 use super::ptg::{Codes, TableNames, points_to};
 use super::{
-    Align, Check, Font, LINES, MAIN, PATTERNS, RELS, Rd, area, cell, error, pick, rich, rk, sound,
-    text,
+    Align, Check, Font, LINES, MAIN, PATTERNS, RELS, Rd, area, cell, error, phonetic, pick, rich,
+    rk, sound, text,
 };
 use crate::xlsx::read::rels;
 use crate::xlsx::xml::{Num, esc};
@@ -412,8 +412,12 @@ fn string_item(r: &mut Rd<'_>, fonts: &[Font]) -> Option<String> {
         let n = r.u32()?.min(65_536);
         let mut list = Vec::new();
         for _ in 0..n {
-            // 読みの始め・もとの字の始めと数・フォント
-            list.push([r.u16()?, r.u16()?, r.u16()?, r.u16()?]);
+            // 読みの始め・もとの字の始めと数
+            list.push([r.u16()?, r.u16()?, r.u16()?]);
+        }
+        if list.is_empty() {
+            // 範囲がなければ、文字列の全体に振る
+            list.push([0, 0, s.encode_utf16().count() as u16]);
         }
         for (i, p) in list.iter().enumerate() {
             let end = list.get(i + 1).map_or(read.len(), |q| q[0].into());
@@ -426,6 +430,7 @@ fn string_item(r: &mut Rd<'_>, fonts: &[Font]) -> Option<String> {
                 text(&String::from_utf16_lossy(part))
             );
         }
+        o.push_str(&phonetic(r.u16()?.into(), r.u16()?));
     }
     Some(o)
 }
@@ -1305,7 +1310,13 @@ impl Sheet {
         let short = (12..=18).contains(&id);
         let col = if short { self.col } else { r.u32()? };
         self.col = col.saturating_add(1);
-        let style = r.u32()? & 0xFF_FFFF;
+        let style = r.u32()?;
+        let show = if style >> 24 & 1 != 0 {
+            " ph=\"1\""
+        } else {
+            ""
+        };
+        let style = style & 0xFF_FFFF;
         let id = if short { id - 11 } else { id };
         let (t, v) = match id {
             1 => ("n", String::new()),
@@ -1319,14 +1330,14 @@ impl Sheet {
                 let s = string_item(r, &book.fonts)?;
                 let _ = write!(
                     o,
-                    "<c r=\"{}\" s=\"{style}\" t=\"inlineStr\"><is>{s}</is></c>",
+                    "<c r=\"{}\" s=\"{style}\"{show} t=\"inlineStr\"><is>{s}</is></c>",
                     cell(row, col)
                 );
                 return Some(());
             }
             _ => return None,
         };
-        let head = format!("<c r=\"{}\" s=\"{style}\" t=\"{t}\">", cell(row, col));
+        let head = format!("<c r=\"{}\" s=\"{style}\"{show} t=\"{t}\">", cell(row, col));
         let value = if id == 1 {
             String::new()
         } else {

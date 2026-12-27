@@ -9,7 +9,7 @@ use std::io::{self, Read};
 use std::sync::{Arc, Mutex};
 
 use super::ptg::{Codes, points_to};
-use super::{Font, MAIN, RELS, Rd, area, cell, error, pick, rich, rk, sound, text};
+use super::{Font, MAIN, RELS, Rd, area, cell, error, phonetic, pick, rich, rk, sound, text};
 use super::{xlsdraw, xlslook, xlsset};
 use crate::cfb;
 use crate::xlsx::xml::{Num, esc};
@@ -115,19 +115,18 @@ impl<'a> Split<'a> {
         rich(&s, &list, fonts, &mut o);
         if ext > 0 {
             let b = self.take(ext as usize)?;
-            let _ = reading(&b, &mut o);
+            let _ = reading(&b, s.encode_utf16().count(), &mut o);
         }
         Some(o)
     }
 }
 
-/// ふりがな。
-fn reading(b: &[u8], o: &mut String) -> Option<()> {
+/// 長さ `whole` の文字列のふりがな。
+fn reading(b: &[u8], whole: usize, o: &mut String) -> Option<()> {
     let mut r = Rd(b);
     r.take(4)?;
     let mut p = String::new();
-    // フォントと、字の種類・配置
-    r.take(4)?;
+    let look = phonetic(font_at(r.u16()?).into(), r.u16()?);
     let n = r.u16()?;
     r.take(2)?;
     let len = r.u16()?;
@@ -135,6 +134,10 @@ fn reading(b: &[u8], o: &mut String) -> Option<()> {
     let mut runs = Vec::new();
     for _ in 0..n {
         runs.push([r.u16()?, r.u16()?, r.u16()?]);
+    }
+    if runs.is_empty() {
+        // 範囲がなければ、文字列の全体に振る
+        runs.push([0, 0, whole as u16]);
     }
     for (i, x) in runs.iter().enumerate() {
         let end = runs.get(i + 1).map_or(t.len(), |q| q[0].into());
@@ -147,6 +150,7 @@ fn reading(b: &[u8], o: &mut String) -> Option<()> {
             text(&String::from_utf16_lossy(part))
         );
     }
+    p.push_str(&look);
     o.push_str(&p);
     Some(())
 }
@@ -851,6 +855,7 @@ pub(crate) fn convert(f: &cfb::File) -> io::Result<(Zip, Losses)> {
                 row: None,
                 col: None,
                 shared: HashMap::new(),
+                shown: Default::default(),
                 stage: 0,
             }))
         };
@@ -940,6 +945,8 @@ pub(super) struct Plan {
     pub cells: Vec<(u32, u32)>,
     /// 既定の行の高さ
     pub height: u16,
+    /// ふりがなを出す範囲
+    pub shown: Vec<[u32; 4]>,
 }
 
 struct Stream {
@@ -953,6 +960,8 @@ struct Stream {
     /// 書いた最後の列
     col: Option<u32>,
     shared: HashMap<(u32, u32), u32>,
+    /// ふりがなを出す列（行ごとに調べ直す）
+    shown: (Option<u32>, Vec<(u32, u32)>),
     /// 0 セル・1 終わりの前・2 終わり
     stage: u8,
 }
@@ -1144,10 +1153,20 @@ impl Stream {
             return;
         }
         self.col = Some(col);
+        if self.shown.0 != Some(row) {
+            let on = |a: &&[u32; 4]| (a[0]..=a[1]).contains(&row);
+            let cols = self.plan.shown.iter().filter(on).map(|a| (a[2], a[3]));
+            self.shown = (Some(row), cols.collect());
+        }
         let _ = write!(
             self.out,
-            "<c r=\"{}\" s=\"{s}\" t=\"{t}\">{inner}</c>",
-            cell(row, col)
+            "<c r=\"{}\" s=\"{s}\"{} t=\"{t}\">{inner}</c>",
+            cell(row, col),
+            if self.shown.1.iter().any(|a| (a.0..=a.1).contains(&col)) {
+                " ph=\"1\""
+            } else {
+                ""
+            }
         );
     }
 

@@ -174,6 +174,12 @@ impl<'a> Settings<'a> {
         let mut plan = Plan::default();
         let mut depth = 0;
         while let Some((id, d, next)) = record(b, at) {
+            if id == 0xEF && depth == 0 {
+                // ふりがなを出す範囲
+                let mut r = Rd(d.get(4..).unwrap_or_default());
+                plan.shown = refs(&mut r).unwrap_or_default();
+                plan.shown.truncate(8192);
+            }
             let here = at;
             at = next;
             if id == 0x809 {

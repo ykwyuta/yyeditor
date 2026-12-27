@@ -23,7 +23,7 @@ use crate::extra::State;
 use crate::formula::{Formula, find_name};
 use crate::geom::{Base, BaseFont};
 use crate::rich::{Rich, Riches};
-use crate::ruby::{Kind, Rubies, Ruby};
+use crate::ruby::{Align, Kind, Rubies, Ruby};
 use crate::style::{Layer, Style};
 use crate::tables::{TableDef, find_table};
 use crate::{CellError, Context, Sheet, Value, Workbook};
@@ -169,9 +169,9 @@ impl Strings {
         Some(i)
     }
 
-    fn id(&mut self, s: &Arc<str>, ruby: Option<&Arc<Ruby>>) -> Option<u32> {
+    fn id(&mut self, s: &Arc<str>, ruby: Option<(&Arc<Ruby>, usize)>) -> Option<u32> {
         let found = match ruby {
-            Some(r) => self.rubies.get(r),
+            Some((r, _)) => self.rubies.get(r),
             None => self.index.get(s),
         };
         if let Some(i) = found {
@@ -183,13 +183,13 @@ impl Strings {
         }
         let i = self.len() as u32;
         match ruby {
-            Some(r) => self.rubies.insert(r.clone(), i),
+            Some((r, _)) => self.rubies.insert(r.clone(), i),
             None => self.index.insert(s.clone(), i),
         };
         self.xml.push_str("<si>");
         text_element(s, &mut self.xml);
-        if let Some(r) = ruby {
-            ruby_element(r, &mut self.xml);
+        if let Some((r, f)) = ruby {
+            ruby_element(r, f, &mut self.xml);
         }
         self.xml.push_str("</si>");
         self.used += 1;
@@ -241,8 +241,8 @@ pub(super) fn rich_element(r: &Rich, cell: &Style, base: &BaseFont) -> String {
     o
 }
 
-/// `<rPh>`・`<phoneticPr>`。
-fn ruby_element(r: &Ruby, o: &mut String) {
+/// `<rPh>`・`<phoneticPr>`（`font` はフォントの番号）。
+fn ruby_element(r: &Ruby, font: usize, o: &mut String) {
     for (a, b, read) in &r.runs {
         let _ = write!(o, "<rPh sb=\"{a}\" eb=\"{b}\">");
         text_element(read, o);
@@ -254,7 +254,13 @@ fn ruby_element(r: &Ruby, o: &mut String) {
         Kind::Hiragana => " type=\"Hiragana\"",
         Kind::Plain => " type=\"noConversion\"",
     };
-    let _ = write!(o, "<phoneticPr fontId=\"0\"{kind}/>");
+    let align = match r.look.align {
+        Align::Left => "",
+        Align::Free => " alignment=\"noControl\"",
+        Align::Center => " alignment=\"center\"",
+        Align::Spread => " alignment=\"distributed\"",
+    };
+    let _ = write!(o, "<phoneticPr fontId=\"{font}\"{kind}{align}/>");
 }
 
 /// `<t>`。端の空白・改行が消えないようにする。
@@ -1919,11 +1925,18 @@ impl Saver<'_> {
                     return;
                 }
                 let ruby = self.rubies.get(&(r, c.col)).filter(|x| x.text == t);
+                let ruby = ruby.map(|x| {
+                    let font = x.look.face.as_ref().map_or(0, |f| self.styles.face(f));
+                    (x, font)
+                });
+                if ruby.is_some_and(|x| x.0.look.show) {
+                    o.push_str(" ph=\"1\"");
+                }
                 if let Some(x) = self.rich.get(&(r, c.col)).filter(|x| x.text == t) {
                     let cell = self.book.sheets[self.sheet].styles.at(r, c.col);
                     let mut body = rich_element(x, &cell, &self.font);
-                    if let Some(r) = ruby {
-                        ruby_element(r, &mut body);
+                    if let Some((r, f)) = ruby {
+                        ruby_element(r, f, &mut body);
                     }
                     if let Some(i) = self.strings.styled(body) {
                         let _ = write!(o, " t=\"s\"><v>{i}</v></c>");
@@ -1935,8 +1948,8 @@ impl Saver<'_> {
                 } else {
                     o.push_str(" t=\"inlineStr\"><is>");
                     text_element(&t, o);
-                    if let Some(r) = ruby {
-                        ruby_element(r, o);
+                    if let Some((r, f)) = ruby {
+                        ruby_element(r, f, o);
                     }
                     o.push_str("</is></c>");
                 }

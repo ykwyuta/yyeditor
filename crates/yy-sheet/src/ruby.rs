@@ -26,6 +26,41 @@ pub enum Kind {
     Plain,
 }
 
+/// ふりがなの置き方。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Align {
+    /// 語ごとに左に揃える
+    #[default]
+    Left,
+    /// 語に合わせず、続けて左から並べる
+    Free,
+    Center,
+    /// 語の幅に広げる
+    Spread,
+}
+
+/// ふりがなの文字。
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Face {
+    /// 名前（空ならブックの標準）
+    pub name: Arc<str>,
+    /// 大きさ（1/100 ポイント）
+    pub size: u32,
+    pub bold: bool,
+    pub italic: bool,
+    pub color: Option<u32>,
+}
+
+/// ふりがなの見え方。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Look {
+    /// セルに出す
+    pub show: bool,
+    pub align: Align,
+    /// 文字（なければ 6 ポイント）
+    pub face: Option<Face>,
+}
+
 /// 1 つの文字列のふりがな。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Ruby {
@@ -33,6 +68,9 @@ pub struct Ruby {
     /// 振る範囲（始めと終わりの次。UTF-16 の数）と読み。重ならず、順に並ぶ
     pub runs: Vec<(u32, u32, String)>,
     pub kind: Kind,
+    /// 見え方（`.yys` では別の記録に置く）
+    #[serde(skip)]
+    pub look: Look,
 }
 
 impl Ruby {
@@ -60,7 +98,18 @@ impl Ruby {
             text: text.into(),
             runs,
             kind,
+            look: Look::default(),
         })
+    }
+
+    /// 決めた種類の字にする。
+    pub fn convert(&self, s: &str) -> String {
+        match self.kind {
+            Kind::Katakana => yy_formula::kana(s, yy_formula::Kana::Katakana),
+            Kind::Half => yy_formula::kana(s, yy_formula::Kana::Half),
+            Kind::Hiragana => yy_formula::kana(s, yy_formula::Kana::Hiragana),
+            Kind::Plain => s.to_owned(),
+        }
     }
 
     /// 読み（ふりがなのない字はそのまま）。
@@ -78,12 +127,7 @@ impl Ruby {
             }
             at += c.len_utf16() as u32;
         }
-        match self.kind {
-            Kind::Katakana => yy_formula::kana(&out, yy_formula::Kana::Katakana),
-            Kind::Half => yy_formula::kana(&out, yy_formula::Kana::Half),
-            Kind::Hiragana => yy_formula::kana(&out, yy_formula::Kana::Hiragana),
-            Kind::Plain => out,
-        }
+        self.convert(&out)
     }
 }
 

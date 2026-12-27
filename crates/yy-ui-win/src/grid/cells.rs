@@ -6,6 +6,7 @@ use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::core::{HSTRING, Interface, Result, w};
 use windows_numerics::{Matrix3x2, Vector2};
+use yy_sheet::ruby::{Align, Ruby};
 use yy_sheet::style::{Gradient, HAlign, LineStyle, NO_COLOR, Pattern, Script, Underline, VAlign};
 
 use super::{BG, Cell, FG, GRID, GridPainter, PLAIN, Scene, TABLE_HEAD_BG, rect, rgb_f};
@@ -68,6 +69,9 @@ struct Laid {
     scripts: Vec<(DWRITE_TEXT_RANGE, f32)>,
     /// 下線（範囲・種類）
     lines: Vec<(DWRITE_TEXT_RANGE, Underline)>,
+    /// ふりがな（並べた文字と、`layout` の左上からの位置）と、その色
+    rubies: Vec<(IDWriteTextLayout, f32, f32)>,
+    ruby: Option<u32>,
     /// 会計用の下線の左端と右端（文字列はセルの幅いっぱい）
     wide: Option<(f32, f32)>,
     /// 1 ポイント
@@ -123,6 +127,25 @@ impl Shown {
 /// 均等割り付けで間を空けてよい文字か（漢字・かな・全角と空白）。
 fn loose(c: u16) -> bool {
     c == 0x20 || c == 0x3000 || (0x2E80..0xD800).contains(&c) || (0xF900..0xFFDC).contains(&c)
+}
+
+/// 字の範囲の、初めの行での場所（左・上・幅）。
+fn place(l: &IDWriteTextLayout, r: DWRITE_TEXT_RANGE) -> Option<(f32, f32, f32)> {
+    if r.length == 0 {
+        return None;
+    }
+    let mut at = [DWRITE_HIT_TEST_METRICS::default(); 16];
+    let mut n = 0;
+    unsafe {
+        l.HitTestTextRange(r.startPosition, r.length, 0.0, 0.0, Some(&mut at), &mut n)
+            .ok()?;
+    }
+    let all = at.get(..n as usize)?;
+    let top = all.first()?.top;
+    let line = all.iter().filter(|m| (m.top - top).abs() < 0.5);
+    let left = line.clone().map(|m| m.left).fold(f32::MAX, f32::min);
+    let right = line.map(|m| m.left + m.width).fold(f32::MIN, f32::max);
+    Some((left, top, right - left))
 }
 
 fn metrics(l: &IDWriteTextLayout) -> DWRITE_TEXT_METRICS {
@@ -446,12 +469,17 @@ impl GridPainter {
             }
             if let Some((up, down, _)) = self.line_box(s, c, &t.text, scale) {
                 // 大きさの混ざった複数の行は、行ごとの高さに任せる
+                let above = c
+                    .ruby
+                    .as_ref()
+                    .map_or(0.0, |r| self.ruby_height(s, r, scale));
                 let mixed = c.runs.iter().any(|r| {
                     r.1.as_ref()
                         .is_some_and(|s| s.more.size.is_some() || s.more.font.is_some())
                 });
                 if !mixed || metrics(&l).lineCount < 2 {
-                    l.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, up + down, up)?;
+                    let (all, base) = (above + up + down, above + up);
+                    l.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, all, base)?;
                 }
             }
             Ok(l)
@@ -742,9 +770,14 @@ impl GridPainter {
             colors: Vec::new(),
             scripts: Vec::new(),
             lines: Vec::new(),
+            rubies: Vec::new(),
+            ruby: (c.ruby.as_ref()).and_then(|r| r.look.face.as_ref()?.color),
             wide: (c.spill && turn.is_none()).then_some((x + 2.0 * k, x + w - 3.0 * k)),
             k,
         };
+        if let Some(r) = c.ruby.as_ref().filter(|_| s.excel && !stacked) {
+            out.rubies = self.rubies(s, r, &shown, &out.layout)?;
+        }
         if c.script != Script::Base {
             out.scripts.push((all, raise(c.script, em)));
         }
@@ -773,6 +806,80 @@ impl GridPainter {
             }
         }
         Ok(Some(out))
+    }
+
+    fn ruby_face(&self, s: &Scene, r: &Ruby) -> Result<(IDWriteTextFormat, f32)> {
+        let f = r.look.face.as_ref();
+        let pt = f.map_or(6.0, |f| f.size as f32 / 100.0);
+        let base = s.font.map_or("", |f| f.0);
+        let name = f.map(|f| &*f.name).filter(|n| !n.is_empty());
+        let (bold, italic) = f.map_or((false, false), |f| (f.bold, f.italic));
+        let format = self.cell_format(name.unwrap_or(base), pt, bold, italic)?;
+        Ok((format, pt))
+    }
+
+    /// ふりがなの行の高さ。
+    fn ruby_height(&self, s: &Scene, r: &Ruby, scale: f32) -> f32 {
+        let name = r.look.face.as_ref().map(|f| &*f.name);
+        let name = name.filter(|n| !n.is_empty());
+        let pt = r.look.face.as_ref().map_or(6.0, |f| f.size as f32 / 100.0);
+        let em = self.snap(pt * self.point() * scale);
+        let face = self.face(name.unwrap_or(s.font.map_or("", |f| f.0)));
+        face.map_or(em * 1.3, |f| {
+            (f.up.max(JAPANESE.up) + f.down.max(JAPANESE.down)) * em
+        })
+    }
+
+    /// ふりがなを、もとの字の上に並べる（字の並びの左上からの位置）。
+    fn rubies(
+        &self,
+        s: &Scene,
+        r: &Ruby,
+        shown: &Shown,
+        base: &IDWriteTextLayout,
+    ) -> Result<Vec<(IDWriteTextLayout, f32, f32)>> {
+        let (format, _) = self.ruby_face(s, r)?;
+        let high = self.ruby_height(s, r, 1.0);
+        let mut list: Vec<(u32, u32, String)> = (r.runs.iter().take(1000))
+            .map(|(a, b, t)| (*a, *b, r.convert(t)))
+            .collect();
+        if r.look.align == Align::Free {
+            // かなの部分も含めた、全体の読み
+            list = vec![(0, r.text.encode_utf16().count() as u32, r.reading())];
+        }
+        let mut out = Vec::new();
+        for (a, b, t) in list {
+            let at = shown.range(a, b);
+            let Some((x, y, w)) = place(base, at) else {
+                continue;
+            };
+            let t: Vec<u16> = t.encode_utf16().collect();
+            if t.is_empty() {
+                continue;
+            }
+            let l = unsafe { self.dwrite.CreateTextLayout(&t, &format, 1e5, 1e5)? };
+            unsafe { l.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)? };
+            let own = metrics(&l);
+            let room = w - own.width;
+            let dx = match r.look.align {
+                Align::Center => room / 2.0,
+                Align::Spread if room > 0.0 => {
+                    // 字の両側に、同じだけ空ける
+                    let gap = room / t.len() as f32;
+                    let one: IDWriteTextLayout1 = l.cast()?;
+                    let all = DWRITE_TEXT_RANGE {
+                        startPosition: 0,
+                        length: t.len() as u32,
+                    };
+                    unsafe { one.SetCharacterSpacing(gap / 2.0, gap / 2.0, 0.0, all)? };
+                    0.0
+                }
+                Align::Spread => room / 2.0,
+                _ => 0.0,
+            };
+            out.push((l, (x + dx).max(0.0), y + (high - own.height).min(0.0) / 2.0));
+        }
+        Ok(out)
     }
 
     fn width_of(&self, s: &Scene, c: &Cell, text: &str) -> Result<f32> {
@@ -840,6 +947,19 @@ impl GridPainter {
                 );
             }
             brush.SetColor(&rgb_f(l.color));
+            for (r, x, y) in &l.rubies {
+                let at = Vector2 {
+                    X: l.at.0 + x,
+                    Y: l.at.1 + y,
+                };
+                match l.ruby {
+                    Some(c) => {
+                        let own = rt.CreateSolidColorBrush(&rgb_f(unpack(c)), None)?;
+                        rt.DrawTextLayout(at, r, &own, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                    }
+                    None => rt.DrawTextLayout(at, r, brush, D2D1_DRAW_TEXT_OPTIONS_NONE),
+                }
+            }
             let at = |dy: f32| Vector2 {
                 X: l.at.0,
                 Y: l.at.1 + dy,

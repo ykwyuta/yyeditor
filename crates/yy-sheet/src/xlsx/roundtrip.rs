@@ -27,6 +27,7 @@ fn facets(b: &Workbook, all: bool) -> Vec<(String, String)> {
         put("入力規則", format!("{:#?}", x.checks));
         put("メモ", format!("{:#?}", x.notes));
         put("リンク", format!("{:#?}", x.links));
+        put("ふりがな", format!("{:#?}", s.rubies));
         put("オートフィルター", format!("{:#?}", x.filter));
         put("保護", format!("{:#?}{:#?}", x.protect, x.open_ranges));
         put("印刷", format!("{:#?}", x.print));

@@ -680,6 +680,8 @@ struct Cell {
     has_value: bool,
     formula: Option<FormulaXml>,
     ruby: Option<Arc<Ruby>>,
+    /// ふりがなを出す
+    show: bool,
     rich: Option<Arc<Rich>>,
 }
 
@@ -745,6 +747,8 @@ struct Reader<'a> {
     masters: HashMap<u32, (u64, u32, Expr)>,
     strings: &'a Strings,
     rubies: Rubies,
+    /// セルに出すふりがな（もとのものの場所 → もとのものと、出すもの）
+    shown: HashMap<usize, (Arc<Ruby>, Arc<Ruby>)>,
     rich: Riches,
     xfs: &'a Xfs,
     font: &'a BaseFont,
@@ -793,7 +797,17 @@ impl Reader<'_> {
                 }
                 _ => c.ruby,
             };
-            if let Some(r) = ruby {
+            if let Some(mut r) = ruby {
+                if c.show {
+                    // 同じ文字列の、出すものと出さないもの
+                    let key = Arc::as_ptr(&r) as usize;
+                    let shown = self.shown.entry(key).or_insert_with(|| {
+                        let mut x = (*r).clone();
+                        x.look.show = true;
+                        (r.clone(), Arc::new(x))
+                    });
+                    r = shown.1.clone();
+                }
                 self.rubies.insert((c.row, c.col), r);
             }
         }
@@ -1064,6 +1078,7 @@ pub(super) fn read(input: Input<'_>, r: EntryReader, meter: &mut Meter<'_>) -> i
         masters: HashMap::new(),
         strings,
         rubies: Rubies::new(),
+        shown: HashMap::new(),
         rich: Riches::new(),
         xfs,
         font,
@@ -1130,7 +1145,7 @@ pub(super) fn read(input: Input<'_>, r: EntryReader, meter: &mut Meter<'_>) -> i
             if let Some(c) = &mut cell {
                 let plain = decode_x(&text);
                 c.rich = Rich::new(&plain, runs).map(Arc::new);
-                let ruby = ruby.and_then(|r| r.finish(&plain));
+                let ruby = ruby.and_then(|r| r.finish(&plain, &xfs.fonts));
                 c.ruby = ruby.map(Arc::new);
                 std::mem::swap(&mut c.value, &mut text);
                 c.has_value = true;
@@ -1191,6 +1206,7 @@ pub(super) fn read(input: Input<'_>, r: EntryReader, meter: &mut Meter<'_>) -> i
                         row: pos.0,
                         col: pos.1,
                         style,
+                        show: t.flag("ph") == Some(true),
                         kind: match t.raw("t").unwrap_or("n") {
                             "s" => CellKind::Shared,
                             "str" => CellKind::Text,

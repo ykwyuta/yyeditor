@@ -992,7 +992,7 @@ impl App {
         let r = self.bar.state.format.clone();
         unsafe {
             let m = GetMenu(self.frame);
-            for (id, on) in marks {
+            for (id, on) in marks.into_iter().chain(self.ruby_marks()) {
                 let f = if on { MF_CHECKED } else { MF_UNCHECKED };
                 CheckMenuItem(m, u32::from(id), (MF_BYCOMMAND | f).0);
             }

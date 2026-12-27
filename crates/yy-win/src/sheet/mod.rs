@@ -684,6 +684,21 @@ fn create_menu() -> Result<HMENU> {
             &HSTRING::from("条件付き書式(&O)"),
         )?;
         sep(fmt);
+        let ruby = CreatePopupMenu()?;
+        for (id, t) in richui::RUBY {
+            if id == 0 {
+                sep(ruby);
+            } else {
+                add(ruby, id, t);
+            }
+        }
+        AppendMenuW(
+            fmt,
+            MF_POPUP,
+            ruby.0 as usize,
+            &HSTRING::from("ふりがな(&U)"),
+        )?;
+        sep(fmt);
         add(fmt, ID_ROW_HEIGHT, "行の高さ(&H)...");
         add(fmt, ID_ROW_AUTOFIT, "行の高さを自動調整(&A)");
         add(fmt, ID_ROW_HEIGHT_RESET, "行の高さを既定に戻す(&D)");
