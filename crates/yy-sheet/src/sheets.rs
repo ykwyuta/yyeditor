@@ -167,6 +167,7 @@ impl Workbook {
                 })
             });
         });
+        self.copy_slicers(i, i + 1);
         self.touch_all();
     }
 

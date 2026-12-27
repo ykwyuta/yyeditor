@@ -201,6 +201,28 @@ impl Elem {
         self.attrs = out;
     }
 
+    /// 接頭辞の付いた属性を除く（宣言のない別の部品に移すとき）。
+    pub(crate) fn unset_prefixed(&mut self) {
+        let names = self
+            .tag()
+            .attrs()
+            .map(|a| a.0)
+            .filter(|n| n.contains(':') && !n.starts_with("xmlns"));
+        for n in names.map(str::to_owned).collect::<Vec<_>>() {
+            self.unset(&n);
+        }
+    }
+
+    /// 要素の番号（`xr10:uid` など）を除く。
+    pub(crate) fn unset_uid(&mut self) {
+        let names = self.tag().attrs().map(|a| a.0);
+        let names: Vec<String> = names
+            .filter(|n| n.ends_with(":uid"))
+            .map(str::to_owned)
+            .collect();
+        names.iter().for_each(|n| self.unset(n));
+    }
+
     /// 属性を足す（` a="b"` の形。同じ名前がないこと）。
     pub(crate) fn add_attrs(&mut self, s: &str) {
         self.attrs.push_str(s);

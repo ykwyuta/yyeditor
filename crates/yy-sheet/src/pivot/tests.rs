@@ -379,6 +379,20 @@ fn makes_slicers() {
     let on: Vec<bool> = items.iter().map(|e| e.text == "南").collect();
     book.slicer_choose(&ctx, &s, &on, false).unwrap();
     assert!(book.sheets[0].row_hidden(1) && !book.sheets[0].row_hidden(6));
+    // シートを写すと、写しの中のものを絞り込むスライサーになる
+    let mut twice = book.clone();
+    for i in [1, 0] {
+        let old = get(&twice, i, 0);
+        twice.copy_sheet(i);
+        let new = get(&twice, i + 1, 0);
+        assert!(new.name != old.name && new.cache != old.cache);
+        assert_ne!(new.source, old.source);
+        let items = twice.slicer_items(&ctx, &new);
+        let on = vec![true; items.len()];
+        twice.slicer_choose(&ctx, &new, &on, false).unwrap();
+        assert_eq!(get(&twice, i, 0).source, old.source);
+        assert!(twice.slicer_items(&ctx, &old).iter().any(|e| !e.on));
+    }
     if let Ok(out) = std::env::var("YY_PIVOT_OUT") {
         let out = out.replace(".xlsx", "_s.xlsx");
         xlsx::save(&ctx, &book, 0, std::path::Path::new(&out), &mut |_, _| true).unwrap();

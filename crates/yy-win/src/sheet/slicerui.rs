@@ -409,6 +409,10 @@ fn insert(time: bool) {
             Ok(())
         });
         if ok {
+            // 続けて設定・移動できるよう、作ったものを選んでおく
+            let n = x.sheet().shapes.len();
+            x.charts.selected = (n - spots.len()..n).map(Pick::Shape).collect();
+            x.after_edit();
             set_status(
                 "クリックで選びます。Ctrl を押しながらで追加、右上のしるしで絞り込みを外します",
             );

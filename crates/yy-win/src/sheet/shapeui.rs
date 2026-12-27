@@ -104,7 +104,12 @@ impl App {
     pub(super) fn objects_edit(&mut self, what: &str, f: impl FnOnce(&mut yy_sheet::Sheet)) {
         let sheet = self.sheet;
         let r = self.doc.edit(|b, _| {
+            let before = b.sheets[sheet].shapes.len();
             f(&mut b.sheets[sheet]);
+            if b.sheets[sheet].shapes.len() > before {
+                // 写したスライサーに、自分の設定を付ける
+                b.tidy_slicers();
+            }
             Ok(())
         });
         if let Err(e) = r {
@@ -359,6 +364,17 @@ impl App {
                 Arc::make_mut(&mut s.shapes).append(&mut new);
             }
         });
+        let now = self.sheet().shapes.len();
+        if now < ns + shapes {
+            // もとのピボットテーブル・テーブルがない
+            self.charts.selected.clear();
+            self.after_edit();
+            info_box(
+                self.frame,
+                "スライサーは、もとのピボットテーブルやテーブルのあるブックの中でだけ写せます。",
+            );
+            return now > ns;
+        }
         true
     }
 
@@ -971,13 +987,13 @@ pub(super) fn command(id: u16) -> bool {
         return false;
     }
     match id {
-        ID_REMOVE | ID_DELETE => with(|a| a.chart_remove()),
+        ID_REMOVE | ID_DELETE => with(|a| a.chart_remove(false)),
         ID_COPY => with(|a| {
             a.objects_copy();
         }),
         ID_CUT => with(|a| {
             if a.objects_copy() {
-                a.chart_remove();
+                a.chart_remove(true);
             }
         }),
         ID_FILL_DOWN => with(|a| a.duplicate()),

@@ -1126,8 +1126,9 @@ impl App {
         self.after_edit();
     }
 
-    /// 選んでいる図を消す。
-    pub(super) fn chart_remove(&mut self) {
+    /// 選んでいる図を消す。`cut` は切り取り（貼り付けるときのため、スライサーの設定を残す。残ったものは
+    /// 保存するときに除く）。
+    pub(super) fn chart_remove(&mut self, cut: bool) {
         let mut picks = self.picked();
         if picks.is_empty() {
             return;
@@ -1144,7 +1145,9 @@ impl App {
                     Pick::Shape(i) => drop(Arc::make_mut(&mut s.shapes).remove(i)),
                 }
             }
-            b.tidy_slicers();
+            if !cut {
+                b.tidy_slicers();
+            }
             Ok(())
         });
         self.after_edit();
@@ -1319,7 +1322,7 @@ impl App {
             VK_UP => (0.0, -1.0),
             VK_DOWN => (0.0, 1.0),
             VK_DELETE | VK_BACK => {
-                self.chart_remove();
+                self.chart_remove(false);
                 return true;
             }
             VK_TAB => {

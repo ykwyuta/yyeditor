@@ -293,6 +293,22 @@ pub enum Hit {
     Span(f64, f64),
 }
 
+/// 図の中の、スライサーの名前を変える。
+fn rename(o: &mut Object, old: &str, new: &str, look: &Look) {
+    let text = |n: &str| format!("name=\"{}\"", esc(n));
+    o.xml = o.xml.replace(&text(old), &text(new)).into();
+    o.view = Arc::new(crate::shape::view(&o.xml, &o.links, look));
+    o.name = new.into();
+}
+
+/// `used` にない名前（元の名前に番号を足す）。
+fn fresh(base: &str, gap: &str, used: &[String]) -> String {
+    (1..)
+        .map(|k| format!("{base}{gap}{k}"))
+        .find(|n| !used.iter().any(|u| yy_formula::eq_text(u, n)))
+        .unwrap_or_default()
+}
+
 /// 図の中の、スライサーの名前。
 pub fn name_of(o: &Object) -> Option<String> {
     let tag = match o.sort() {
@@ -759,6 +775,85 @@ impl Workbook {
         }
     }
 
+    /// シート `from` を `to` に写したとき、スライサーも写す。`from` のテーブル・ピボットテーブルを
+    /// 絞り込むものは、写しのほうを絞り込む。
+    pub(crate) fn copy_slicers(&mut self, from: usize, to: usize) {
+        if !self.sheets[to].shapes.iter().any(|o| name_of(o).is_some()) {
+            return;
+        }
+        self.number_all();
+        let ids = |s: &crate::Sheet| -> Vec<u32> { s.tables.iter().map(|t| t.id).collect() };
+        let tables: Vec<(u32, u32)> = ids(&self.sheets[from])
+            .into_iter()
+            .zip(ids(&self.sheets[to]))
+            .collect();
+        let tabs = [from, to].map(|i| self.sheets[i].extra.id.to_string());
+        let mut names: Vec<String> = Vec::new();
+        for s in &self.sheets {
+            for (_, l) in Parts::read(&s.extra.exts).list {
+                names.extend(l.iter().flat_map(|(_, e)| &e.kids).map(|v| v.str("name")));
+            }
+        }
+        let mut caches = Parts::read(&self.exts);
+        // 写しをつなぐ、新しいキャッシュ（元の名前・新しい名前）
+        let mut made: Vec<(String, String)> = Vec::new();
+        let mut taken: Vec<String> = (caches.list.iter().flat_map(|(_, l)| l))
+            .map(|(_, e)| e.str("name"))
+            .collect();
+        for (_, list) in &mut caches.list {
+            let mut new = Vec::new();
+            for (l, e) in list.iter() {
+                let mut e = e.clone();
+                let own = if let Some(t) = find_mut(&mut e, "tableSlicerCache") {
+                    let id = t.str("tableId").parse().unwrap_or(0);
+                    let hit = tables.iter().find(|x| x.0 == id);
+                    hit.map(|x| t.set("tableId", &x.1.to_string())).is_some()
+                } else if let Some(p) = e.kids.iter_mut().find(|k| k.name == "pivotTables") {
+                    p.kids.retain(|k| k.str("tabId") == tabs[0]);
+                    p.kids.iter_mut().for_each(|k| k.set("tabId", &tabs[1]));
+                    !p.kids.is_empty()
+                } else {
+                    false
+                };
+                if !own {
+                    continue;
+                }
+                let old = e.str("name");
+                let name = fresh(&old, "", &taken);
+                e.set("name", &name);
+                e.unset_uid();
+                taken.push(name.clone());
+                made.push((old, name));
+                new.push((l.clone(), e));
+            }
+            list.extend(new);
+        }
+        let look = crate::shape::look(self);
+        let mut views = Parts::read(&self.sheets[from].extra.exts);
+        let shapes = Arc::make_mut(&mut self.sheets[to].shapes);
+        for (_, l) in &mut views.list {
+            for v in l.iter_mut().flat_map(|(_, e)| &mut e.kids) {
+                let old = v.str("name");
+                let name = fresh(&old, " ", &names);
+                for o in shapes.iter_mut() {
+                    if name_of(o).is_some_and(|n| n == old) {
+                        rename(o, &old, &name, &look);
+                    }
+                }
+                v.set("name", &name);
+                v.unset_uid();
+                if let Some((_, c)) = made.iter().find(|c| c.0 == v.str("cache")) {
+                    v.set("cache", c);
+                }
+                names.push(name);
+            }
+        }
+        // ほかの拡張は、写したときに外している
+        views.rest.clear();
+        Arc::make_mut(&mut self.sheets[to].extra).exts = views.write();
+        self.exts = Arc::new(caches.write());
+    }
+
     /// 図のないスライサー・もとのないスライサーを片付け、写しには別の名前を付ける。
     pub fn tidy_slicers(&mut self) {
         let shown = |s: &crate::Sheet| s.shapes.iter().any(|o| name_of(o).is_some());
@@ -831,7 +926,12 @@ impl Workbook {
                     l.find(|(k, v)| v.str("name") == n && (*k == Time) == time)
                         .cloned()
                 };
-                let Some((k, mut v)) = of(&views).or_else(|| of(&all)) else {
+                let moved = || {
+                    let mut x = of(&all)?;
+                    x.1.unset_prefixed();
+                    Some(x)
+                };
+                let Some((k, mut v)) = of(&views).or_else(moved) else {
                     return false;
                 };
                 if !live.contains(&v.str("cache")) {
@@ -842,15 +942,9 @@ impl Workbook {
                         .map(|k| format!("{n} {k}"))
                         .find(|x| !names.contains(x) && !all.iter().any(|a| a.1.str("name") == *x))
                         .unwrap_or_default();
-                    let (a, b) = (
-                        format!("name=\"{}\"", esc(&n)),
-                        format!("name=\"{}\"", esc(&new)),
-                    );
-                    o.xml = o.xml.replace(&a, &b).into();
-                    o.view = Arc::new(crate::shape::view(&o.xml, &o.links, &look));
-                    o.name = new.as_str().into();
+                    rename(o, &n, &new, &look);
                     v.set("name", &new);
-                    v.unset("uid");
+                    v.unset_uid();
                     names.push(new);
                 } else {
                     names.push(n);
