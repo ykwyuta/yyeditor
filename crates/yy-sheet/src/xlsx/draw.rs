@@ -14,7 +14,7 @@ use super::styles::{Theme, hex};
 use super::xml::{Elem, Event, Xml, attrs_of, esc, unescape};
 use crate::chart::{
     AxisRange, Bars, Chart, ChartKind, Legend, MAX_POINTS, MAX_SERIES, RawChart, Series,
-    SeriesName, Stacking, TextLook, points,
+    SeriesName, Split, Stacking, TextLook, points,
 };
 use crate::formula::{Formula, Kept, find_name};
 use crate::{Context, Value, Workbook};
@@ -290,6 +290,9 @@ pub(super) fn chart(b: &[u8], book: &Workbook, theme: &Theme) -> io::Result<Char
                             "scatterChart" => ChartKind::Scatter,
                             "bubbleChart" => ChartKind::Bubble,
                             "radarChart" => ChartKind::Radar,
+                            "stockChart" => ChartKind::Stock,
+                            "surfaceChart" | "surface3DChart" => ChartKind::Surface,
+                            "ofPieChart" => ChartKind::OfPie,
                             _ => {
                                 other = true;
                                 ChartKind::Other
@@ -407,7 +410,10 @@ pub(super) fn chart(b: &[u8], book: &Workbook, theme: &Theme) -> io::Result<Char
     let Some(first) = groups.first() else {
         return Err(super::zip::invalid("グラフの中身がありません"));
     };
-    c.kind = if other { ChartKind::Other } else { first.kind };
+    // 出来高の棒を重ねた株価は、棒の組が先に書いてある
+    let stock = groups.iter().any(|g| g.kind == ChartKind::Stock);
+    let main_kind = if stock { ChartKind::Stock } else { first.kind };
+    c.kind = if other { ChartKind::Other } else { main_kind };
     c.stacking = first.stacking;
     let clean = |s: &str| -> Arc<str> { s.trim().into() };
     c.title = clean(&title);
@@ -453,7 +459,6 @@ pub(super) fn chart(b: &[u8], book: &Workbook, theme: &Theme) -> io::Result<Char
         }
     }
     let main_axes = first.axes.clone();
-    let main_kind = first.kind;
     for g in groups {
         let secondary = !g.axes.is_empty() && !g.axes.iter().any(|a| main_axes.contains(a));
         for s in g.series {
@@ -482,6 +487,7 @@ pub(super) fn chart(b: &[u8], book: &Workbook, theme: &Theme) -> io::Result<Char
                 },
                 markers: match g.kind {
                     ChartKind::Line => (g.markers && !s.no_marker) || s.marker,
+                    ChartKind::Stock => s.marker,
                     _ => g.kind == ChartKind::Scatter && !s.no_marker,
                 },
                 lines: g.kind == ChartKind::Scatter && !s.no_line,
@@ -766,9 +772,9 @@ impl Out<'_> {
             .map(|c| format!("<a:solidFill><a:srgbClr val=\"{c:06X}\"/></a:solidFill>"));
         let line = matches!(
             kind,
-            ChartKind::Line | ChartKind::Scatter | ChartKind::Radar
+            ChartKind::Line | ChartKind::Scatter | ChartKind::Radar | ChartKind::Stock
         );
-        if kind == ChartKind::Scatter && !s.lines {
+        if (kind == ChartKind::Scatter && !s.lines) || kind == ChartKind::Stock {
             self.o
                 .push_str("<c:spPr><a:ln w=\"25400\"><a:noFill/></a:ln></c:spPr>");
         } else if let Some(c) = &color {
@@ -984,6 +990,22 @@ pub(super) fn chart_xml(
             }
         }
     }
+    if c.kind == ChartKind::Surface {
+        // 立体の向きは、中身より前に書く
+        let p = &c.plus;
+        let (up, turn, near) = if p.flat {
+            (90.0, 0.0, 0.0)
+        } else {
+            (p.rot[0], p.rot[1], p.view)
+        };
+        let view = format!(
+            "<c:view3D><c:rotX val=\"{up}\"/><c:rotY val=\"{turn}\"/><c:depthPercent val=\"{}\"/><c:rAngAx val=\"{}\"/><c:perspective val=\"{near}\"/></c:view3D>",
+            p.depth,
+            u8::from(p.right_angle)
+        );
+        let at = w.o.len() - "<c:plotArea><c:layout/>".len();
+        w.o.insert_str(at, &view);
+    }
     for &(kind, second) in &groups {
         let tag = match kind {
             ChartKind::Column | ChartKind::Bar | ChartKind::Other => "barChart",
@@ -994,6 +1016,10 @@ pub(super) fn chart_xml(
             ChartKind::Scatter => "scatterChart",
             ChartKind::Bubble => "bubbleChart",
             ChartKind::Radar => "radarChart",
+            ChartKind::Stock => "stockChart",
+            ChartKind::Surface if c.plus.flat => "surfaceChart",
+            ChartKind::Surface => "surface3DChart",
+            ChartKind::OfPie => "ofPieChart",
             // ほかの種類は、別の形の部品に書く
             _ => "barChart",
         };
@@ -1017,9 +1043,18 @@ pub(super) fn chart_xml(
             }
             "scatterChart" => w.o.push_str("<c:scatterStyle val=\"lineMarker\"/>"),
             "radarChart" => w.o.push_str("<c:radarStyle val=\"marker\"/>"),
+            "surfaceChart" | "surface3DChart" => {
+                let _ = write!(w.o, "<c:wireframe val=\"{}\"/>", u8::from(c.plus.wire));
+            }
+            "ofPieChart" => {
+                let t = if c.plus.bar { "bar" } else { "pie" };
+                let _ = write!(w.o, "<c:ofPieType val=\"{t}\"/>");
+            }
             _ => {}
         }
-        let _ = write!(w.o, "<c:varyColors val=\"{}\"/>", u8::from(round));
+        if !matches!(kind, ChartKind::Stock | ChartKind::Surface) {
+            let _ = write!(w.o, "<c:varyColors val=\"{}\"/>", u8::from(round));
+        }
         for (i, s) in c.series.iter().enumerate() {
             if key(s) == (kind, second) {
                 w.series(i, s, kind, c);
@@ -1035,6 +1070,74 @@ pub(super) fn chart_xml(
             }
             "lineChart" => w.o.push_str("<c:marker val=\"1\"/>"),
             "bubbleChart" => w.o.push_str("<c:bubbleScale val=\"100\"/>"),
+            "stockChart" => {
+                let dark = "<a:solidFill><a:srgbClr val=\"404040\"/></a:solidFill>";
+                let line = format!("<a:ln w=\"9525\">{dark}</a:ln>");
+                if c.plus.hilo {
+                    let _ = write!(w.o, "<c:hiLowLines><c:spPr>{line}</c:spPr></c:hiLowLines>");
+                }
+                if c.plus.updown {
+                    let fill = |v: Option<u32>, d: u32| {
+                        let v = v.unwrap_or(d);
+                        format!(
+                            "<c:spPr><a:solidFill><a:srgbClr val=\"{v:06X}\"/></a:solidFill>{line}</c:spPr>"
+                        )
+                    };
+                    let _ = write!(
+                        w.o,
+                        "<c:upDownBars><c:gapWidth val=\"{}\"/><c:upBars>{}</c:upBars><c:downBars>{}</c:downBars></c:upDownBars>",
+                        c.plus.gap,
+                        fill(c.plus.up, 0xFF_FFFF),
+                        fill(c.plus.down, 0x40_4040)
+                    );
+                }
+            }
+            "surfaceChart" | "surface3DChart" => {
+                w.o.push_str("<c:bandFmts>");
+                for (i, b) in c.plus.bands.iter().enumerate() {
+                    if let Some(b) = b {
+                        let b = format!("<a:solidFill><a:srgbClr val=\"{b:06X}\"/></a:solidFill>");
+                        let b = if c.plus.wire {
+                            format!("<a:ln>{b}</a:ln>")
+                        } else {
+                            b
+                        };
+                        let _ = write!(
+                            w.o,
+                            "<c:bandFmt><c:idx val=\"{i}\"/><c:spPr>{b}</c:spPr></c:bandFmt>"
+                        );
+                    }
+                }
+                w.o.push_str("</c:bandFmts>");
+            }
+            "ofPieChart" => {
+                let (kind, at) = match &c.plus.split {
+                    Split::Auto => ("", None),
+                    Split::Last(n) => ("pos", Some(*n as f64)),
+                    Split::Below(v) => ("val", Some(*v)),
+                    Split::Percent(v) => ("percent", Some(*v)),
+                    Split::Picked(_) => ("cust", None),
+                };
+                let _ = write!(w.o, "<c:gapWidth val=\"{}\"/>", c.plus.gap);
+                if !kind.is_empty() {
+                    let _ = write!(w.o, "<c:splitType val=\"{kind}\"/>");
+                }
+                if let Some(v) = at {
+                    let _ = write!(w.o, "<c:splitPos val=\"{v}\"/>");
+                }
+                if let Split::Picked(l) = &c.plus.split {
+                    w.o.push_str("<c:custSplit>");
+                    for i in l {
+                        let _ = write!(w.o, "<c:secondPiePt val=\"{i}\"/>");
+                    }
+                    w.o.push_str("</c:custSplit>");
+                }
+                let _ = write!(
+                    w.o,
+                    "<c:secondPieSize val=\"{}\"/><c:serLines><c:spPr><a:ln w=\"9525\"><a:solidFill><a:srgbClr val=\"A6A6A6\"/></a:solidFill></a:ln></c:spPr></c:serLines>",
+                    c.plus.size
+                );
+            }
             "pieChart" => w.o.push_str("<c:firstSliceAng val=\"0\"/>"),
             "doughnutChart" => {
                 w.o.push_str("<c:firstSliceAng val=\"0\"/><c:holeSize val=\"50\"/>")
@@ -1044,6 +1147,9 @@ pub(super) fn chart_xml(
         if !round {
             let (x, y) = if second { (30, 40) } else { (10, 20) };
             let _ = write!(w.o, "<c:axId val=\"{x}\"/><c:axId val=\"{y}\"/>");
+            if kind == ChartKind::Surface {
+                w.o.push_str("<c:axId val=\"50\"/>");
+            }
         }
         let _ = write!(w.o, "</c:{tag}>");
     }
@@ -1073,6 +1179,13 @@ pub(super) fn chart_xml(
             );
             let range = c.ranges[usize::from(second)];
             w.axis((scatter, true, second, bar), (y, looks[1]), ticks[1], range);
+            if kind == ChartKind::Surface {
+                let _ = write!(
+                    w.o,
+                    "<c:serAx><c:axId val=\"50\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling><c:delete val=\"0\"/><c:axPos val=\"b\"/><c:majorTickMark val=\"none\"/><c:minorTickMark val=\"none\"/><c:tickLblPos val=\"nextTo\"/>{}<c:crossAx val=\"10\"/><c:crosses val=\"autoZero\"/></c:serAx>",
+                    text_xml(&ticks[0], "c:txPr")
+                );
+            }
         }
     }
     w.o.push_str("</c:plotArea>");

@@ -1401,3 +1401,146 @@ fn default_font_and_sizes_are_kept() {
 
 #[path = "roundtrip.rs"]
 mod roundtrip;
+
+/// 株価・等高線・補助円のグラフを作り、保存して読み直しても同じ設定になる。書き出した物を Excel で開いて
+/// 確かめるときは `YY_CHART_OUT` に置き場所を入れる（`YY_CHART_IN` のブックも、題名を変えて書き出す）。
+#[test]
+fn stock_surface_and_split_pies() {
+    use super::change_chart;
+    use crate::chart::{Chart, Split, from_selection};
+    let ctx = Context::for_tests();
+    let mut book = Workbook::default();
+    let s = &mut book.sheets[0];
+    s.name = "S".into();
+    for c in 0..6u32 {
+        s.set(
+            &ctx,
+            0,
+            c,
+            Value::text(["日", "量", "始", "高", "安", "終"][c as usize]),
+        )
+        .unwrap();
+        for r in 1..10u64 {
+            let v = match c {
+                0 => Value::text(&format!("d{r}")),
+                1 => Value::Number(1000.0 + r as f64 * 50.0),
+                _ => Value::Number(
+                    100.0 + (r * 7 % 11) as f64 + [3.0, 14.0, -5.0, 6.0][c as usize - 2],
+                ),
+            };
+            s.set(&ctx, r, c, v).unwrap();
+        }
+    }
+    let area = |c0, c1| yy_formula::Area {
+        r0: 0,
+        c0,
+        r1: 9,
+        c1,
+        ..yy_formula::Area::cell(0, 0)
+    };
+    let mut charts = Vec::new();
+    for (kind, a) in [
+        (ChartKind::Stock, area(0, 5)),
+        (ChartKind::Stock, area(2, 5)),
+        (ChartKind::Stock, area(3, 5)),
+        (ChartKind::Surface, area(0, 5)),
+        (ChartKind::Surface, area(2, 5)),
+        (ChartKind::OfPie, area(0, 1)),
+        (ChartKind::OfPie, area(0, 1)),
+        (ChartKind::OfPie, area(0, 1)),
+    ] {
+        let mut c = from_selection(&book, &ctx, 0, a, kind).unwrap();
+        c.from.row = charts.len() as u64 * 16;
+        c.to.row = c.from.row + 15;
+        match charts.len() {
+            3 => c.plus.rot = [30.0, 60.0],
+            4 => (c.plus.flat, c.plus.wire) = (true, true),
+            6 => (c.plus.bar, c.plus.split) = (true, Split::Below(1200.0)),
+            7 => c.plus.split = Split::Picked(vec![1, 4]),
+            _ => {}
+        }
+        charts.push(c);
+    }
+    assert!(from_selection(&book, &ctx, 0, area(0, 1), ChartKind::Stock).is_err());
+    assert_eq!(charts[0].series[0].kind, Some(ChartKind::Column));
+    assert!(charts[2].series[2].markers && !charts[2].plus.updown);
+    book.sheets[0].charts = Arc::new(charts);
+    let dir = tempfile::tempdir().unwrap();
+    let show = |b: &Workbook| -> Vec<String> {
+        let c = b.sheets[0].charts.iter();
+        c.map(|c| {
+            let mut p = c.plus.clone();
+            // 上がった日・下がった日の色は、既定の色を書く
+            (p.up, p.down) = (None, None);
+            if p.flat {
+                (p.rot, p.view) = ([90.0, 0.0], 0.0);
+            }
+            if c.kind == ChartKind::Stock {
+                p.gap = 150;
+            }
+            let s: Vec<_> = c
+                .series
+                .iter()
+                .map(|s| (s.kind, s.secondary, s.markers))
+                .collect();
+            format!("{:?} {s:?} {p:?}", c.kind)
+        })
+        .collect()
+    };
+    let write = |b: &Workbook, name: &str| -> Workbook {
+        let p = dir.path().join(name);
+        save(&ctx, b, 0, &p, &mut |_, _| true).unwrap();
+        if let Ok(d) = std::env::var("YY_CHART_OUT") {
+            std::fs::copy(&p, std::path::Path::new(&d).join(name)).unwrap();
+        }
+        open(&ctx, &p, &mut |_, _| true).unwrap().book
+    };
+    let retitle = |b: &mut Workbook| {
+        for i in 0..b.sheets.len() {
+            let list: Vec<Chart> = b.sheets[i]
+                .charts
+                .iter()
+                .map(|c| {
+                    let mut n = c.clone();
+                    n.title = "新しい題名".into();
+                    change_chart(c, n, b, &ctx, i)
+                })
+                .collect();
+            b.sheets[i].charts = Arc::new(list);
+        }
+    };
+    let was = show(&book);
+    let mut again = write(&book, "one1.xlsx");
+    assert_eq!(was, show(&again));
+    retitle(&mut again);
+    let again = write(&again, "one2.xlsx");
+    assert_eq!(was, show(&again));
+    // 種類を変える
+    let mut b = again.clone();
+    let mut list: Vec<Chart> = b.sheets[0].charts.to_vec();
+    list[3].plus.wire = true;
+    let mut c = list[4].clone();
+    c.kind = ChartKind::Column;
+    list[4] = c;
+    let old = again.sheets[0].charts.clone();
+    let list: Vec<Chart> = (old.iter().zip(list))
+        .map(|(o, n)| change_chart(o, n, &b, &ctx, 0))
+        .collect();
+    b.sheets[0].charts = Arc::new(list);
+    let b = write(&b, "one3.xlsx");
+    assert!(b.sheets[0].charts[3].plus.wire);
+    assert_eq!(b.sheets[0].charts[4].kind, ChartKind::Column);
+    if let Ok(p) = std::env::var("YY_CHART_IN") {
+        let mut b = open(&ctx, std::path::Path::new(&p), &mut |_, _| true)
+            .unwrap()
+            .book;
+        retitle(&mut b);
+        let b = write(&b, "one4.xlsx");
+        let maps = b
+            .sheets
+            .iter()
+            .flat_map(|s| s.charts.iter())
+            .filter(|c| c.kind == ChartKind::Map);
+        assert!(maps.clone().count() > 0 && maps.clone().all(|c| c.geo.is_some()));
+    }
+}

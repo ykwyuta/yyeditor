@@ -20,6 +20,7 @@ pub(super) fn draw(c: &Chart, data: &[Points], area: Box4, o: &mut Out<'_>) {
         ChartKind::Box => boxes(c, data, area, o),
         ChartKind::Treemap => treemap(c, &data[0], area, o),
         ChartKind::Sunburst => sunburst(c, &data[0], area, o),
+        ChartKind::Map => super::geo::draw(c, &data[0], area, o),
         _ => {}
     }
 }

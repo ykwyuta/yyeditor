@@ -584,7 +584,7 @@ pub(crate) fn chart_frame(c: &Chart, id: u64, name: &str, rel: usize) -> String 
     }
     let (q, ns) = match c.kind {
         ChartKind::Funnel => ("cx2", "2015/10/21"),
-        ChartKind::Other => ("cx4", "2016/5/10"),
+        ChartKind::Map | ChartKind::Other => ("cx4", "2016/5/10"),
         _ => ("cx1", "2015/9/8"),
     };
     format!(

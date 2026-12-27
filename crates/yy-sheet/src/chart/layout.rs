@@ -6,7 +6,7 @@ use yy_numfmt::DateSystem;
 
 use super::{
     AxisRange, Bars, Chart, ChartKind, LabelPos, Labels, Legend, Looks, Points, Stacking, TextLook,
-    ex, nice_scale, trend,
+    ex, nice_scale, plus, trend,
 };
 
 /// 系列の色（Office の既定のテーマ）。
@@ -75,6 +75,11 @@ pub(super) fn color(i: usize) -> u32 {
 /// 系列の色（指定がなければ順に）。
 pub(super) fn series_color(c: &Chart, i: usize) -> u32 {
     c.series[i].color.unwrap_or_else(|| color(i))
+}
+
+/// 円の項目の色。
+pub(super) fn slice_color(c: &Chart, i: usize) -> u32 {
+    c.plus.bands.get(i).copied().flatten().unwrap_or(color(i))
 }
 
 /// 1 本の軸の目盛り。
@@ -152,7 +157,7 @@ impl Scale {
         ((v / 2.0 - self.lo / 2.0) / span).clamp(0.0, 1.0) as f32
     }
 
-    fn ticks(self) -> Vec<f64> {
+    pub(super) fn ticks(self) -> Vec<f64> {
         let mut v = Vec::new();
         for i in 0..=1000 {
             let t = self.lo + self.step * f64::from(i);
@@ -272,12 +277,19 @@ pub fn layout(c: &Chart, data: &[Points], (w, h): (f32, f32), m: &Metrics<'_>) -
         );
         return o.shapes;
     }
-    if data.iter().all(|d| d.vals.iter().all(Option::is_none)) || data.len() != c.series.len() {
+    let words = data.iter().any(|d| !d.words.is_empty());
+    if !words && data.iter().all(|d| d.vals.iter().all(Option::is_none))
+        || data.len() != c.series.len()
+    {
         o.text(area, "値がありません", Anchor::Middle, base);
         return o.shapes;
     }
     if c.kind.is_ex() {
         ex::draw(c, data, area, &mut o);
+        return o.shapes;
+    }
+    if c.kind == ChartKind::Surface {
+        plus::surface(c, data, area, &mut o);
         return o.shapes;
     }
     // 凡例（円は項目ごと、ほかは系列ごと）
@@ -291,7 +303,7 @@ pub fn layout(c: &Chart, data: &[Points], (w, h): (f32, f32), m: &Metrics<'_>) -
                     .get(i)
                     .cloned()
                     .unwrap_or_else(|| (i + 1).to_string());
-                (name, color(i), Key::Box)
+                (name, slice_color(c, i), Key::Box)
             })
             .collect()
     } else {
@@ -306,6 +318,7 @@ pub fn layout(c: &Chart, data: &[Points], (w, h): (f32, f32), m: &Metrics<'_>) -
                 let key = match c.series[i].kind.unwrap_or(c.kind) {
                     ChartKind::Line | ChartKind::Radar => Key::Line,
                     ChartKind::Scatter | ChartKind::Bubble => Key::Dot,
+                    ChartKind::Stock => Key::Blank,
                     _ => Key::Box,
                 };
                 (name, series_color(c, i), key)
@@ -330,6 +343,7 @@ pub fn layout(c: &Chart, data: &[Points], (w, h): (f32, f32), m: &Metrics<'_>) -
         return o.shapes;
     }
     match c.kind {
+        ChartKind::OfPie => plus::of_pie(c, &data[0], area, &mut o),
         ChartKind::Pie | ChartKind::Doughnut => round(c, data, area, &mut o),
         ChartKind::Scatter | ChartKind::Bubble => scatter(c, data, area, &mut o),
         ChartKind::Radar => ex::radar(c, data, area, &mut o),
@@ -345,6 +359,10 @@ pub(super) enum Key {
     Line,
     Dot,
     Dots,
+    /// 枠だけの四角
+    Frame,
+    /// 見本なし
+    Blank,
 }
 
 /// 凡例の 1 つ（名前・色・見本）。
@@ -361,7 +379,7 @@ pub(super) fn legend(at: Legend, entries: &[Entry], area: &mut Box4, o: &mut Out
     let item = |o: &mut Out<'_>, x: f32, y: f32, right: f32, (name, color, key): &Entry| {
         let mid = y + line / 2.0;
         let c = x + swatch / 2.0;
-        o.shapes.push(match key {
+        let mark = match key {
             Key::Box => {
                 let r = box_side / 2.0;
                 Shape::Rect((c - r, mid - r, c + r, mid + r), *color)
@@ -369,7 +387,16 @@ pub(super) fn legend(at: Legend, entries: &[Entry], area: &mut Box4, o: &mut Out
             Key::Line => Shape::Line(vec![(x, mid), (x + swatch, mid)], 2.25, *color),
             Key::Dots => Shape::Dotted(vec![(x, mid), (x + swatch, mid)], 1.5, *color),
             Key::Dot => Shape::Dot(c, mid, box_side / 2.0, *color),
-        });
+            Key::Frame => {
+                let r = box_side / 2.0;
+                let (a, b, l, t) = (c - r, c + r, mid - r, mid + r);
+                Shape::Line(vec![(a, l), (b, l), (b, t), (a, t), (a, l)], 1.0, *color)
+            }
+            Key::Blank => Shape::Rect((c, mid, c, mid), *color),
+        };
+        if *key != Key::Blank {
+            o.shapes.push(mark);
+        }
         o.text(
             (x + swatch + 4.0, y, right, y + line),
             name,
@@ -471,7 +498,7 @@ fn round(c: &Chart, data: &[Points], area: Box4, o: &mut Out<'_>) {
                 continue;
             }
             let to = from + part;
-            let color = color(i);
+            let color = slice_color(c, i);
             let steps = ((part * 120.0).ceil() as usize).max(2);
             let arc = |r: f32| {
                 (0..=steps).map(move |s| {
@@ -524,7 +551,13 @@ fn round(c: &Chart, data: &[Points], area: Box4, o: &mut Out<'_>) {
 }
 
 /// データ ラベルの文字。
-fn label_text(l: &Labels, d: &Points, j: usize, part: Option<f64>, o: &Out<'_>) -> String {
+pub(super) fn label_text(
+    l: &Labels,
+    d: &Points,
+    j: usize,
+    part: Option<f64>,
+    o: &Out<'_>,
+) -> String {
     let mut t: Vec<String> = Vec::new();
     if l.series {
         t.push(d.name.clone());
@@ -1037,7 +1070,22 @@ fn bars_and_lines(c: &Chart, data: &[Points], mut area: Box4, o: &mut Out<'_>) {
             .enumerate()
             .map(|(j, v)| v.map(|v| (x_at(j), y_at(s, v.1))))
             .collect();
+        if kind(i) == ChartKind::Stock {
+            let dots = points.iter().flatten().filter(|_| c.series[i].markers);
+            let dots = dots.map(|p| Shape::Dot(p.0, p.1, 3.0, series_color(c, i)));
+            o.shapes.extend(dots);
+            continue;
+        }
         polyline(&points, c.series[i].markers, series_color(c, i), o);
+    }
+    if let Some(first) = (0..data.len()).find(|i| kind(*i) == ChartKind::Stock) {
+        let s = scale(first);
+        let values: Vec<Vec<Option<(f64, f32)>>> = (first..data.len())
+            .filter(|i| kind(*i) == ChartKind::Stock)
+            .map(|i| spans[i].iter().map(|v| v.map(|v| (v.1, y_at(s, v.1)))))
+            .map(Iterator::collect)
+            .collect();
+        plus::stock(&c.plus, &values, &x_at, slot, o);
     }
     if c.stacking == Stacking::None {
         for (i, d) in data.iter().enumerate() {

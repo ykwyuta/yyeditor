@@ -9,7 +9,8 @@ use super::draw::{A, C, chart_xml, raw};
 use super::styles::{Theme, hex};
 use super::xml::{Elem, esc};
 use crate::chart::{
-    Chart, ChartKind, LabelPos, Labels, Legend, Looks, Series, TextLook, Trend, TrendKind,
+    Chart, ChartKind, LabelPos, Labels, Legend, Looks, Plus, Series, Split, TextLook, Trend,
+    TrendKind,
 };
 use crate::formula::Formula;
 use crate::{Context, Workbook};
@@ -172,6 +173,85 @@ fn axes(root: &Elem, xy: bool) -> [Option<&Elem>; 2] {
     out
 }
 
+/// 株価・等高線・補助円の設定。
+fn plus(root: &Elem, theme: &Theme) -> Option<Plus> {
+    let chart = root.kid("chart")?;
+    let plot = chart.kid("plotArea")?;
+    let mut p = Plus::default();
+    let get = |e: Option<&Elem>, n: &str| e.and_then(|e| num(e, n));
+    for g in &plot.kids {
+        if matches!(
+            g.name.as_str(),
+            "pieChart" | "pie3DChart" | "doughnutChart" | "ofPieChart"
+        ) {
+            for d in g.kid("ser").into_iter().flat_map(|s| s.all("dPt")) {
+                let i = num(d, "idx").unwrap_or(-1.0);
+                if (0.0..4000.0).contains(&i) {
+                    let i = i as usize;
+                    if p.bands.len() <= i {
+                        p.bands.resize(i + 1, None);
+                    }
+                    p.bands[i] = d.kid("spPr").and_then(|s| fill(s, theme));
+                }
+            }
+        }
+        match g.name.as_str() {
+            "stockChart" => {
+                p.hilo = g.kid("hiLowLines").is_some();
+                let bars = g.kid("upDownBars");
+                p.updown = bars.is_some();
+                let of = |n: &str| fill(bars?.kid(n)?.kid("spPr")?, theme);
+                (p.up, p.down) = (of("upBars"), of("downBars"));
+                p.gap = get(bars, "gapWidth").map_or(150, |v| v.clamp(0.0, 500.0) as u16);
+            }
+            "surfaceChart" | "surface3DChart" => {
+                p.wire = on(g, "wireframe");
+                p.flat = g.name == "surfaceChart";
+                let v = chart.kid("view3D");
+                let near = |n: &str, d: f32| get(v, n).map_or(d, |v| v as f32);
+                p.rot = [near("rotX", 15.0), near("rotY", 20.0)];
+                p.view = near("perspective", 30.0);
+                p.right_angle = v.is_some_and(|v| on(v, "rAngAx"));
+                p.depth = get(v, "depthPercent").map_or(100, |v| v.clamp(20.0, 2000.0) as u16);
+                for b in g.kid("bandFmts").into_iter().flat_map(|b| b.all("bandFmt")) {
+                    let i = num(b, "idx").unwrap_or(-1.0);
+                    if (0.0..500.0).contains(&i) {
+                        let i = i as usize;
+                        if p.bands.len() <= i {
+                            p.bands.resize(i + 1, None);
+                        }
+                        p.bands[i] = b.kid("spPr").and_then(|s| {
+                            fill(s, theme).or_else(|| s.kid("ln").and_then(|l| fill(l, theme)))
+                        });
+                    }
+                }
+            }
+            "ofPieChart" => {
+                p.bar = val(g, "ofPieType").as_deref() == Some("bar");
+                p.gap = num(g, "gapWidth").map_or(150, |v| v.clamp(0.0, 500.0) as u16);
+                p.size = num(g, "secondPieSize").map_or(75, |v| v.clamp(5.0, 200.0) as u16);
+                let at = num(g, "splitPos");
+                p.split = match (val(g, "splitType").as_deref(), at) {
+                    (Some("pos"), Some(v)) => Split::Last(v.clamp(0.0, 1e6) as usize),
+                    (Some("val"), Some(v)) => Split::Below(v),
+                    (Some("percent"), Some(v)) => Split::Percent(v),
+                    (Some("cust"), _) => Split::Picked(
+                        g.kid("custSplit")
+                            .into_iter()
+                            .flat_map(|c| c.all("secondPiePt"))
+                            .filter_map(|e| e.str("val").parse().ok())
+                            .take(4000)
+                            .collect(),
+                    ),
+                    _ => Split::Auto,
+                };
+            }
+            _ => {}
+        }
+    }
+    Some(p)
+}
+
 /// グラフの書式を読み足す。
 pub(super) fn details(root: &Elem, c: &mut Chart, theme: &Theme) {
     let chart = root.kid("chart");
@@ -189,6 +269,7 @@ pub(super) fn details(root: &Elem, c: &mut Chart, theme: &Theme) {
         ticks: of(&|a| text_look(a.kid("txPr"), theme)),
         axis_titles: of(&|a| title_look(a.kid("title"), theme)),
     };
+    c.plus = plus(root, theme).unwrap_or_default();
     let list = series(root);
     if list.len() != c.series.len() {
         return;
@@ -206,8 +287,23 @@ pub(super) fn details(root: &Elem, c: &mut Chart, theme: &Theme) {
 /// 残した XML から、書式を読み直す。
 pub(crate) fn reread(c: &mut Chart, theme: &Theme) {
     if let Some(r) = c.raw.clone()
+        && !c.kind.is_ex()
+        && !c.ex_other
         && let Ok(root) = Elem::parse(r.xml.as_bytes())
     {
+        if c.kind == ChartKind::Other {
+            // 前の版では描けなかった種類
+            let groups: Vec<String> = series(&root).iter().map(|s| s.0.name.clone()).collect();
+            let of = |n: &str| match n {
+                "stockChart" => Some(ChartKind::Stock),
+                "surfaceChart" | "surface3DChart" => Some(ChartKind::Surface),
+                "ofPieChart" => Some(ChartKind::OfPie),
+                _ => None,
+            };
+            if let Some(k) = groups.iter().find_map(|g| of(g)) {
+                c.kind = k;
+            }
+        }
         details(&root, c, theme);
     }
 }
@@ -726,14 +822,32 @@ pub fn change(old: &Chart, mut new: Chart, book: &Workbook, ctx: &Context, sheet
         .then(|| Elem::parse(plain(old).as_bytes()).ok())
         .flatten();
     new.raw = None;
+    if new.kind == ChartKind::Map {
+        // 土地の形は、元の XML から移す
+        let xml = plain(&new);
+        let part = |s: &str| {
+            let a = s.find("<cx:geography")?;
+            let b = s[a..].find("</cx:geography>")? + "</cx:geography>".len();
+            Some((a, a + b))
+        };
+        if let Some(r) = &old.raw
+            && let (Some(from), Some(to)) = (part(&r.xml), part(&xml))
+        {
+            let xml = format!("{}{}{}", &xml[..to.0], &r.xml[from.0..from.1], &xml[to.1..]);
+            new.raw = raw(&xml, book, &|v| {
+                v.strip_prefix(crate::shape::REL)?.parse().ok()
+            });
+        }
+        return new;
+    }
     let Some(old_tree) = old_tree else {
         if old.kind.is_ex() != new.kind.is_ex() {
             new.links.clear();
         }
         return new;
     };
-    let same = (old.kind, old.stacking, old.bars, old.ranges)
-        == (new.kind, new.stacking, new.bars, new.ranges)
+    let same = (old.kind, old.stacking, old.bars, old.ranges, &old.plus)
+        == (new.kind, new.stacking, new.bars, new.ranges, &new.plus)
         && same_series(old, &new);
     let mut tree = old_tree;
     if !same {

@@ -101,6 +101,7 @@ pub(super) fn chart(b: &[u8], book: &Workbook, theme: &Theme) -> Option<Chart> {
         "clusteredColumn" => ChartKind::Histogram,
         "boxWhisker" => ChartKind::Box,
         "funnel" => ChartKind::Funnel,
+        "regionMap" => ChartKind::Map,
         _ => ChartKind::Other,
     };
     let num = |e: Option<&Elem>, n: &str| -> Option<f64> {
@@ -134,7 +135,10 @@ pub(super) fn chart(b: &[u8], book: &Workbook, theme: &Theme) -> Option<Chart> {
             continue;
         };
         let cats = d.kid("strDim").and_then(|d| formula(d, book, false));
-        let Some(vals) = d.kid("numDim").and_then(|d| formula(d, book, true)) else {
+        // 地図は、文字で色分けすることもある
+        let words = d.all("strDim").find(|d| d.str("type") == "colorStr");
+        let vals = d.kid("numDim").and_then(|d| formula(d, book, true));
+        let Some(vals) = vals.or_else(|| formula(words?, book, false)) else {
             continue;
         };
         let tx = s.kid("tx").and_then(|t| t.kid("txData"));
@@ -173,6 +177,33 @@ pub(super) fn chart(b: &[u8], book: &Workbook, theme: &Theme) -> Option<Chart> {
             ..Series::new(name, cats, vals)
         });
         let l = s.kid("layoutPr");
+        if kind == ChartKind::Map {
+            let get = |n: &str| s.kid("valueColors").and_then(|v| v.kid(n)?.kids.first());
+            let color = |n: &str| {
+                let mut e = Elem::named("x");
+                let mut inner = Elem::named("solidFill");
+                inner.kids.push(get(n)?.clone());
+                e.kids.push(inner);
+                fill(&e, theme)
+            };
+            c.plus.shades = [color("minColor"), color("midColor"), color("maxColor")];
+            if let Some(g) = l.and_then(|l| l.kid("geography")) {
+                c.plus.projection = g.str("projectionType");
+                c.plus.region = g.str("viewedRegionType");
+                c.plus.credit = g.str("attribution");
+            }
+            c.geo = std::str::from_utf8(b)
+                .ok()
+                .and_then(crate::chart::geo::Geo::of_xml)
+                .map(std::sync::Arc::new);
+            let accent = |k: f64, up: f64| {
+                let c = theme.named("accent1")?;
+                Some(crate::shape::lum(c, k, up, 1.0))
+            };
+            if c.plus.shades == [None; 3] && c.series.last().is_some_and(|s| s.color.is_none()) {
+                c.plus.shades = [accent(0.25, 0.75), None, accent(0.75, 0.0)];
+            }
+        }
         if let Some(t) = l.and_then(|l| l.kid("subtotals")) {
             c.ex.totals = t
                 .all("idx")
@@ -325,9 +356,25 @@ pub(super) fn chart_xml(
         let vals = p.vals.iter().map(|v| v.map(|v| v.to_string())).collect();
         let d = Dim {
             tag: "numDim",
-            kind: if trees { "size" } else { "val" },
+            kind: match c.kind {
+                _ if trees => "size",
+                ChartKind::Map => "colorVal",
+                _ => "val",
+            },
         };
-        dim(&mut o, d, &s.vals, &[vals], p.format.as_deref());
+        if c.kind == ChartKind::Map && !p.words.is_empty() {
+            let d = Dim {
+                tag: "strDim",
+                kind: "colorStr",
+            };
+            let mut l: Vec<Option<String>> = vec![None; p.vals.len()];
+            for (i, w) in &p.words {
+                l[*i] = Some(w.clone());
+            }
+            dim(&mut o, d, &s.vals, &[l], None);
+        } else {
+            dim(&mut o, d, &s.vals, &[vals], p.format.as_deref());
+        }
         o.push_str("</cx:data>");
     }
     o.push_str("</cx:chartData><cx:chart>");
@@ -346,6 +393,7 @@ pub(super) fn chart_xml(
             ChartKind::Sunburst => "sunburst",
             ChartKind::Box => "boxWhisker",
             ChartKind::Funnel => "funnel",
+            ChartKind::Map => "regionMap",
             _ => "clusteredColumn",
         };
         let _ = write!(
@@ -369,6 +417,21 @@ pub(super) fn chart_xml(
                 o,
                 "<cx:spPr><a:solidFill><a:srgbClr val=\"{c:06X}\"/></a:solidFill></cx:spPr>"
             );
+        }
+        if c.kind == ChartKind::Map {
+            let [a, m, z] = c.plus.shades;
+            let mut inner = String::new();
+            for (n, v) in [("minColor", a), ("midColor", m), ("maxColor", z)] {
+                if let Some(v) = v {
+                    let _ = write!(inner, "<cx:{n}><a:srgbClr val=\"{v:06X}\"/></cx:{n}>");
+                }
+            }
+            if !inner.is_empty() {
+                let _ = write!(o, "<cx:valueColors>{inner}</cx:valueColors>");
+                if m.is_some() {
+                    o.push_str("<cx:valueColorPositions count=\"3\"/>");
+                }
+            }
         }
         if let Some(l) = &s.labels {
             let p = LabelPos::ALL.iter().find(|p| p.0 == l.pos);
@@ -412,6 +475,23 @@ pub(super) fn chart_xml(
             }
             ChartKind::Box => o.push_str("<cx:layoutPr><cx:visibility meanLine=\"0\" meanMarker=\"1\" nonoutliers=\"0\" outliers=\"1\"/><cx:statistics quartileMethod=\"exclusive\"/></cx:layoutPr>"),
             ChartKind::Treemap => o.push_str("<cx:layoutPr><cx:parentLabelLayout val=\"overlapping\"/></cx:layoutPr>"),
+            ChartKind::Map => {
+                let p = &c.plus;
+                o.push_str("<cx:layoutPr><cx:geography");
+                for (n, v) in [
+                    ("projectionType", &p.projection),
+                    ("viewedRegionType", &p.region),
+                ] {
+                    if !v.is_empty() {
+                        let _ = write!(o, " {n}=\"{}\"", esc(v));
+                    }
+                }
+                let _ = write!(
+                    o,
+                    " cultureLanguage=\"ja-JP\" cultureRegion=\"JP\" attribution=\"{}\"></cx:geography></cx:layoutPr>",
+                    esc(&p.credit)
+                );
+            }
             _ => {}
         }
         if c.kind == ChartKind::Pareto {
@@ -427,7 +507,7 @@ pub(super) fn chart_xml(
         }
     }
     o.push_str("</cx:plotAreaRegion>");
-    if !trees {
+    if !trees && c.kind != ChartKind::Map {
         let gap = f64::from(c.bars.gap) / 100.0;
         let more = |i: usize, t: &str| {
             let title = if t.is_empty() {

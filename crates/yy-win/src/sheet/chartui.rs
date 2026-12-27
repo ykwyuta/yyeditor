@@ -10,8 +10,8 @@ use std::sync::Arc;
 use yy_formula::Area;
 use yy_sheet::chart::layout::{Metrics, Shape, layout};
 use yy_sheet::chart::{
-    self, Bars, Chart, ChartKind, Corner, LabelPos, Labels, Legend, MAX_CHARTS, Points, Stacking,
-    TextLook, Trend, TrendKind,
+    self, Bars, Chart, ChartKind, Corner, LabelPos, Labels, Legend, MAX_CHARTS, Points, Split,
+    Stacking, TextLook, Trend, TrendKind,
 };
 use yy_sheet::geom::Pins;
 use yy_sheet::shape::layout::Item;
@@ -1542,7 +1542,7 @@ fn has_axes(k: ChartKind) -> bool {
     !k.is_round()
         && !matches!(
             k,
-            ChartKind::Radar | ChartKind::Treemap | ChartKind::Sunburst
+            ChartKind::Map | ChartKind::Radar | ChartKind::Treemap | ChartKind::Sunburst
         )
 }
 
@@ -1812,8 +1812,79 @@ fn looks_dialog() {
             f.text("これ以下の値をまとめる:", &num(c.ex.under)),
         ]
     });
+    let p = &c.plus;
+    let surface = (c.kind == ChartKind::Surface).then(|| {
+        [
+            f.check("真上から見る（等高線）", p.flat),
+            f.check("線だけで描く（ワイヤーフレーム）", p.wire),
+            f.text("上下の角度 (-90〜90):", &p.rot[0].to_string()),
+            f.text("左右の回転 (0〜360):", &p.rot[1].to_string()),
+            f.text("遠近の強さ (0〜120):", &p.view.to_string()),
+        ]
+    });
+    let stock = (c.kind == ChartKind::Stock).then(|| {
+        [
+            f.check("高値と安値を線で結ぶ", p.hilo),
+            f.check("始値と終値を箱で表す", p.updown),
+            f.color("上がった日の色:", Some(p.up.unwrap_or(0xFF_FFFF)), None),
+            f.color("下がった日の色:", Some(p.down.unwrap_or(0x40_4040)), None),
+        ]
+    });
+    let splits = [
+        "自動（後ろの 1/3）",
+        "後ろの個数",
+        "この値より小さいもの",
+        "この割合 (%) より小さいもの",
+    ];
+    let of_pie = (c.kind == ChartKind::OfPie).then(|| {
+        let (k, v) = match &p.split {
+            Split::Last(n) => (1, n.to_string()),
+            Split::Below(v) => (2, v.to_string()),
+            Split::Percent(v) => (3, v.to_string()),
+            _ => (0, String::new()),
+        };
+        [
+            f.check("補助のグラフを縦棒にする", p.bar),
+            f.choice("補助のグラフに置くもの:", &splits, k),
+            f.text("個数・値・割合:", &v),
+            f.text("補助のグラフの大きさ (%):", &p.size.to_string()),
+            f.text("間隔 (%):", &p.gap.to_string()),
+        ]
+    });
     let read = |a: &super::form::Answers| -> std::result::Result<Chart, String> {
         let mut c = c.clone();
+        let p = &mut c.plus;
+        if let Some([flat, wire, up, turn, view]) = surface {
+            (p.flat, p.wire) = (a.on(flat), a.on(wire));
+            let near = |i, n, lo: f64, hi: f64, d: f32| -> std::result::Result<f32, String> {
+                Ok(a.number(i, n)?.map_or(d, |v| v.clamp(lo, hi) as f32))
+            };
+            p.rot = [
+                near(up, "上下の角度", -90.0, 90.0, 15.0)?,
+                near(turn, "左右の回転", 0.0, 360.0, 20.0)?,
+            ];
+            p.view = near(view, "遠近の強さ", 0.0, 120.0, 30.0)?;
+        }
+        if let Some([hilo, updown, up, down]) = stock {
+            (p.hilo, p.updown) = (a.on(hilo), a.on(updown));
+            (p.up, p.down) = (a.color(up), a.color(down));
+        }
+        if let Some([bar, split, v, size, gap]) = of_pie {
+            p.bar = a.on(bar);
+            let n = a.number(v, "個数・値・割合")?;
+            p.split = match (a.pick(split), n) {
+                (0, _) if matches!(p.split, Split::Picked(_)) => p.split.clone(),
+                (0, _) => Split::Auto,
+                (_, None) => {
+                    return Err("補助のグラフに置くものの個数・値・割合を入れてください。".into());
+                }
+                (1, Some(n)) => Split::Last(n.clamp(0.0, 4000.0) as usize),
+                (2, Some(n)) => Split::Below(n),
+                (_, Some(n)) => Split::Percent(n),
+            };
+            p.size = a.number(size, "大きさ")?.unwrap_or(75.0).clamp(5.0, 200.0) as u16;
+            p.gap = a.number(gap, "間隔")?.unwrap_or(100.0).clamp(0.0, 500.0) as u16;
+        }
         let l = &mut c.looks;
         let [t0, t1] = &mut l.ticks;
         let [a0, a1] = &mut l.axis_titles;
@@ -1898,13 +1969,35 @@ pub(super) fn command(id: u16) -> bool {
     }
     if let Some(i) = nth(ID_KIND, ChartKind::ALL.len()) {
         let k = ChartKind::ALL[i];
+        if k == ChartKind::Stock {
+            let done = with(|a| {
+                let i = a.chart_selected()?;
+                let mut c = a.sheet().charts[i].clone();
+                let volume = chart::is_volume(&a.doc.book, &a.ctx, a.sheet, &c.series);
+                Some((
+                    a.frame,
+                    c.to_stock(volume).map(|()| a.chart_edit(i, |x| *x = c)),
+                ))
+            });
+            if let Some(Some((frame, Err(e)))) = done {
+                info_box(frame, &e);
+            }
+            return true;
+        }
         change(|c| {
+            let stock = c.kind == ChartKind::Stock;
+            if c.kind.is_round() != k.is_round() || k == ChartKind::Surface {
+                c.plus.bands.clear();
+            }
             c.kind = k;
+            if k == ChartKind::OfPie {
+                c.plus.gap = 100;
+            }
             for s in &mut c.series {
                 s.kind = None;
                 s.markers = k == ChartKind::Scatter;
                 s.lines = false;
-                if !matches!(k, ChartKind::Column | ChartKind::Line | ChartKind::Area) {
+                if stock || !matches!(k, ChartKind::Column | ChartKind::Line | ChartKind::Area) {
                     s.secondary = false;
                 }
                 if !takes_trend(k) {

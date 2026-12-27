@@ -6,7 +6,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::Workbook;
-use crate::chart::{Chart, ChartKind, ExSet, Labels, Looks, Trend};
+use crate::chart::{Chart, ChartKind, ExSet, Labels, Looks, Plus, Trend};
 use crate::extra::{Control, Extra, Frag, Note, NoteBox, Post};
 use crate::formula::Formula;
 use crate::pivot::{Cache, Pivot};
@@ -76,6 +76,7 @@ struct ChartFull {
     series: Vec<(Option<RefDir>, Option<Labels>, Vec<Trend>)>,
     looks: Looks,
     ex: ExSet,
+    plus: Plus,
     ex_other: bool,
     links: Vec<LinkDir>,
 }
@@ -167,6 +168,7 @@ impl Put {
                 .collect(),
             looks: c.looks,
             ex: c.ex.clone(),
+            plus: c.plus.clone(),
             ex_other: c.ex_other,
             links: c.links.iter().map(|l| self.link(l)).collect(),
         }
@@ -202,7 +204,15 @@ pub(crate) fn new_chart(c: &Chart) -> bool {
 
 /// 前の版にない種類か。
 fn newer(k: ChartKind) -> bool {
-    k.is_ex() || matches!(k, ChartKind::Radar | ChartKind::Bubble)
+    k.is_ex()
+        || matches!(
+            k,
+            ChartKind::Radar
+                | ChartKind::Bubble
+                | ChartKind::Stock
+                | ChartKind::Surface
+                | ChartKind::OfPie
+        )
 }
 
 pub(crate) fn ext14(book: &Workbook) -> Ext14 {
@@ -308,6 +318,12 @@ impl Get {
             (s.sizes, s.labels, s.trends) = (sizes.map(dir_ref), labels, trends);
         }
         (c.looks, c.ex, c.ex_other) = (d.looks, d.ex, d.ex_other);
+        c.plus = d.plus;
+        if c.kind == ChartKind::Map
+            && let Some(r) = &c.raw
+        {
+            c.geo = crate::chart::geo::Geo::of_xml(&r.xml).map(Arc::new);
+        }
         c.links = self.links(d.links)?;
         Some(c)
     }

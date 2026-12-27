@@ -6,7 +6,9 @@
 //! グラフは作り直す。
 
 mod ex;
+pub(crate) mod geo;
 pub mod layout;
+mod plus;
 mod trend;
 
 use std::sync::Arc;
@@ -51,20 +53,31 @@ pub enum ChartKind {
     /// 箱ひげ図
     Box,
     Funnel,
+    /// 株価（始値・高値・安値・終値。出来高は縦棒）
+    Stock,
+    /// 等高線
+    Surface,
+    /// 補助円・補助縦棒の付いた円
+    OfPie,
+    /// 塗り分けた地図（描くだけ）
+    Map,
 }
 
 impl ChartKind {
     /// yysheet で作れる種類（メニューの順）。
-    pub const ALL: [ChartKind; 16] = [
+    pub const ALL: [ChartKind; 19] = [
         ChartKind::Column,
         ChartKind::Bar,
         ChartKind::Line,
         ChartKind::Area,
         ChartKind::Pie,
         ChartKind::Doughnut,
+        ChartKind::OfPie,
         ChartKind::Scatter,
         ChartKind::Bubble,
         ChartKind::Radar,
+        ChartKind::Stock,
+        ChartKind::Surface,
         ChartKind::Waterfall,
         ChartKind::Funnel,
         ChartKind::Histogram,
@@ -93,6 +106,10 @@ impl ChartKind {
             ChartKind::Pareto => "パレート図",
             ChartKind::Box => "箱ひげ図",
             ChartKind::Funnel => "じょうご",
+            ChartKind::Stock => "株価",
+            ChartKind::Surface => "等高線",
+            ChartKind::OfPie => "補助円グラフ付き円",
+            ChartKind::Map => "マップ",
         }
     }
 
@@ -107,6 +124,7 @@ impl ChartKind {
                 | ChartKind::Pareto
                 | ChartKind::Box
                 | ChartKind::Funnel
+                | ChartKind::Map
         )
     }
 
@@ -117,7 +135,10 @@ impl ChartKind {
 
     /// 円・ドーナツ（軸がない）か。
     pub fn is_round(self) -> bool {
-        matches!(self, ChartKind::Pie | ChartKind::Doughnut)
+        matches!(
+            self,
+            ChartKind::Pie | ChartKind::Doughnut | ChartKind::OfPie
+        )
     }
 }
 
@@ -227,7 +248,9 @@ impl LabelPos {
             ChartKind::Line | ChartKind::Scatter | ChartKind::Bubble => {
                 matches!(self, P::Center | P::Above | P::Below | P::Left | P::Right)
             }
-            ChartKind::Pie => matches!(self, P::Center | P::InsideEnd | P::OutsideEnd),
+            ChartKind::Pie | ChartKind::OfPie => {
+                matches!(self, P::Center | P::InsideEnd | P::OutsideEnd)
+            }
             ChartKind::Waterfall => {
                 matches!(
                     self,
@@ -329,6 +352,78 @@ pub struct ExSet {
     pub count: Option<u32>,
     pub under: Option<f64>,
     pub over: Option<f64>,
+}
+
+/// 補助円グラフに置く点の決め方。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum Split {
+    /// 後ろの 1/3
+    #[default]
+    Auto,
+    /// 後ろの何個か
+    Last(usize),
+    /// この値より小さいもの
+    Below(f64),
+    /// この割合（%）より小さいもの
+    Percent(f64),
+    Picked(Vec<u32>),
+}
+
+/// 株価・等高線・補助円・地図の設定。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Plus {
+    /// 高値と安値を結ぶ線・始値と終値の箱と、その色（上がった日・下がった日）
+    pub hilo: bool,
+    pub updown: bool,
+    pub up: Option<u32>,
+    pub down: Option<u32>,
+    /// 箱の間隔・補助円との間（%）
+    pub gap: u16,
+    /// 等高線: 線だけ・真上から見る
+    pub wire: bool,
+    pub flat: bool,
+    /// 見る向き（上下・左右）と、遠近の角度・奥行き（%）
+    pub rot: [f32; 2],
+    pub view: f32,
+    pub right_angle: bool,
+    pub depth: u16,
+    /// 等高線の帯・円の項目の色
+    pub bands: Vec<Option<u32>>,
+    /// 補助縦棒にする・分け方・大きさ（%）
+    pub bar: bool,
+    pub split: Split,
+    pub size: u16,
+    /// 地図: 値の小さい・中くらい・大きい所の色、投影、表示する範囲、データの提供元
+    pub shades: [Option<u32>; 3],
+    pub projection: String,
+    pub region: String,
+    pub credit: String,
+}
+
+impl Default for Plus {
+    fn default() -> Plus {
+        Plus {
+            hilo: false,
+            updown: false,
+            up: None,
+            down: None,
+            gap: 150,
+            wire: false,
+            flat: false,
+            rot: [15.0, 20.0],
+            view: 30.0,
+            right_angle: false,
+            depth: 100,
+            bands: Vec::new(),
+            bar: false,
+            split: Split::Auto,
+            size: 75,
+            shades: [None; 3],
+            projection: String::new(),
+            region: String::new(),
+            credit: String::new(),
+        }
+    }
 }
 
 impl Series {
@@ -434,6 +529,9 @@ pub struct Chart {
     pub z: u32,
     pub looks: Looks,
     pub ex: ExSet,
+    pub plus: Plus,
+    /// 地図の形（ファイルに入っていたもの）
+    pub geo: Option<Arc<geo::Geo>>,
     /// 表示しか残せない Excel 2016 からの種類（`kind` は [`ChartKind::Other`]）
     pub ex_other: bool,
     /// 元の XML が使う部品（参照は `yy:rel:` と番号。参照のない部品も含む）
@@ -469,6 +567,38 @@ impl Chart {
         })
     }
 
+    /// 株価のグラフにする（`volume` なら、1 つ目の系列は出来高の棒）。
+    pub fn to_stock(&mut self, volume: bool) -> Result<(), String> {
+        let prices = self.series.len() - usize::from(volume);
+        if !(3..=4).contains(&prices) {
+            return Err(
+                "株価のグラフには、高値・安値・終値（または始値・高値・安値・終値）の順の列が要ります。\n\
+                 左に出来高の列を付けることもできます。"
+                    .into(),
+            );
+        }
+        self.kind = ChartKind::Stock;
+        self.bars = Bars {
+            gap: 150,
+            overlap: 0,
+        };
+        self.plus = Plus {
+            hilo: true,
+            updown: prices == 4,
+            ..Plus::default()
+        };
+        let last = self.series.len() - 1;
+        for (i, s) in self.series.iter_mut().enumerate() {
+            let bar = volume && i == 0;
+            s.kind = bar.then_some(ChartKind::Column);
+            s.secondary = volume && !bar;
+            s.markers = prices == 3 && i == last;
+            s.trends.clear();
+            s.labels = None;
+        }
+        Ok(())
+    }
+
     /// データの参照をすべて渡す。
     pub(crate) fn each_ref(&mut self, f: &mut dyn FnMut(&mut Formula)) {
         self.refs_mut().for_each(&mut *f);
@@ -499,6 +629,8 @@ pub struct Points {
     pub sizes: Vec<Option<f64>>,
     /// 段になった項目名（点ごとに、外側から。1 段だけなら空）
     pub levels: Vec<Vec<String>>,
+    /// 値が文字の点（番号と文字。地図の色分けに使う）
+    pub words: Vec<(usize, String)>,
 }
 
 /// 参照の値（シートの番号・式のあるシート `here`）。1 つのセル・範囲・定義された名前。
@@ -619,6 +751,11 @@ pub fn points(book: &Workbook, ctx: &Context, here: usize, s: &Series) -> Points
         read(book, ctx, here, f, &mut |v, _| p.sizes.push(v.as_number()));
     }
     read(book, ctx, here, &s.vals, &mut |v, fmt| {
+        if let Value::Text(t) = &v
+            && !t.is_empty()
+        {
+            p.words.push((p.vals.len(), t.to_string()));
+        }
         let v = v.as_number().filter(|x| x.is_finite());
         if v.is_some() && p.format.is_none() {
             p.format = fmt;
@@ -772,6 +909,9 @@ pub fn from_selection(
     if kind == ChartKind::Histogram {
         series.iter_mut().for_each(|s| s.cats = None);
     }
+    if kind == ChartKind::Surface && series.len() < 2 {
+        return Err("等高線には、2 つ以上の列（系列）が要ります".into());
+    }
     if kind == ChartKind::Scatter {
         for s in &mut series {
             s.markers = true;
@@ -787,7 +927,7 @@ pub fn from_selection(
     let row = area.r0;
     let col = c1 + 1;
     let n = s.charts.len() + 1;
-    Ok(Chart {
+    let mut chart = Chart {
         name: format!("グラフ {n}").into(),
         kind,
         auto_title,
@@ -808,7 +948,24 @@ pub fn from_selection(
         bars: Bars::of(kind, Stacking::None),
         z: s.top_z(),
         ..Chart::default()
-    })
+    };
+    if kind == ChartKind::Stock {
+        let volume = is_volume(book, ctx, sheet, &chart.series);
+        chart.to_stock(volume)?;
+    }
+    Ok(chart)
+}
+
+/// 1 つ目の系列が出来高か（ほかの値よりずっと大きい）。
+pub fn is_volume(book: &Workbook, ctx: &Context, sheet: usize, series: &[Series]) -> bool {
+    if series.len() == 5 {
+        return true;
+    }
+    let top = |s: &Series| {
+        let v = points(book, ctx, sheet, s).vals;
+        v.into_iter().flatten().fold(0.0f64, f64::max)
+    };
+    series.len() == 4 && top(&series[0]) > top(&series[1]) * 3.0
 }
 
 /// 目盛りの範囲と間隔（1・2・5 の倍数）。
