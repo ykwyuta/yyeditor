@@ -10,7 +10,7 @@ license.workspace = true
 # yysheet は Windows 専用なので、ほかの OS ではドライバーを取り込まない
 [target.'cfg(windows)'.dependencies]
 yy-sheet.workspace = true
-chrono = { version = "0.4", default-features = false }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 futures-util = { version = "0.3", default-features = false }
 oracledb = { version = "=26.0.0-beta.4", path = "../../vendor/oracledb" }
 # yydbmanager と同じ版と機能（TLS は Windows のもの）。名前つきのインスタンスのために sql-browser を足す

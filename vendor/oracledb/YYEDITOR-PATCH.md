@@ -13,6 +13,10 @@ Local changes (2026-12-27):
 - `src/transport.rs`: build the TLS configuration with the RustCrypto provider, and
   return an error instead of panicking on an invalid TLS server name.
 
+- `src/ora_type/timestamp.rs`: return `TIMESTAMP WITH TIME ZONE` in its own offset
+  (the release combines the UTC clock time with the offset), return a value with a named
+  region as UTC instead of panicking, and format negative minute offsets.
+
 `Cargo.toml.orig` records the unmodified published source manifest. This is a local
-source patch, not a published upstream release. yydbmanager uses the published
-crate; keep the two versions the same.
+source patch, not a published upstream release. Both yysheet
+(`crates/yy-db`) and yydbmanager (`yy-db-core`) use this directory.

@@ -195,6 +195,29 @@ impl OracleTimestamp {
     }
 }
 
+impl OracleTimestamp {
+    /// Moves the date and time from UTC, which the database sends, to the
+    /// offset of the value (yyeditor patch).
+    fn utc_to_local(self) -> Self {
+        let minutes = i64::from(self.tz_hour_offset) * 60
+            + i64::from(self.tz_minute_offset);
+        if minutes == 0 {
+            return self;
+        }
+        let local = chrono::NaiveDateTime::try_from(self).ok().and_then(|t| {
+            t.checked_add_signed(chrono::TimeDelta::minutes(minutes))
+        });
+        match local {
+            Some(t) => Self {
+                tz_hour_offset: self.tz_hour_offset,
+                tz_minute_offset: self.tz_minute_offset,
+                ..t.into()
+            },
+            None => self,
+        }
+    }
+}
+
 impl fmt::Display for OracleTimestamp {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(
@@ -211,10 +234,17 @@ impl fmt::Display for OracleTimestamp {
         if self.tz_hour_offset == 0 && self.tz_minute_offset == 0 {
             f.write_char('Z')
         } else {
+            let sign = if self.tz_hour_offset < 0 || self.tz_minute_offset < 0
+            {
+                '-'
+            } else {
+                '+'
+            };
             write!(
                 f,
-                "{:+03}:{:02}",
-                self.tz_hour_offset, self.tz_minute_offset
+                "{sign}{:02}:{:02}",
+                self.tz_hour_offset.unsigned_abs(),
+                self.tz_minute_offset.unsigned_abs()
             )
         }
     }
@@ -232,16 +262,17 @@ impl FromBuf for OracleTimestamp {
             && buf[11] != 0
             && buf[12] != 0
         {
-            if buf[11] & 0x80 != 0 {
-                todo!();
-            }
-            tz_hour_offset =
-                buf[11].wrapping_sub(constants::TZ_HOUR_OFFSET) as i8;
+            // yyeditor patch: a named region is returned as UTC because only
+            // its identifier, not its offset, is available here
+            if buf[11] & 0x80 == 0 {
+                tz_hour_offset =
+                    buf[11].wrapping_sub(constants::TZ_HOUR_OFFSET) as i8;
 
-            tz_minute_offset =
-                buf[12].wrapping_sub(constants::TZ_MINUTE_OFFSET) as i8;
+                tz_minute_offset =
+                    buf[12].wrapping_sub(constants::TZ_MINUTE_OFFSET) as i8;
+            }
         }
-        Self {
+        let value = Self {
             year: ((buf[0] as i16 - 100) * 100 + buf[1] as i16 - 100),
             month: buf[2],
             day: buf[3],
@@ -251,7 +282,8 @@ impl FromBuf for OracleTimestamp {
             nanoseconds,
             tz_hour_offset,
             tz_minute_offset,
-        }
+        };
+        value.utc_to_local()
     }
 }
 

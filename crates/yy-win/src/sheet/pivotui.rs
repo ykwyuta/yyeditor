@@ -1377,7 +1377,11 @@ fn refresh_db(
             return Some(false);
         }
     };
-    Some(put(&rows))
+    let done = put(&rows);
+    if !done {
+        set_status("更新しませんでした");
+    }
+    Some(done)
 }
 
 /// データベースから読んだ表を、読み直す。
