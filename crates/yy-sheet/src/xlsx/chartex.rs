@@ -477,6 +477,10 @@ pub(super) fn chart_xml(
             ChartKind::Treemap => o.push_str("<cx:layoutPr><cx:parentLabelLayout val=\"overlapping\"/></cx:layoutPr>"),
             ChartKind::Map => {
                 let p = &c.plus;
+                let credit = match &*p.credit {
+                    "" => "Powered by Bing",
+                    c => c,
+                };
                 o.push_str("<cx:layoutPr><cx:geography");
                 for (n, v) in [
                     ("projectionType", &p.projection),
@@ -489,7 +493,7 @@ pub(super) fn chart_xml(
                 let _ = write!(
                     o,
                     " cultureLanguage=\"ja-JP\" cultureRegion=\"JP\" attribution=\"{}\"></cx:geography></cx:layoutPr>",
-                    esc(&p.credit)
+                    esc(credit)
                 );
             }
             _ => {}

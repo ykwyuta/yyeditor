@@ -59,13 +59,13 @@ pub enum ChartKind {
     Surface,
     /// 補助円・補助縦棒の付いた円
     OfPie,
-    /// 塗り分けた地図（描くだけ）
+    /// 国や地域を塗り分けた地図
     Map,
 }
 
 impl ChartKind {
     /// yysheet で作れる種類（メニューの順）。
-    pub const ALL: [ChartKind; 19] = [
+    pub const ALL: [ChartKind; 20] = [
         ChartKind::Column,
         ChartKind::Bar,
         ChartKind::Line,
@@ -85,6 +85,7 @@ impl ChartKind {
         ChartKind::Box,
         ChartKind::Treemap,
         ChartKind::Sunburst,
+        ChartKind::Map,
     ];
 
     pub fn label(self) -> &'static str {
@@ -109,7 +110,7 @@ impl ChartKind {
             ChartKind::Stock => "株価",
             ChartKind::Surface => "等高線",
             ChartKind::OfPie => "補助円グラフ付き円",
-            ChartKind::Map => "マップ",
+            ChartKind::Map => "地図",
         }
     }
 
@@ -917,7 +918,11 @@ pub fn from_selection(
             s.markers = true;
         }
     }
-    let legend = if series.len() > 1 || kind.is_round() || kind == ChartKind::Waterfall {
+    if kind == ChartKind::Map && series[0].cats.is_none() {
+        return Err("地図には、国の名前の列と、その右に数値の列が要ります".into());
+    }
+    let keyed = matches!(kind, ChartKind::Waterfall | ChartKind::Map);
+    let legend = if series.len() > 1 || kind.is_round() || keyed {
         Legend::Right
     } else {
         Legend::None

@@ -801,7 +801,12 @@ fn writes_every_chart_kind() {
             (new.kind, new.stacking, new.legend)
         );
         assert_eq!((&old.title, old.auto_title), (&new.title, new.auto_title));
-        if !old.kind.is_round() && !matches!(old.kind, ChartKind::Treemap | ChartKind::Sunburst) {
+        if !old.kind.is_round()
+            && !matches!(
+                old.kind,
+                ChartKind::Treemap | ChartKind::Sunburst | ChartKind::Map
+            )
+        {
             assert_eq!(old.x_title, new.x_title);
         }
         assert_eq!(old.series.len(), new.series.len());

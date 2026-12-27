@@ -2061,7 +2061,7 @@ pub(super) fn command(id: u16) -> bool {
             if !stacks(k) {
                 c.stacking = Stacking::None;
             }
-            if k.is_round() && c.legend == Legend::None {
+            if (k.is_round() || k == ChartKind::Map) && c.legend == Legend::None {
                 c.legend = Legend::Right;
             }
             c.bars = Bars::of(k, c.stacking);

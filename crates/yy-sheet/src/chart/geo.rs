@@ -1,9 +1,10 @@
 //! 塗り分けた地図のグラフ。
 //!
-//! 土地の形は、Excel がファイルに入れたもの（`cx:geoCache`）だけを使い、外には取りに行かない。形のない
-//! ファイルでは、値の一覧を代わりに出す。
+//! 土地の形は、Excel がファイルに入れたもの（`cx:geoCache`）か、同梱した国の形（[`world`]）を使い、外には
+//! 取りに行かない。どちらにもない名前だけなら、値の一覧を代わりに出す。
 
 use std::io::Read;
+use std::sync::OnceLock;
 
 use flate2::read::DeflateDecoder;
 
@@ -35,6 +36,77 @@ pub struct Geo {
     /// 経度・緯度と場所の番号
     points: Vec<((f32, f32), String)>,
     credit: String,
+    /// 同梱した世界地図か
+    own: bool,
+}
+
+/// 国の形（Natural Earth。パブリック ドメイン）。`tools/world-map/generate.py` で作る。
+static WORLD: &[u8] = include_bytes!("world.bin");
+
+/// 同梱した世界地図。
+fn world() -> Option<&'static Geo> {
+    static MAP: OnceLock<Option<Geo>> = OnceLock::new();
+    MAP.get_or_init(|| read_world(WORLD)).as_ref()
+}
+
+fn read_world(packed: &[u8]) -> Option<Geo> {
+    let mut b = Vec::new();
+    let mut from = DeflateDecoder::new(packed).take(MAX_BYTES);
+    from.read_to_end(&mut b).ok()?;
+    let mut b = b.into_iter();
+    let short = |b: &mut std::vec::IntoIter<u8>| Some(u16::from_le_bytes([b.next()?, b.next()?]));
+    let number = |b: &mut std::vec::IntoIter<u8>| -> Option<i32> {
+        let (mut n, mut shift) = (0u32, 0);
+        loop {
+            let v = b.next()?;
+            n |= u32::from(v & 127).checked_shl(shift)?;
+            if v < 128 {
+                return Some((n >> 1) as i32 ^ -((n & 1) as i32));
+            }
+            shift += 7;
+        }
+    };
+    let mut g = Geo {
+        own: true,
+        ..Geo::default()
+    };
+    for _ in 0..short(&mut b)? {
+        let n = usize::from(short(&mut b)?);
+        let text = String::from_utf8(b.by_ref().take(n).collect()).ok()?;
+        let mut p = Place {
+            id: text.split('|').next()?.to_owned(),
+            names: text.split('|').map(plain).collect(),
+            rings: Vec::new(),
+        };
+        for _ in 0..short(&mut b)? {
+            let n = number(&mut b)?;
+            let (mut x, mut y) = (0i32, 0i32);
+            let mut ring = Vec::new();
+            for _ in 0..n {
+                x = x.checked_add(number(&mut b)?)?;
+                y = y.checked_add(number(&mut b)?)?;
+                ring.push((x as f32 / 100.0, y as f32 / 100.0));
+            }
+            p.rings.push(ring);
+        }
+        g.places.push(p);
+    }
+    Some(g)
+}
+
+/// 使う地図。ファイルの地図より同梱の地図のほうが多くの名前に合えば（項目を変えたとき）、そちらにする。
+fn pick<'a>(c: &'a Chart, d: &Points) -> Option<&'a Geo> {
+    let count = |g: &Geo| d.cats.iter().filter(|n| g.find(n).is_some()).count();
+    let file = c.geo.as_deref();
+    let most = d.cats.iter().filter(|n| !n.is_empty()).count();
+    let had = file.map_or(0, count);
+    if had == most && file.is_some() {
+        return file;
+    }
+    match world() {
+        Some(w) if count(w) > had => Some(w),
+        _ => file,
+    }
 }
 
 fn base64(s: &str) -> Option<Vec<u8>> {
@@ -167,6 +239,25 @@ const ALIASES: &[(&str, &str)] = &[
     ("burma", "myanmar"),
     ("エスワティニ", "eswatini"),
     ("グルジア", "georgia"),
+    ("アイボリーコースト", "côtedivoire"),
+    ("コートジボアール", "côtedivoire"),
+    ("東チモール", "timorleste"),
+    ("マケドニア", "northmacedonia"),
+    ("スワジランド", "eswatini"),
+    ("ボスニア", "bosniaandherzegovina"),
+    ("バチカン市国", "vatican"),
+    ("ヴァチカン", "vatican"),
+    ("ギリシア", "greece"),
+    ("カーボヴェルデ", "caboverde"),
+    ("モンゴル国", "mongolia"),
+    ("アラブ首長国", "unitedarabemirates"),
+    ("コンゴ民主共和国", "democraticrepublicofthecongo"),
+    ("drc", "democraticrepublicofthecongo"),
+    ("サウジ", "saudiarabia"),
+    ("キルギスタン", "kyrgyzstan"),
+    ("ドミニカ国", "dominica"),
+    ("セイシェル", "seychelles"),
+    ("ホンコン", "hongkong"),
 ];
 
 impl Geo {
@@ -313,6 +404,25 @@ impl Geo {
     }
 }
 
+/// 本土と近くの島だけの範囲（離れた領土は、寄せるときに使わない）。
+fn mainland(p: &Place) -> Option<(f32, f32, f32, f32)> {
+    const NEAR: f32 = 15.0;
+    let one = |r: &Vec<(f32, f32)>| {
+        bounds(&Place {
+            rings: vec![r.clone()],
+            ..Place::default()
+        })
+    };
+    let all: Vec<_> = p.rings.iter().filter_map(one).collect();
+    let size = |b: &(f32, f32, f32, f32)| (b.2 - b.0) * (b.3 - b.1);
+    let m = *all.iter().max_by(|a, b| size(a).total_cmp(&size(b)))?;
+    let near = |b: &&(f32, f32, f32, f32)| {
+        b.0 < m.2 + NEAR && b.2 > m.0 - NEAR && b.1 < m.3 + NEAR && b.3 > m.1 - NEAR
+    };
+    (all.iter().filter(near).copied())
+        .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)))
+}
+
 /// 投影。
 #[derive(Clone, Copy, PartialEq)]
 enum Flat {
@@ -431,8 +541,12 @@ pub(super) fn draw(c: &Chart, d: &Points, mut area: Box4, o: &mut Out<'_>) {
         let k = words.iter().position(|x| *x == w.1)?;
         Some(super::layout::color(k))
     };
-    // 凡例
-    if c.legend != Legend::None && !nums.is_empty() {
+    if area.2 - area.0 < 40.0 || area.3 - area.1 < o.height(o.looks.all) * 2.0 {
+        return;
+    }
+    // 凡例（狭ければ出さない）
+    let roomy = area.3 - area.1 > o.height(o.looks.legend) * 5.0;
+    if c.legend != Legend::None && !nums.is_empty() && roomy {
         let look = o.looks.legend;
         let line = o.height(look);
         let format = d.format.as_deref();
@@ -504,7 +618,7 @@ pub(super) fn draw(c: &Chart, d: &Points, mut area: Box4, o: &mut Out<'_>) {
                 look,
             );
         }
-    } else if c.legend != Legend::None {
+    } else if c.legend != Legend::None && nums.is_empty() {
         let entries: Vec<super::layout::Entry> = words
             .iter()
             .enumerate()
@@ -518,7 +632,7 @@ pub(super) fn draw(c: &Chart, d: &Points, mut area: Box4, o: &mut Out<'_>) {
             .collect();
         super::layout::legend(c.legend, &entries, &mut area, o);
     }
-    let Some(g) = &c.geo else {
+    let Some(g) = pick(c, d) else {
         return listed(d, area, &fill, o);
     };
     // データの提供元
@@ -540,8 +654,15 @@ pub(super) fn draw(c: &Chart, d: &Points, mut area: Box4, o: &mut Out<'_>) {
         }
     }
     let boxes: Vec<Option<(f32, f32, f32, f32)>> = g.places.iter().map(bounds).collect();
+    let near: Vec<_> = if g.own {
+        (g.places.iter().zip(&hits))
+            .map(|(p, h)| h.and_then(|_| mainland(p)))
+            .collect()
+    } else {
+        boxes.clone()
+    };
     let around = |only: bool| {
-        (boxes.iter().zip(&hits))
+        (if only { &near } else { &boxes }.iter().zip(&hits))
             .filter(|b| !only || b.1.is_some())
             .filter_map(|b| *b.0)
             .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)))
@@ -598,7 +719,9 @@ pub(super) fn draw(c: &Chart, d: &Points, mut area: Box4, o: &mut Out<'_>) {
     let mut order: Vec<usize> = (0..g.places.len()).collect();
     let size = |i: usize| boxes[i].map_or(0.0, |b| (b.2 - b.0) * (b.3 - b.1));
     order.sort_by(|a, b| {
-        (hits[*a].is_some().cmp(&hits[*b].is_some())).then(size(*b).total_cmp(&size(*a)))
+        // 同梱の地図は重ならず、国の中の国を後から描けばよい
+        let first = |i: usize| !g.own && hits[i].is_some();
+        (first(*a).cmp(&first(*b))).then(size(*b).total_cmp(&size(*a)))
     });
     let mut labels = Vec::new();
     for i in order {
@@ -686,7 +809,7 @@ fn inside(p: &[(f32, f32)], b: Box4) -> Option<Vec<(f32, f32)>> {
 fn listed(d: &Points, area: Box4, fill: &dyn Fn(usize) -> Option<u32>, o: &mut Out<'_>) {
     let look = o.looks.all;
     let line = o.height(look);
-    let head = "地図の形がファイルにないため、値の一覧で表示しています";
+    let head = "この名前の場所の形がないため、値の一覧で表示しています";
     o.text(
         (area.0, area.1, area.2, area.1 + line),
         head,
@@ -694,6 +817,9 @@ fn listed(d: &Points, area: Box4, fill: &dyn Fn(usize) -> Option<u32>, o: &mut O
         look,
     );
     let top = area.1 + line * 1.5;
+    if area.3 - top < line {
+        return;
+    }
     let rows = (((area.3 - top) / (line * 1.3)) as usize).max(1);
     let n = d.cats.len().min(500);
     let cols = n.div_ceil(rows).clamp(1, 6);
@@ -722,6 +848,52 @@ fn listed(d: &Points, area: Box4, fill: &dyn Fn(usize) -> Option<u32>, o: &mut O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn knows_the_countries() {
+        let g = world().unwrap();
+        assert_eq!(g.places.len(), 241);
+        for (n, id) in [
+            ("日本", "JPN"),
+            ("japan", "JPN"),
+            ("JP", "JPN"),
+            ("アメリカ", "USA"),
+            ("U.S.A.", "USA"),
+            ("中国", "CHN"),
+            ("台湾", "TWN"),
+            ("韓国", "KOR"),
+            ("北朝鮮", "PRK"),
+            ("イギリス", "GBR"),
+            ("トルコ", "TUR"),
+            ("コンゴ", "COG"),
+            ("コンゴ民主共和国", "COD"),
+            ("ドミニカ共和国", "DOM"),
+            ("ドミニカ国", "DMA"),
+            ("南アフリカ", "ZAF"),
+            ("シンガポール", "SGP"),
+            ("Czech Republic", "CZE"),
+        ] {
+            let i = g.find(n).unwrap_or_else(|| panic!("{n}"));
+            assert_eq!(g.places[i].id, id, "{n}");
+        }
+        for a in ALIASES {
+            assert!(g.find(a.0).is_some(), "{} がない", a.0);
+        }
+        // 日本の範囲。離れた領土は、寄せる範囲に入れない
+        let b = bounds(&g.places[g.find("日本").unwrap()]).unwrap();
+        assert!(
+            b.0 > 122.0 && b.2 < 154.0 && b.1 > 20.0 && b.3 < 46.0,
+            "{b:?}"
+        );
+        let f = &g.places[g.find("フランス").unwrap()];
+        assert!(bounds(f).unwrap().0 < -50.0 && mainland(f).unwrap().0 > -10.0);
+        for n in (0..WORLD.len()).step_by(999) {
+            read_world(&WORLD[..n]);
+            let mut b = WORLD.to_vec();
+            b[n] ^= 0x55;
+            read_world(&b);
+        }
+    }
 
     #[test]
     fn unpacks_points_and_matches_names() {

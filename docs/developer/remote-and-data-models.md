@@ -34,6 +34,8 @@ CSV取り込み・固定長レイアウト・クエリ・数式・`.yys`保存�
 値・書式のほかのシートの設定（グループ化・入力規則・メモ・リンク・オートフィルター・保護・印刷・スパークライン）は
 [extra](../../crates/yy-sheet/src/extra.rs)の`Extra`にまとめ、`.yys`には`.xlsx`と同じ書き手のXMLで入れます。中身を解釈しない部品
 （拡張など）は、関連する部品ごと`Frag`で持ち、`Elem`で必要な属性だけを直して書き戻します。
+地図のグラフの国の形は[world.bin](../../crates/yy-sheet/src/chart/world.bin)で、Natural Earth（パブリックドメイン）から
+[generate.py](../../tools/world-map/generate.py)で作ります（元のファイルのURLとSHA-256もそこにあります）。
 図の中身の編集は、SmartArtが[smart](../../crates/yy-sheet/src/shape/smart.rs)（項目の構成を変えたら描画済みの部品を外し、Excelに並べ直させる）、
 手書きが[ink](../../crates/yy-sheet/src/shape/ink.rs)（InkMLと、代わりの図形）、フォームの部品が[ctlmake](../../crates/yy-sheet/src/ctlmake.rs)、
 埋め込みが[ole](../../crates/yy-sheet/src/ole.rs)と[cfb](../../crates/yy-sheet/src/cfb.rs)（複合ファイル）です。部品の番号は、図形の`cNvPr`とVMLの番号を

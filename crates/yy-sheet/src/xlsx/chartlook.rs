@@ -830,7 +830,16 @@ pub fn change(old: &Chart, mut new: Chart, book: &Workbook, ctx: &Context, sheet
             let b = s[a..].find("</cx:geography>")? + "</cx:geography>".len();
             Some((a, a + b))
         };
-        if let Some(r) = &old.raw
+        // 名前を変えたら、形の合わない古い地図は捨てる（Excel が開いたときに調べ直す）
+        let kept = |c: &Chart| {
+            c.series
+                .first()
+                .and_then(|s| s.cats.clone())
+                .map(|f| f.text)
+        };
+        if kept(old) != kept(&new) {
+            new.geo = None;
+        } else if let Some(r) = &old.raw
             && let (Some(from), Some(to)) = (part(&r.xml), part(&xml))
         {
             let xml = format!("{}{}{}", &xml[..to.0], &r.xml[from.0..from.1], &xml[to.1..]);
