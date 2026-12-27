@@ -2,6 +2,7 @@
 
 mod calc;
 pub mod data;
+pub mod db;
 pub mod formula;
 pub mod look;
 pub mod outside;

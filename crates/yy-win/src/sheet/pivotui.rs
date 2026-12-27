@@ -1294,8 +1294,84 @@ fn lines(t: &str) -> i16 {
     (t.chars().map(wide).sum::<usize>().div_ceil(48) + 1).clamp(1, 7) as i16
 }
 
+/// データベースにつないで読み直す（相手と命令を、利用者が確かめてから）。`None` は、ファイルを選ぶ。
+fn refresh_db(frame: HWND, id: u32, db: &pivot::db::Db) -> Option<bool> {
+    let r = match db.ready() {
+        Ok(r) => r,
+        Err(e) => {
+            info_box(
+                frame,
+                &format!(
+                    "接続「{}」は使えません。\n{e}。\n\nデータを書き出したファイルを選んで更新できます。",
+                    db.name
+                ),
+            );
+            return None;
+        }
+    };
+    let mut f = Form::new("データベースのデータで更新");
+    let place = if r.place.is_empty() {
+        &db.name
+    } else {
+        &r.place
+    };
+    let about = format!("つなぐ相手: {}", place.replace('\\', "\\\u{200B}"));
+    f.note(&about, lines(&about));
+    let sql: String = r.sql.split_whitespace().collect::<Vec<_>>().join(" ");
+    let more = if sql.chars().count() > 300 { "…" } else { "" };
+    let sql = format!(
+        "読む命令: {}{more}",
+        sql.chars().take(300).collect::<String>()
+    );
+    f.note(&sql, lines(&sql));
+    f.note(
+        "この相手と命令は、ブックに書いてあったものです。心当たりのないブックなら、つながないでください。",
+        2,
+    );
+    let login = r.login.as_ref().map(|u| {
+        let k = (f.text("利用者の名前(&U):", u), f.secret("合い言葉(&P):"));
+        f.note("名前と合い言葉は、今 1 回だけ使います。保存しません。", 1);
+        k
+    });
+    let other = f.button("ファイルを選ぶ...");
+    f.ok("つないで更新");
+    let Some(a) = f.show(frame, &|_| Ok(())) else {
+        return Some(false);
+    };
+    if a.button == Some(other) {
+        return None;
+    }
+    let login = login.map_or(Default::default(), |(u, p)| {
+        (a.text(u).trim().to_owned(), a.text(p).to_owned())
+    });
+    set_status("データベースにつないでいます…（Esc で中止）");
+    let got = crate::remote::wait(&set_status, move |w| {
+        super::dbread::read(&r, &login, &|n| {
+            w.report(format!("読んでいます… {n} 行（Esc で中止）"));
+            !w.cancelled()
+        })
+    });
+    let rows = match got {
+        Ok(r) => r,
+        Err(e) => {
+            set_status("更新しませんでした");
+            error_box(frame, &format!("データベースから読めませんでした。\n{e}"));
+            return Some(false);
+        }
+    };
+    let ok = with(|a| {
+        a.pivot_run(&|b, ctx, force| pivot::outside::refresh_with(b, ctx, id, &rows, force))
+    });
+    Some(ok == Some(true))
+}
+
 /// ブックの外のデータを読み直す（読むファイルを、利用者が確かめてから）。
 fn refresh_outside(frame: HWND, id: u32, from: &Origin) -> bool {
+    if let Origin::Db(db) = from
+        && let Some(done) = refresh_db(frame, id, db)
+    {
+        return done;
+    }
     let shown = |t: &str| with(|a| links::path_of(t, a.doc.path.as_deref())).flatten();
     let (path, place, about) = match from {
         Origin::File { target, place } => {
@@ -1310,13 +1386,20 @@ fn refresh_outside(frame: HWND, id: u32, from: &Origin) -> bool {
             };
             (p, place.clone(), text)
         }
-        Origin::Other(t) => (
-            None,
-            pivot::outside::Place::default(),
-            format!(
-                "もとのデータの接続: {t}。データベースなどには直接つなぎません。同じ見出しのデータを書き出したファイルを選んでください。"
-            ),
-        ),
+        Origin::Other(_) | Origin::Db(_) => {
+            let t = match from {
+                Origin::Db(d) => &d.name,
+                Origin::Other(t) => t,
+                _ => "",
+            };
+            (
+                None,
+                pivot::outside::Place::default(),
+                format!(
+                    "もとのデータの接続: {t}。同じ見出しのデータを書き出したファイルを選んでください。"
+                ),
+            )
+        }
         _ => return false,
     };
     let names = with(|a| {
@@ -1378,7 +1461,7 @@ fn refresh() {
     let Some(n) = now() else { return };
     let id = n.t.cache;
     let from = origin(id);
-    if matches!(from, Origin::File { .. } | Origin::Other(_)) {
+    if matches!(from, Origin::File { .. } | Origin::Db(_) | Origin::Other(_)) {
         if refresh_outside(n.frame, id, &from) {
             set_status("外のデータを読み直しました");
         }

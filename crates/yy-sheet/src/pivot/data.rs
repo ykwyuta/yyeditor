@@ -38,6 +38,61 @@ pub enum Key {
     Err(Arc<str>),
 }
 
+/// ほかのところ（データベースなど）から読んだ 1 列。日付は 1900 年からの番号。
+#[derive(Clone, Debug, Default)]
+pub struct Given {
+    pub name: String,
+    pub keys: Vec<Key>,
+}
+
+/// 読んだ列を、もとの表の列にする。空・同じ名前の見出しは、番号を付けて分ける。
+pub(super) fn of_given(list: Vec<Given>, sys: DateSystem) -> io::Result<Vec<Col>> {
+    let rows = list.first().map_or(0, |c| c.keys.len());
+    if rows == 0 {
+        return err("読んだデータに行がありません");
+    }
+    if rows as u64 * list.len() as u64 > MAX_CELLS || list.len() > MAX_FIELDS {
+        return err("読んだデータが大きすぎます");
+    }
+    let mut out: Vec<Col> = Vec::new();
+    for (i, g) in list.into_iter().enumerate() {
+        let base = match g.name.trim() {
+            "" => format!("列{}", i + 1),
+            n => n.to_owned(),
+        };
+        let free = |n: &str| !out.iter().any(|x| yy_formula::eq_text(&x.name, n));
+        let name = if free(&base) {
+            base
+        } else {
+            (2..)
+                .map(|k| format!("{base}{k}"))
+                .find(|n| free(n))
+                .unwrap_or_default()
+        };
+        let mut col = Col::new(name.into());
+        col.raw = g.keys;
+        col.raw.resize(rows, Key::Blank);
+        let (mut any, mut time) = (false, false);
+        for k in &mut col.raw {
+            let Key::Date(n) = k else { continue };
+            if sys == DateSystem::D1904 {
+                *n -= 1462.0;
+            }
+            if datetime_from_serial(sys, *n).is_none() {
+                *k = Key::Num(*n);
+                continue;
+            }
+            any = true;
+            time |= n.fract() != 0.0;
+        }
+        if any {
+            col.fmt = Some(if time { "yyyy/m/d h:mm" } else { "yyyy/m/d" }.into());
+        }
+        out.push(col);
+    }
+    Ok(out)
+}
+
 /// 同じ項目かを比べるための形。
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Id {

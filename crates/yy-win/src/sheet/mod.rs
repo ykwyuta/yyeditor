@@ -17,6 +17,7 @@ mod clipui;
 mod condui;
 mod contentui;
 mod ctlui;
+mod dbread;
 mod delimui;
 mod entry;
 mod fillhandle;

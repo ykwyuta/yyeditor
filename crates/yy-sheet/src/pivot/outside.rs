@@ -4,7 +4,8 @@
 
 use std::io;
 
-use super::data::{self, Data};
+use super::data::{self, Data, Given};
+use super::db::Db;
 use super::{commit, err, read_table, users};
 use crate::shape::Target;
 use crate::style::Rect;
@@ -22,7 +23,9 @@ pub enum Origin {
         target: String,
         place: Place,
     },
-    /// 直接は読めないもの（データベースなど。画面に出す説明）
+    /// データベース
+    Db(Db),
+    /// 直接は読めないもの（画面に出す説明）
     Other(String),
     /// データ モデル・分析サービス（行ごとのデータを持たない）
     Model,
@@ -160,6 +163,11 @@ fn origin_of(book: &Workbook, d: &Data, links: &[crate::shape::Link]) -> Origin 
             place,
         };
     }
+    if let Some(d) = db
+        && let Some(x) = Db::new(&name, &text, &d.str("command"), &d.str("commandType"))
+    {
+        return Origin::Db(x);
+    }
     // つなぎ方の文字列には秘密が入ることがあるので、場所だけを出す
     let place = from.filter(|p| !p.is_empty() && !p.starts_with('$'));
     Origin::Other(match place {
@@ -256,6 +264,41 @@ pub fn refresh_from(
     (sheet, area): (usize, Rect),
     force: bool,
 ) -> io::Result<()> {
+    let sys = book.date_system;
+    let read = || data::read_other(from, ctx, sheet, area, sys);
+    refresh_by(book, ctx, id, read, force)
+}
+
+/// データベースから読んだ `rows` で、使っているピボットテーブルを計算し直す。
+pub fn refresh_with(
+    book: &mut Workbook,
+    ctx: &Context,
+    id: u32,
+    rows: &[Given],
+    force: bool,
+) -> io::Result<()> {
+    let k = super::cache_at(book, id)?;
+    let d = Data::read(&book.caches[k], book.date_system, false)?;
+    let has = |n: &str| rows.iter().any(|g| yy_formula::eq_text(g.name.trim(), n));
+    let need = d.cols.iter().filter(|c| c.real);
+    let lost: Vec<&str> = need.map(|c| &*c.name).filter(|n| !has(n)).collect();
+    if !lost.is_empty() {
+        return err(&format!(
+            "ピボットテーブルの使う列「{}」が、読んだデータにありません",
+            lost.join("」「")
+        ));
+    }
+    let sys = book.date_system;
+    refresh_by(book, ctx, id, || data::of_given(rows.to_vec(), sys), force)
+}
+
+fn refresh_by(
+    book: &mut Workbook,
+    ctx: &Context,
+    id: u32,
+    read: impl FnOnce() -> io::Result<Vec<data::Col>>,
+    force: bool,
+) -> io::Result<()> {
     let k = super::cache_at(book, id)?;
     let mut d = Data::read(&book.caches[k], book.date_system, false)?;
     if d.is_model() {
@@ -266,8 +309,7 @@ pub fn refresh_from(
     for &(s, p) in &list {
         tables.push(read_table(book, s, p)?);
     }
-    let fresh = data::read_other(from, ctx, sheet, area, d.sys)?;
-    d.absorb(fresh, &super::listed(&tables))?;
+    d.absorb(read()?, &super::listed(&tables))?;
     let list = list.into_iter().zip(tables).collect();
     commit(book, ctx, &mut d, k, list, force)
 }
