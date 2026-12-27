@@ -7,6 +7,7 @@ mod compose;
 mod edit;
 mod geometry;
 mod handles;
+pub mod ink;
 pub mod layout;
 mod node;
 mod sites;
@@ -20,8 +21,8 @@ pub use compose::{
     MAX_IMAGE, Member, Spot, can_group, group, image_type, is_group, join_sites, leaves_upright,
     picture, route, ungroup,
 };
-pub(crate) use edit::next_id;
 pub use edit::{Edit, Joins, KINDS, Kind, create, edit, joins, keeps_aspect, look, renumber, text};
+pub(crate) use edit::{ids, set_id};
 pub use layout::{handle_drag, handle_points, hit, is_line, layout, sideways, text_box};
 pub use view::Look;
 pub(crate) use view::view;

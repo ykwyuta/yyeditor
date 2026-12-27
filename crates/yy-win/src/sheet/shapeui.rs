@@ -782,7 +782,7 @@ impl App {
         Kinds {
             count: list.len(),
             text: list.iter().any(|i| shape::text(&s[*i]).is_some()),
-            line: list.iter().all(|i| shape::is_line(&s[*i])),
+            line: (list.iter()).all(|i| shape::is_line(&s[*i]) || s[*i].sort() == shape::Sort::Ink),
             width: list
                 .first()
                 .and_then(|i| Some(s[*i].view.parts.first()?.line?.width)),
@@ -933,6 +933,11 @@ pub(super) fn insert_menu() -> Result<HMENU> {
             h.0 as usize,
             &HSTRING::from("フォームの部品(&O)"),
         )?;
+        let h = CreatePopupMenu()?;
+        for (id, name) in super::inkui::MENU {
+            AppendMenuW(h, MF_STRING, usize::from(id), &HSTRING::from(name))?;
+        }
+        AppendMenuW(m, MF_POPUP, h.0 as usize, &HSTRING::from("手書き(&D)"))?;
         Ok(m)
     }
 }
@@ -1002,7 +1007,7 @@ pub(super) fn command(id: u16) -> bool {
     if super::picui::command(id) {
         return true;
     }
-    if super::contentui::command(id) {
+    if super::inkui::command(id) || super::contentui::command(id) {
         return true;
     }
     if id == super::ctlui::ID_SETUP {

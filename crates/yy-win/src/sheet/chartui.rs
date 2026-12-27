@@ -141,6 +141,9 @@ pub(super) struct Charts {
     pub(super) sites: Vec<(f32, f32)>,
     /// 作ろうとしている図形（種類の番号）
     pub(super) draft: Option<usize>,
+    /// 手書きの途中の跡（DIP）と、ペンの設定
+    pub(super) track: Vec<(f32, f32)>,
+    pub(super) pens: super::inkui::Pens,
     /// 文字の編集
     pub(super) text: Option<TextEdit>,
     /// 写した図
@@ -502,6 +505,21 @@ impl App {
             return;
         }
         self.place_all();
+        if let Some(line) = self.ink_shown() {
+            // 線は、画面の位置で持っている
+            let at = (
+                0.0,
+                0.0,
+                self.painter.to_dip(self.size_px.0),
+                self.painter.to_dip(self.size_px.1),
+            );
+            self.painter.charts.push(ChartBox {
+                at,
+                clip: None,
+                content: Picture::Shape(Arc::new(vec![line])),
+                marks: None,
+            });
+        }
     }
 
     fn place_all(&mut self) {
@@ -848,6 +866,10 @@ impl App {
             }
             self.end_edit(true);
             self.charts.selected.clear();
+            if self.inking() {
+                self.charts.track = vec![start];
+                self.invalidate();
+            }
             self.drag = Some(Drag::Chart(Moving::draw(start)));
             return true;
         }
@@ -951,6 +973,13 @@ impl App {
             return;
         };
         m.now = (self.painter.to_dip(x), self.painter.to_dip(y));
+        if m.how == How::Draw && self.inking() {
+            if self.charts.track.last() != Some(&m.now) && self.charts.track.len() < 20_000 {
+                self.charts.track.push(m.now);
+                self.invalidate();
+            }
+            return;
+        }
         let d = (m.now.0 - m.start.0, m.now.1 - m.start.1);
         if !m.moved && d.0.abs() + d.1.abs() < 2.0 {
             return;
@@ -1069,6 +1098,7 @@ impl App {
         self.charts.live.clear();
         self.charts.adjust = None;
         self.charts.sites.clear();
+        self.charts.track.clear();
         self.charts.thumb = None;
         self.charts.span = None;
         self.charts.items.clear();
@@ -1090,6 +1120,10 @@ impl App {
                 return;
             }
             self.thumb_drop();
+            return;
+        }
+        if m.how == How::Draw && self.inking() {
+            self.ink_drop();
             return;
         }
         if m.how == How::Draw {

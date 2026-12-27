@@ -1,5 +1,7 @@
-//! 図の中身（SmartArt の項目など）の編集。
+//! 図の中身（SmartArt の項目・埋め込みオブジェクトのファイル）の編集。
 
+use yy_sheet::controls::Kind;
+use yy_sheet::ole::{self, Content};
 use yy_sheet::shape::Sort;
 use yy_sheet::shape::smart::{self, Item, MAX_ITEMS};
 
@@ -15,13 +17,13 @@ const BREAK: char = '↵';
 const EMPTY: &str = "[テキスト]";
 
 impl App {
-    /// 中身を編集できる図を 1 つだけ選んでいれば、番号と種類。
-    pub(super) fn picked_content(&self) -> Option<(usize, Sort)> {
+    /// 中身を編集できる図を 1 つだけ選んでいれば、番号。
+    pub(super) fn picked_content(&self) -> Option<usize> {
         let [Pick::Shape(i)] = self.picked()[..] else {
             return None;
         };
-        let sort = self.sheet().shapes[i].sort();
-        matches!(sort, Sort::SmartArt).then_some((i, sort))
+        let ole = || self.props(i).is_some_and(|p| p.kind == Kind::Ole);
+        (self.sheet().shapes[i].sort() == Sort::SmartArt || ole()).then_some(i)
     }
 }
 
@@ -100,15 +102,212 @@ fn smart_art(i: usize) {
     });
 }
 
+/// 関連付けられたアプリで開いてよい種類（プログラムやマクロを動かさないもの）。
+const OPENS: [&str; 22] = [
+    "docx", "doc", "rtf", "odt", "xlsx", "xls", "ods", "pptx", "ppt", "odp", "vsdx", "vsd", "pdf",
+    "txt", "csv", "tsv", "png", "jpg", "jpeg", "gif", "bmp", "tif",
+];
+
+/// 取り出すファイルの名前（使えない文字は `_`）。
+fn file_name(c: &Content) -> String {
+    let name = c.name.as_deref().unwrap_or("埋め込みオブジェクト");
+    let mut s: String = (name.chars().take(120))
+        .map(|c| match c {
+            '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    let len = s.trim_end_matches(['.', ' ']).len();
+    s.truncate(len);
+    if !c.ext.is_empty() && !s.to_lowercase().ends_with(&format!(".{}", c.ext)) {
+        s = format!("{s}.{}", c.ext);
+    }
+    s
+}
+
+fn embedded(id: u32) {
+    let found = with(|a| {
+        let list = &a.sheet().extra.controls;
+        let c = ole::content(list.iter().find(|c| c.id == id)?);
+        Some((a.frame, c))
+    });
+    let Some((frame, c)) = found.flatten() else {
+        return;
+    };
+    let Some(c) = c else {
+        error_box(
+            frame,
+            "このオブジェクトの中身は取り出せません（ほかのファイルへのリンクか、作ったアプリだけが読める形です）。",
+        );
+        return;
+    };
+    let name = file_name(&c);
+    let opens = OPENS.contains(&&*c.ext);
+    let mut f = Form::new("埋め込みオブジェクトの中身");
+    f.note(&format!("{name}（{} バイト）", c.bytes.len()), 1);
+    let mut all = Vec::new();
+    if opens {
+        all.push("アプリで開いて編集する");
+    }
+    all.push("ファイルに取り出す");
+    all.push("ファイルの内容で置き換える");
+    let k = f.choice("操作(&A):", &all, 0);
+    if !opens {
+        f.note(
+            "この種類のファイルは、安全のため、ここからは開きません。",
+            1,
+        );
+    }
+    f.note(
+        "中身を替えても、シートに見えている絵は変わりません（Excel でオブジェクトを開くと、作り直されます）。",
+        2,
+    );
+    let Some(a) = f.show(frame, &|_| Ok(())) else {
+        return;
+    };
+    match a.pick(k) + usize::from(!opens) {
+        0 => open_embedded(frame, id, &c, &name),
+        1 => {
+            if let Some(p) = pick_target(frame, &name, &c.ext) {
+                match std::fs::write(&p, &c.bytes) {
+                    Ok(()) => set_status(&format!("{} に取り出しました", p.display())),
+                    Err(e) => error_box(frame, &format!("取り出せませんでした: {e}")),
+                }
+            }
+        }
+        _ => {
+            let pattern = match &*c.ext {
+                "" => "*.*".to_owned(),
+                e => format!("*.{e}"),
+            };
+            if let Some(p) = super::fixedui::pick_file(frame, &[("同じ種類のファイル", &pattern)])
+            {
+                take(frame, id, &c, &p);
+            }
+        }
+    }
+}
+
+/// 取り出して開き、編集が終わったら取り込む。
+fn open_embedded(frame: HWND, id: u32, c: &Content, name: &str) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("yysheet-object-{}-{n}", std::process::id()));
+    let path = dir.join(name);
+    let made = std::fs::create_dir(&dir).and_then(|()| std::fs::write(&path, &c.bytes));
+    if let Err(e) = made {
+        error_box(frame, &format!("一時ファイルを作れませんでした: {e}"));
+        return;
+    }
+    let r = unsafe {
+        windows::Win32::UI::Shell::ShellExecuteW(
+            Some(frame),
+            w!("open"),
+            &HSTRING::from(path.as_path()),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        )
+    };
+    if r.0 as usize <= 32 {
+        error_box(
+            frame,
+            &format!("「{name}」を開くアプリがありませんでした。"),
+        );
+    } else {
+        let mut f = Form::new("埋め込みオブジェクトの編集");
+        f.note(
+            &format!("「{name}」をアプリで開きました。編集が終わったら、上書き保存してアプリを閉じ、「取り込む」を押してください。"),
+            3,
+        );
+        f.ok("取り込む");
+        if f.show(frame, &|_| Ok(())).is_some() {
+            take(frame, id, c, &path);
+        }
+    }
+    // 自分で作ったものだけを消す（まだ開いていれば残る）
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir(&dir);
+}
+
+/// ファイルの内容を、オブジェクトの中身にする。
+fn take(frame: HWND, id: u32, old: &Content, path: &Path) {
+    /// 取り込む大きさの上限。
+    const MOST: u64 = 256 << 20;
+    let read = || -> std::result::Result<Vec<u8>, String> {
+        let ext = path.extension().unwrap_or_default().to_string_lossy();
+        if !ext.eq_ignore_ascii_case(&old.ext) {
+            return Err(format!(
+                "元と同じ種類（.{}）のファイルを選んでください。",
+                old.ext
+            ));
+        }
+        let size = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
+        if size > MOST {
+            return Err("ファイルが大きすぎます（256 MB まで）。".into());
+        }
+        if size == 0 && !old.bytes.is_empty() {
+            return Err("ファイルが空です。".into());
+        }
+        std::fs::read(path).map_err(|e| e.to_string())
+    };
+    let bytes = match read() {
+        Ok(b) => b,
+        Err(e) => {
+            error_box(frame, &format!("取り込めませんでした: {e}"));
+            return;
+        }
+    };
+    if bytes == old.bytes {
+        set_status("中身は変わっていません");
+        return;
+    }
+    let mut done = false;
+    with(|a| {
+        a.objects_edit("オブジェクトの中身を変えられ", |s| {
+            let x = Arc::make_mut(&mut s.extra);
+            if let Some(c) = x.controls.iter_mut().find(|c| c.id == id) {
+                done = ole::set_content(c, bytes);
+            }
+        });
+    });
+    if done {
+        set_status("オブジェクトの中身を変えました");
+    } else {
+        error_box(
+            frame,
+            "このファイルの内容は、オブジェクトの中身にできませんでした。",
+        );
+    }
+}
+
+fn pick_target(owner: HWND, name: &str, ext: &str) -> Option<PathBuf> {
+    unsafe {
+        let d: IFileSaveDialog =
+            CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        if !ext.is_empty() {
+            let _ = d.SetDefaultExtension(&HSTRING::from(ext));
+        }
+        let _ = d.SetFileName(&HSTRING::from(name));
+        d.Show(Some(owner)).ok()?;
+        file_dialog_result(d.GetResult().ok()?)
+    }
+}
+
 pub(super) fn command(id: u16) -> bool {
     if id != ID_CONTENT {
         return false;
     }
-    if let Some((i, sort)) = with(|a| a.picked_content()).flatten() {
-        match sort {
-            Sort::SmartArt => smart_art(i),
-            _ => {}
-        }
+    let picked = with(|a| {
+        let i = a.picked_content()?;
+        Some((i, a.sheet().shapes[i].sort()))
+    });
+    match picked.flatten() {
+        Some((i, Sort::SmartArt)) => smart_art(i),
+        Some((_, Sort::Control(id))) => embedded(id),
+        _ => {}
     }
     true
 }
@@ -123,5 +322,20 @@ mod tests {
         let l: Vec<(usize, &str)> = items.iter().map(|i| (i.level, &*i.text)).collect();
         assert_eq!(l, [(0, "a"), (1, "b"), (2, "c\nd"), (1, "e"), (0, "")]);
         assert_eq!(read(&written(&items)), items);
+    }
+
+    #[test]
+    fn names_taken_files_safely() {
+        let name = |n: Option<&str>, ext: &str| {
+            file_name(&Content {
+                name: n.map(str::to_owned),
+                ext: ext.into(),
+                bytes: Vec::new(),
+            })
+        };
+        assert_eq!(name(Some("a:b|c.txt"), "txt"), "a_b_c.txt");
+        assert_eq!(name(Some("メモ.TXT. "), "txt"), "メモ.TXT");
+        assert_eq!(name(None, "docx"), "埋め込みオブジェクト.docx");
+        assert_eq!(name(Some(".."), "txt"), ".txt");
     }
 }

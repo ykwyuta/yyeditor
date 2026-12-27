@@ -694,6 +694,13 @@ fn set_text(body: &mut El, a: &str, new: &str) {
 
 /// 図形を変える。読めない XML・変えるところのない図形なら `false`。
 pub fn edit(o: &mut Object, look: &Look, what: &Edit) -> bool {
+    if o.sort() == super::Sort::Ink {
+        return match what {
+            Edit::Line(Some(c)) => super::ink::restyle(o, Some(*c), None, look),
+            Edit::Width(w) => super::ink::restyle(o, None, Some(*w), look),
+            _ => false,
+        };
+    }
     let Some(mut root) = El::parse(&o.xml) else {
         return false;
     };
@@ -920,25 +927,39 @@ pub fn keeps_aspect(o: &Object) -> bool {
     o.xml.contains("noChangeAspect=\"1\"")
 }
 
-/// 図形の番号の、一番大きいもの。
-/// 次に作る図形の番号。
-pub(crate) fn next_id(list: &[Object]) -> u64 {
-    top_id(list) + 1
+/// 使っている図形の番号（コントロールの、古い形式の図の番号も含む）。
+pub(crate) fn ids(list: &[Object]) -> Vec<u32> {
+    let mut out = Vec::new();
+    for o in list {
+        out.extend(crate::xlsx::control_id(&o.xml));
+        if let Some(mut r) = El::parse(&o.xml) {
+            r.each(&mut |e| {
+                if e.name() == "cNvPr" {
+                    out.extend(e.attr("id").and_then(|i| i.parse::<u32>().ok()));
+                }
+            });
+        }
+    }
+    out
+}
+
+/// 1 つだけの図形の番号を変える。
+pub(crate) fn set_id(xml: &str, id: u32) -> Option<String> {
+    let mut r = El::parse(xml)?;
+    let mut done = false;
+    r.each(&mut |e| {
+        if e.name() == "cNvPr" && !done {
+            e.set("id", Some(&id.to_string()));
+            done = true;
+        }
+    });
+    let mut out = String::with_capacity(xml.len());
+    r.write(&mut out);
+    Some(out)
 }
 
 pub(super) fn top_id(list: &[Object]) -> u64 {
-    let ids = list.iter().filter_map(|o| El::parse(&o.xml)).map(|mut r| {
-        let mut top = 1;
-        r.each(&mut |e| {
-            if e.name() == "cNvPr"
-                && let Some(i) = e.attr("id").and_then(|i| i.parse::<u32>().ok())
-            {
-                top = top.max(u64::from(i));
-            }
-        });
-        top
-    });
-    ids.max().unwrap_or(1)
+    ids(list).into_iter().max().map_or(1, u64::from).max(1)
 }
 
 /// `there` に加える図形に、重ならない番号と名前を付ける。写した図形どうしのつながりは保ち、

@@ -188,7 +188,7 @@ impl App {
         ));
     }
 
-    fn props(&self, i: usize) -> Option<Props> {
+    pub(super) fn props(&self, i: usize) -> Option<Props> {
         let o = self.sheet().shapes.get(i)?;
         self.doc.book.control_props(&self.ctx, self.sheet, o)
     }

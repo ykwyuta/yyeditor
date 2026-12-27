@@ -25,6 +25,7 @@ mod fixedui;
 mod form;
 mod format;
 mod frame;
+mod inkui;
 mod linkui;
 mod look;
 mod multiui;

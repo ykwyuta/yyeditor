@@ -383,13 +383,17 @@ impl Workbook {
             v.chain(x.controls.iter().map(|c| c.id)).collect()
         };
         let all: HashSet<u32> = self.sheets.iter().flat_map(|s| ids(&s.extra)).collect();
-        let own = ids(&self.sheets[sheet].extra).into_iter().max();
-        if let Some(n) = own.and_then(|n| n.checked_add(1))
-            && n % 1024 != 0
-            && !all.contains(&n)
+        let s = &self.sheets[sheet];
+        // ほかの図形の番号とも重ならないようにする
+        let drawn: HashSet<u32> = crate::shape::ids(&s.shapes).into_iter().collect();
+        if let Some(own) = ids(&s.extra).into_iter().max()
+            && let Some(n) = (own.saturating_add(1)..)
+                .take_while(|n| n % 1024 != 0)
+                .find(|n| !all.contains(n) && !drawn.contains(n))
         {
             return n;
         }
+        let all: HashSet<u32> = all.union(&drawn).copied().collect();
         let used: HashSet<u32> = all.iter().map(|n| n / 1024).collect();
         let block = (1..).find(|b| !used.contains(b)).unwrap_or(1);
         block * 1024 + 1
@@ -406,10 +410,9 @@ impl Workbook {
         let l = known(kind)?;
         let id = self.free_control(sheet);
         let s = &mut self.sheets[sheet];
-        let shape = crate::shape::next_id(&s.shapes);
         let n = 1 + s.extra.controls.iter().filter(|c| !c.ole).count();
         let (_, _, w, h) = s.object_box(&from, &to);
-        let xml = xml_of(kind, &l, id, shape, n, (w, h));
+        let xml = xml_of(kind, &l, id, u64::from(id), n, (w, h));
         let px = |part: f32, all: f64| (f64::from(part) * all / PX).round() as i64;
         let at = |c: &Corner| {
             let (r, k) = (c.row, c.col);
@@ -615,7 +618,8 @@ impl Workbook {
                 c.id = new;
                 let s = &mut self.sheets[i];
                 let o = &mut Arc::make_mut(&mut s.shapes)[k];
-                o.xml = o.xml.replace(&a, &b).into();
+                let xml = o.xml.replace(&a, &b);
+                o.xml = crate::shape::set_id(&xml, new).unwrap_or(xml).into();
                 o.view = Arc::new(crate::shape::view(&o.xml, &o.links, &look));
                 let x = Arc::make_mut(&mut s.extra);
                 x.controls.push(c);

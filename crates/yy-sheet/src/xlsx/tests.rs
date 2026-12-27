@@ -1695,6 +1695,12 @@ fn makes_form_controls() {
         assert_eq!(ids.len(), b.sheets[0].extra.controls.len());
         let last = b.sheets[0].shapes.len() - 1;
         assert_eq!(last, had + kinds.len());
+        let id = format!(
+            "cNvPr id=\"{}\"",
+            b.sheets[0].extra.controls.last().unwrap().id
+        );
+        let same = b.sheets[0].shapes.iter().filter(|o| o.xml.contains(&id));
+        assert_eq!(same.count(), 1);
         let look = crate::shape::look(&b);
         let o = b.sheets[0].shapes[last].clone();
         let (_, mut s) = b.control_setup(&ctx, 0, &o).unwrap();
@@ -1767,5 +1773,43 @@ fn edits_smart_art() {
                 .iter()
                 .all(|o| o.view.parts.len() > 2)
         );
+    }
+}
+
+/// `YY_OLE` のブックの、埋め込みオブジェクトの中身を差し替える（`one_` を付けて書く）。
+#[test]
+fn replaces_embedded_objects() {
+    let Some(dir) = std::env::var_os("YY_OLE").map(std::path::PathBuf::from) else {
+        return;
+    };
+    let ctx = Context::new(1 << 30, std::env::temp_dir());
+    for f in std::fs::read_dir(&dir).unwrap() {
+        let f = f.unwrap().path();
+        let name = f.file_name().unwrap().to_string_lossy().into_owned();
+        if !name.starts_with("in_") {
+            continue;
+        }
+        let mut b = open(&ctx, &f, &mut |_, _| true).unwrap().book;
+        for s in &mut b.sheets {
+            let x = Arc::make_mut(&mut s.extra);
+            for c in x.controls.iter_mut().filter(|c| c.ole) {
+                let old = crate::ole::content(c);
+                let Some(old) = old else {
+                    println!("{name} {}: 読めない", c.id);
+                    continue;
+                };
+                let new = std::fs::read(dir.join(format!("new.{}", old.ext)));
+                println!(
+                    "{name} {}: {:?} .{} {}",
+                    c.id,
+                    old.name,
+                    old.ext,
+                    old.bytes.len()
+                );
+                assert!(crate::ole::set_content(c, new.unwrap()));
+            }
+        }
+        let out = dir.join(format!("one_{name}"));
+        save(&ctx, &b, 0, &out, &mut |_, _| true).unwrap();
     }
 }
