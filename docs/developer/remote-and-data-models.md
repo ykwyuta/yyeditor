@@ -33,7 +33,11 @@ CSV取り込み・固定長レイアウト・クエリ・数式・`.yys`保存�
 引き継げないものは種類ごとに集め、開いたとき・上書きするときに画面が知らせます。
 値・書式のほかのシートの設定（グループ化・入力規則・メモ・リンク・オートフィルター・保護・印刷・スパークライン）は
 [extra](../../crates/yy-sheet/src/extra.rs)の`Extra`にまとめ、`.yys`には`.xlsx`と同じ書き手のXMLで入れます。中身を解釈しない部品
-（SmartArt・埋め込みのオブジェクト・拡張）は、関連する部品ごと`Frag`で持ち、`Elem`で必要な属性だけを直して書き戻します。
+（拡張など）は、関連する部品ごと`Frag`で持ち、`Elem`で必要な属性だけを直して書き戻します。
+図の中身の編集は、SmartArtが[smart](../../crates/yy-sheet/src/shape/smart.rs)（項目の構成を変えたら描画済みの部品を外し、Excelに並べ直させる）、
+手書きが[ink](../../crates/yy-sheet/src/shape/ink.rs)（InkMLと、代わりの図形）、フォームの部品が[ctlmake](../../crates/yy-sheet/src/ctlmake.rs)、
+埋め込みが[ole](../../crates/yy-sheet/src/ole.rs)と[cfb](../../crates/yy-sheet/src/cfb.rs)（複合ファイル）です。部品の番号は、図形の`cNvPr`とVMLの番号を
+同じにし、ほかの図形と重ねません（重なるとExcelが片方を読みません）。
 [pivot](../../crates/yy-sheet/src/pivot/mod.rs)はピボットテーブルで、元のXMLを正とし、`Table`（配置）と`Data`（キャッシュ）を読んで
 計算し、変えたところをXMLに戻します。結果はExcelが書いたセルと突き合わせます（`YY_PIVOTS`にブックを並べて`pivot::`の試験を動かす）。
 [slicer](../../crates/yy-sheet/src/slicer.rs)の部品は、画面の設定がシート側、選んだ項目がブック側にあり、図の名前でつながります。

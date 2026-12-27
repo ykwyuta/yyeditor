@@ -437,9 +437,8 @@ pub fn open(ctx: &Context, path: &Path, progress: Progress<'_>) -> io::Result<Lo
     }
     let mut outside = false;
     for r in &links {
-        match r.kind.as_str() {
-            "connections" => outside = true,
-            _ => {}
+        if r.kind == "connections" {
+            outside = true;
         }
     }
     let macros = links.iter().any(|r| r.kind == "vbaProject");

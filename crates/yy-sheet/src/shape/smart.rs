@@ -1056,7 +1056,8 @@ fn tree(t: &Tree, (w, h): (f64, f64), side: bool, hang: bool) -> Vec<Shape> {
     let mut out = Vec::new();
     let mut lines = Vec::new();
     // (項目, 場所の始まり, 深さ, 上の項目の中心)
-    let mut open: Vec<(usize, f64, f64, Option<(f64, f64)>)> = Vec::new();
+    type Open = (usize, f64, f64, Option<(f64, f64)>);
+    let mut open: Vec<Open> = Vec::new();
     let mut at = (across - used) / 2.0;
     for i in &t.top {
         open.push((*i, at, 0.0, None));

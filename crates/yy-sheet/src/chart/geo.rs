@@ -605,7 +605,7 @@ pub(super) fn draw(c: &Chart, d: &Points, mut area: Box4, o: &mut Out<'_>) {
         if hits[i].is_none() && c.plus.region == "dataOnly" {
             continue;
         }
-        let paint = hits[i].and_then(&fill).unwrap_or(0xDF_DFDF);
+        let paint = hits[i].and_then(fill).unwrap_or(0xDF_DFDF);
         let mut big: Option<(f32, (f32, f32))> = None;
         for r in &g.places[i].rings {
             // 画面で見分けられない点は省く

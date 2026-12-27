@@ -69,11 +69,11 @@ pub fn name_text(n: &str) -> String {
     }
 }
 
+/// 名前を、番号と書き方に直す。
+type Look<'a> = &'a mut dyn FnMut(Word<'_>) -> Result<(usize, String), String>;
+
 /// 名前を `look` の返す番号に置き換えて解析する。ファイルに書く形も返す。
-fn translate(
-    text: &str,
-    look: &mut dyn FnMut(Word<'_>) -> Result<(usize, String), String>,
-) -> Result<(Expr, String), String> {
+fn translate(text: &str, look: Look<'_>) -> Result<(Expr, String), String> {
     let s: Vec<char> = text.trim().trim_start_matches('=').chars().collect();
     if s.is_empty() {
         return Err("式を入れてください".into());
