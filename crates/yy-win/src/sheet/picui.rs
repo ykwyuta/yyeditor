@@ -431,7 +431,8 @@ impl App {
             return;
         }
         // 元の重なりの所に入れる
-        let list: Vec<(u32, Vec<(Member, (Corner, Corner))>)> = made
+        type Placed = Vec<(Member, (Corner, Corner))>;
+        let list: Vec<(u32, Placed)> = made
             .into_iter()
             .map(|(z, v)| {
                 let v = v.into_iter().map(|(m, f)| (m, self.corners(&f)));

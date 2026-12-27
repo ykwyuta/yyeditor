@@ -1398,3 +1398,6 @@ fn default_font_and_sizes_are_kept() {
         assert_eq!(s.col_emu(0), 89.0 * crate::geom::PX);
     }
 }
+
+#[path = "roundtrip.rs"]
+mod roundtrip;

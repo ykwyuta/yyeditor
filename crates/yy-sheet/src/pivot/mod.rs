@@ -362,8 +362,7 @@ pub fn would_overwrite(e: &io::Error) -> bool {
 fn write(
     book: &mut Workbook,
     ctx: &Context,
-    sheet: usize,
-    k: usize,
+    (sheet, k): (usize, usize),
     old: Option<&Table>,
     t: &mut Table,
     d: &Data,
@@ -574,7 +573,7 @@ fn commit(
         list.push((at, old, t));
     }
     for ((s, p), old, mut t) in list {
-        write(book, ctx, s, p, Some(&old), &mut t, d, force)?;
+        write(book, ctx, (s, p), Some(&old), &mut t, d, force)?;
     }
     if d.dirty {
         let id = book.caches[k].id;
@@ -632,7 +631,7 @@ pub fn edit(
     t.tidy();
     t.settle(&mut d);
     let n = d.cols.len();
-    write(book, ctx, sheet, k, Some(&old), &mut t, &d, force)?;
+    write(book, ctx, (sheet, k), Some(&old), &mut t, &d, force)?;
     // ほかのピボットテーブルは、列の数が変わったときだけ書き直す
     others.retain(|o| moved.is_some() || o.1.fields.len() != n);
     for (at, old) in others {
@@ -641,7 +640,7 @@ pub fn edit(
             t.remap(m, n);
         }
         t.settle(&mut d);
-        write(book, ctx, at.0, at.1, Some(&old), &mut t, &d, force)?;
+        write(book, ctx, at, Some(&old), &mut t, &d, force)?;
     }
     if d.dirty {
         let id = book.caches[at].id;
@@ -701,8 +700,11 @@ pub fn set_source(
     refresh(book, ctx, id, force)
 }
 
+/// シートの名前と範囲から、新しい名前と範囲を決める（変えないなら `None`）。
+type Move<'a> = &'a dyn Fn(&str, Rect) -> Option<(String, Rect)>;
+
 /// もとの範囲の書き方（`ref`・`sheet`）を変える。
-fn map_places(book: &mut Workbook, f: &dyn Fn(&str, Rect) -> Option<(String, Rect)>) {
+fn map_places(book: &mut Workbook, f: Move) {
     let mut new = Vec::new();
     for (k, c) in book.caches.iter().enumerate() {
         // 大きいデータの定義を読まずに済むよう、範囲で指すものだけを見る
@@ -825,7 +827,7 @@ pub fn create(
     let mut t = Table::new(&name, id, Rect::new(at.0, at.1, at.0, at.1));
     t.settle(&mut d);
     let k = book.sheets[sheet].extra.pivots.len();
-    write(book, ctx, sheet, k, None, &mut t, &d, false)?;
+    write(book, ctx, (sheet, k), None, &mut t, &d, false)?;
     Ok(k)
 }
 

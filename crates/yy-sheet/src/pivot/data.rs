@@ -133,7 +133,7 @@ pub(crate) fn from_iso(s: &str, sys: DateSystem) -> Option<f64> {
     date.hour = t.next()??;
     date.minute = t.next()??;
     date.second = t.next()??;
-    if !yy_numfmt::date::valid_date(date.year as i32, date.month, date.day) {
+    if !yy_numfmt::date::valid_date(date.year, date.month, date.day) {
         return None;
     }
     serial_from_datetime(sys, &date)

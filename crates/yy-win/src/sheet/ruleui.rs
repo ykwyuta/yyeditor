@@ -748,7 +748,7 @@ fn manager() {
         let up = f.button("上へ");
         let down = f.button("下へ");
         let copy = f.button("複製");
-        f.ok("閉じる");
+        f.only_close();
         let Some(a) = f.show(frame, &|_| Ok(())) else {
             return;
         };
@@ -818,8 +818,8 @@ mod tests {
 
     #[test]
     fn every_kind_has_a_name() {
-        for n in 0..KINDS.len() {
-            assert_eq!(kind_number(&fresh(n)), n, "{}", KINDS[n]);
+        for (n, name) in KINDS.iter().enumerate() {
+            assert_eq!(kind_number(&fresh(n)), n, "{name}");
             assert!(!describe(&fresh(n)).is_empty());
         }
     }

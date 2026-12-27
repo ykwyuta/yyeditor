@@ -3,6 +3,9 @@
 use crate::extra::Print;
 use crate::style::Rect;
 
+/// 続いた行・列の範囲（始め・終わり）の並び。
+type Spans = Vec<(u64, u64)>;
+
 /// 1 インチの長さ（DIP）。
 pub const INCH: f64 = 96.0;
 /// 既定の余白（インチ。左・右・上・下・ヘッダー・フッター）。
@@ -92,7 +95,7 @@ fn cut(
     titles: Option<(u64, u64)>,
     title: f32,
     breaks: &[u64],
-) -> Vec<(u64, u64)> {
+) -> Spans {
     let mut out = Vec::new();
     let mut start = 0;
     let mut used = 0.0f32;
@@ -162,7 +165,7 @@ pub fn plan(p: &Print, areas: &[Rect], sizes: &Sizes<'_>) -> Plan {
     } else {
         (&p.row_breaks, &col_breaks)
     };
-    let cuts = |scale: f32| -> Vec<(Vec<(u64, u64)>, Vec<(u64, u64)>)> {
+    let cuts = |scale: f32| -> Vec<(Spans, Spans)> {
         let (w, h) = room(scale);
         parts
             .iter()

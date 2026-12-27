@@ -171,7 +171,7 @@ fn insert() {
         f.focus(d);
     }
     let made = std::cell::Cell::new(None);
-    let done = f.show(frame, &mut |a| {
+    let done = f.show(frame, &|a| {
         let mut g = Sparks::default();
         set(a, &mut g)?;
         let at = match parse_ranges(a.text(p))?[..] {
@@ -225,9 +225,7 @@ fn edit() {
     f.note("同じグループのスパークラインを、まとめて変えます。", 1);
     let set = look_fields(&mut f, &g);
     let new = std::cell::RefCell::new(g.clone());
-    if f.show(frame, &mut |a| set(a, &mut new.borrow_mut()))
-        .is_some()
-    {
+    if f.show(frame, &|a| set(a, &mut new.borrow_mut())).is_some() {
         with(|a| {
             a.extra_edit(|x| {
                 if let Some(g) = x.sparks.get_mut(i) {

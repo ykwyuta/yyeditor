@@ -345,8 +345,11 @@ impl Spark {
     }
 }
 
+/// データの範囲と、置くセル（行・列）。
+pub type Part = (Rect, (u64, u32));
+
 /// データの範囲を、置くセルごとに分ける。
-pub fn split(data: Rect, at: Rect) -> Result<Vec<(Rect, (u64, u32))>, String> {
+pub fn split(data: Rect, at: Rect) -> Result<Vec<Part>, String> {
     let (rows, cols) = (
         data.bottom - data.top + 1,
         u64::from(data.right - data.left) + 1,

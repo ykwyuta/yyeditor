@@ -39,6 +39,9 @@ pub(super) enum What {
     Selection,
 }
 
+/// 画面に出す改ページの線（行か・位置・手動か）。
+type Breaks = Vec<(bool, u64, bool)>;
+
 /// 印刷の状態。
 #[derive(Default)]
 pub(super) struct State {
@@ -48,7 +51,7 @@ pub(super) struct State {
     pub(super) preview: super::previewui::Preview,
     /// 画面に出す改ページ（文書の番号・シート・線）
     pub(super) show_breaks: bool,
-    breaks: Option<((u64, u64), usize, Vec<(bool, u64, bool)>)>,
+    breaks: Option<((u64, u64), usize, Breaks)>,
     /// 前に選んだプリンターと、その設定
     printer: Option<String>,
     mode: Option<(String, Vec<u8>)>,

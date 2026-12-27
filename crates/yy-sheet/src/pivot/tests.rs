@@ -298,8 +298,8 @@ fn slicers_of_excel() {
             let items = book.slicer_items(&ctx, &s);
             println!("{} {:?} {:?}", s.name, s.source, s.time);
             println!("   {} 個", items.len());
-            if s.time.is_some() {
-                let a = s.time.unwrap().from;
+            if let Some(t) = &s.time {
+                let a = t.from;
                 book.timeline_choose(&ctx, &s, Some((a, a + 90.0)), true)
                     .unwrap();
             } else {

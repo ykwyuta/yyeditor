@@ -401,13 +401,14 @@ pub(super) fn legend(at: Legend, entries: &[Entry], area: &mut Box4, o: &mut Out
             }
         }
         Legend::Top | Legend::Bottom => {
-            // 入るだけ並べて折り返す（3 行まで）
+            // 入るだけ並べて折り返す（3 行まで。高さの足りないときは減らす）
+            let most = ((ah / line) as usize).clamp(1, 3);
             let mut rows: Vec<Vec<(f32, &Entry)>> = vec![Vec::new()];
             let mut used = vec![0.0f32];
             for (e, w) in entries.iter().zip(&widths) {
                 let ew = w.min(aw);
                 if used[rows.len() - 1] + ew > aw && !rows[rows.len() - 1].is_empty() {
-                    if rows.len() == 3 {
+                    if rows.len() == most {
                         break;
                     }
                     rows.push(Vec::new());
@@ -1303,7 +1304,7 @@ mod tests {
 
     #[test]
     fn lines_break_at_missing_values() {
-        let (c, d) = chart(
+        let (mut c, d) = chart(
             ChartKind::Line,
             &[&[
                 Some(1.0),
@@ -1315,6 +1316,8 @@ mod tests {
                 Some(3.0),
             ]],
         );
+        // 凡例のしるしの線は数えない
+        c.legend = Legend::None;
         let s = layout(&c, &d, (400.0, 300.0), &metrics());
         let n = |f: fn(&Shape) -> bool| s.iter().filter(|s| f(s)).count();
         assert_eq!(

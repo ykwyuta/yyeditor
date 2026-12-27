@@ -467,7 +467,7 @@ fn manager() {
         let edit = f.button("変える");
         let gone = f.button("消す");
         let go = f.button("移る");
-        f.ok("閉じる");
+        f.only_close();
         let Some(ans) = f.show(frame, &|_| Ok(())) else {
             return;
         };

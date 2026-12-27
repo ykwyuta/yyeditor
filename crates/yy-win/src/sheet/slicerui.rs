@@ -267,8 +267,11 @@ pub(super) fn open_level() {
     });
 }
 
-/// 作れるもとと、列の名前（日付だけの列か）。
-fn sources() -> Option<(HWND, On, Vec<(String, bool)>)> {
+/// 列の名前と、日付だけの列か。
+type Column = (String, bool);
+
+/// 作れるもとと、その列。
+fn sources() -> Option<(HWND, On, Vec<Column>)> {
     with(|a| {
         a.commit_formula_bar();
         a.end_edit(true);
@@ -385,7 +388,7 @@ fn insert(time: bool) {
         let ok = x.pivot_run(&|b, ctx, _| {
             for (i, at) in a.picks(k).iter().zip(&spots) {
                 let mut o = b.add_slicer(ctx, sheet, on, &cols[*i], time)?;
-                (o.from, o.to) = at.clone();
+                (o.from, o.to) = *at;
                 let s = &mut b.sheets[sheet];
                 o.z = s
                     .shapes
