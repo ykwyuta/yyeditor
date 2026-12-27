@@ -354,7 +354,15 @@ pub(crate) fn wait<T: Send + 'static>(
     show: &dyn Fn(&str),
     f: impl FnOnce(&Work) -> T + Send + 'static,
 ) -> T {
-    let frame = SendHwnd(frame().0 as isize);
+    wait_on(frame(), show, f)
+}
+
+pub(crate) fn wait_on<T: Send + 'static>(
+    owner: HWND,
+    show: &dyn Fn(&str),
+    f: impl FnOnce(&Work) -> T + Send + 'static,
+) -> T {
+    let frame = SendHwnd(owner.0 as isize);
     let cancel = Arc::new(AtomicBool::new(false));
     let status = Arc::new(Mutex::new(None));
     let work = Work {

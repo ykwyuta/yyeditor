@@ -7,9 +7,11 @@ mod connection_points;
 mod features;
 mod interaction;
 mod layers;
+mod mcp;
 mod paint;
 mod palette;
 mod panel;
+mod sheet;
 mod styles;
 mod wire;
 mod work;
@@ -315,6 +317,7 @@ struct App {
     export_color: u32,
     library: Document,
     work: Option<yy_draw::jobs::Task<work::Outcome>>,
+    mcp_reply: Option<crate::mcp::Reply>,
     frame: Option<(u64, yy_draw::jobs::Task<work::Frame>)>,
     /// 描画中の画像がどの文書タブのものか
     frame_uid: u64,
@@ -345,13 +348,25 @@ fn key(v: VIRTUAL_KEY) -> bool {
 }
 
 pub fn run_draw(initial: Option<PathBuf>) -> Result<()> {
+    run_draw_at(initial, None)
+}
+
+pub fn run_draw_at(initial: Option<PathBuf>, focus: Option<(usize, Id)>) -> Result<()> {
+    run_mode(initial, focus, false)
+}
+
+pub fn run_draw_mcp(initial: Option<PathBuf>) -> Result<()> {
+    run_mode(initial, None, true)
+}
+
+fn run_mode(initial: Option<PathBuf>, focus: Option<(usize, Id)>, serve_mcp: bool) -> Result<()> {
     crate::crash::install("yydraw");
     crate::util::set_app_name("yydraw");
-    let result = run(initial);
+    let result = run(initial, focus, serve_mcp);
     crate::crash::clean_exit();
     result
 }
-fn run(initial: Option<PathBuf>) -> Result<()> {
+fn run(initial: Option<PathBuf>, focus: Option<(usize, Id)>, serve_mcp: bool) -> Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -406,7 +421,12 @@ fn run(initial: Option<PathBuf>) -> Result<()> {
         DragAcceptFiles(hwnd, true);
         let _ = ShowWindow(hwnd, SW_SHOW);
         if let Some(path) = initial {
-            open_path(hwnd, path);
+            open_path_at(path, focus);
+        }
+        if serve_mcp {
+            crate::mcp::start(hwnd, "yydraw", mcp::tools(), mcp::call, mcp::status)?;
+            mcp::title(hwnd);
+            let _ = ShowWindow(hwnd, SW_SHOW);
         }
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -460,6 +480,27 @@ fn run(initial: Option<PathBuf>) -> Result<()> {
 }
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        crate::mcp::REQUEST => {
+            crate::mcp::dispatch();
+            LRESULT(0)
+        }
+        crate::mcp::DISCONNECTED => {
+            crate::mcp::disconnected();
+            mcp::title(hwnd);
+            if with(|a| {
+                a.work.is_none()
+                    && !a.property_dirty
+                    && a.drag.is_none()
+                    && a.tabs.iter().all(|t| !t.dirty() && t.editing.is_none())
+            })
+            .unwrap_or(false)
+            {
+                unsafe {
+                    let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+            }
+            LRESULT(0)
+        }
         WM_MEASUREITEM => {
             let item = unsafe { &mut *(lp.0 as *mut MEASUREITEMSTRUCT) };
             if item.CtlID == u32::from(PALETTE) {
@@ -883,6 +924,7 @@ impl App {
                 panel: panel::State::default(),
                 small_font: HFONT::default(),
                 pending_error: None,
+                mcp_reply: None,
             })
         }
     }
@@ -2331,6 +2373,7 @@ fn menu() -> Result<HMENU> {
             (SELECT_ALL, "すべて選択\tCtrl+A"),
         ],
     )?;
+    submenu(root, "連携", sheet::MENU)?;
     submenu(
         root,
         "表示",
@@ -2519,6 +2562,14 @@ fn shortcut(hwnd: HWND, k: u16) -> bool {
     }
 }
 fn command(hwnd: HWND, id: u16) {
+    if id == crate::mcp::TOGGLE {
+        crate::mcp::toggle(hwnd);
+        mcp::title(hwnd);
+        return;
+    }
+    if sheet::command(hwnd, id) {
+        return;
+    }
     if styles::handle(hwnd, id) || id >= 100 {
         return;
     }
@@ -2859,22 +2910,11 @@ fn command(hwnd: HWND, id: u16) {
     });
 }
 fn open_path(_hwnd: HWND, path: PathBuf) {
-    with(|a| {
-        if a.busy() {
-            return;
-        }
-        let renderer = a.renderer.clone();
-        a.work = Some(yy_draw::jobs::Task::spawn(move |c| {
-            c.checkpoint(5, "文書を読み込み中")?;
-            let (doc, converted) = yy_draw::drawio_import::open(&path, &renderer, &c)?;
-            c.checkpoint(95, "文書を表示")?;
-            Ok(work::Outcome::Opened {
-                path,
-                doc,
-                converted,
-            })
-        }));
-    });
+    open_path_at(path, None);
+}
+
+fn open_path_at(path: PathBuf, focus: Option<(usize, Id)>) {
+    with(|a| a.begin_open(path, focus));
 }
 fn save_current(hwnd: HWND, save_as: bool) -> bool {
     // 保存する前にグループの編集を終え、コピーへ反映する
@@ -2979,7 +3019,7 @@ fn dialog(hwnd: HWND, save: bool, ext: &str, folder: bool) -> Option<PathBuf> {
     choose(hwnd, save, &[(title, ext)], folder, "")
 }
 /// ファイルを選ぶ。保存では最初の種類の拡張子を既定にし、`name` を名前の候補にする。
-fn choose(
+pub(crate) fn choose(
     hwnd: HWND,
     save: bool,
     types: &[(&str, &str)],
@@ -3213,6 +3253,28 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "job timed out");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn yydraw_sheet_link_selects_the_target_on_a_different_page() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("構成 図.yyd");
+        let mut doc = Document::default();
+        let page = doc.add_page("別ページ".into()).unwrap();
+        let id = doc.add_node(Shape::Rectangle, Point::new(280., 320.), None);
+        doc.switch_page(0).unwrap();
+        format::save(&path, &doc).unwrap();
+
+        let _window = open_window(Document::default());
+        open_path_at(path, Some((page, id)));
+        wait_work();
+        with(|a| {
+            let tab = a.current();
+            assert_eq!(tab.doc.active_page, page);
+            assert_eq!(tab.selected, vec![id]);
+            assert!(!tab.dirty());
+        })
+        .unwrap();
     }
     #[test]
     fn yydraw_native_edit_connect_save_and_export() {
@@ -4117,6 +4179,7 @@ mod tests {
                         path: PathBuf::from("cancelled.yyd"),
                         doc: Document::default(),
                         converted: false,
+                        focus: None,
                     })
                 });
                 task.control.cancel();

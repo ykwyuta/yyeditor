@@ -153,6 +153,8 @@ pub struct Sheet {
     pub extra: Arc<crate::extra::Extra>,
     /// 既定の寸法（`.xlsx` から読んだもの。なければ日本語版 Excel の標準）
     pub base: Option<Arc<crate::geom::Base>>,
+    /// 図のプレビューに使う yydraw 文書とページ。
+    pub drawing: Option<crate::draw_link::Drawing>,
 }
 
 impl Sheet {

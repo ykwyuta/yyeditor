@@ -107,6 +107,12 @@ struct Ext8 {
     heights: Vec<(u32, Vec<(u64, f32)>)>,
 }
 
+/// シートから開く図とページ（16 つ目の拡張）。
+#[derive(Serialize, Deserialize, Default)]
+struct Ext16 {
+    drawings: Vec<(u32, crate::draw_link::Drawing)>,
+}
+
 /// 7 つ目の追加の記録: マルチレイアウトの 1 行のデータ長（シートの番号, バイト数）。
 #[derive(Serialize, Deserialize, Default)]
 struct Ext7 {
@@ -850,6 +856,15 @@ pub struct Saved {
     last_dir: u64,
 }
 
+impl Saved {
+    /// Update the backing store after the caller moves the completed file within its folder.
+    pub fn moved_to(mut self, path: PathBuf) -> Self {
+        self.file.set_path(&path);
+        self.path = path;
+        self
+    }
+}
+
 impl Document {
     /// 保存に要る状態（ブックは `self.book.clone()` で O(1) に複製できる）。
     pub fn save_state(&self) -> SaveState {
@@ -1171,6 +1186,22 @@ fn write_into(
     bytes.extend(postcard::to_allocvec(&ext13(book)).map_err(|e| invalid(&e.to_string()))?);
     bytes.extend(postcard::to_allocvec(&ext14(book)).map_err(|e| invalid(&e.to_string()))?);
     bytes.extend(postcard::to_allocvec(&ext15(book)).map_err(|e| invalid(&e.to_string()))?);
+    let destination = std::path::absolute(store.path())?;
+    let drawings = book
+        .sheets
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| {
+            let mut drawing = s.drawing.clone()?;
+            drawing.path = crate::draw_link::relative_to(&drawing.path, &destination);
+            Some((i as u32, drawing))
+        })
+        .collect::<Vec<_>>();
+    if !drawings.is_empty() {
+        bytes.extend(
+            postcard::to_allocvec(&Ext16 { drawings }).map_err(|e| invalid(&e.to_string()))?,
+        );
+    }
     let dir_off = store.append(&bytes)?;
     let mut trailer = Vec::with_capacity(TRAILER as usize);
     trailer.extend_from_slice(&dir_off.to_le_bytes());
@@ -1204,6 +1235,7 @@ type Exts = (
     Ext13,
     Ext14,
     Ext15,
+    Ext16,
 );
 
 fn read_dir(store: &Store) -> io::Result<(Dir, Exts, u64)> {
@@ -1251,12 +1283,13 @@ fn read_dir(store: &Store) -> io::Result<(Dir, Exts, u64)> {
         let (ext12, rest): (Ext12, &[u8]) = postcard::take_from_bytes(rest).unwrap_or_default();
         let (ext13, rest): (Ext13, &[u8]) = postcard::take_from_bytes(rest).unwrap_or_default();
         let (ext14, rest): (Ext14, &[u8]) = postcard::take_from_bytes(rest).unwrap_or_default();
-        let (ext15, _): (Ext15, &[u8]) = postcard::take_from_bytes(rest).unwrap_or_default();
+        let (ext15, rest): (Ext15, &[u8]) = postcard::take_from_bytes(rest).unwrap_or_default();
+        let (ext16, _): (Ext16, &[u8]) = postcard::take_from_bytes(rest).unwrap_or_default();
         Some((
             d,
             (
                 ext, ext2, ext3, ext4, ext5, ext6, ext7, ext8, ext9, ext10, ext11, ext12, ext13,
-                ext14, ext15,
+                ext14, ext15, ext16,
             ),
             off,
         ))
@@ -1315,6 +1348,7 @@ pub fn open(ctx: Arc<Context>, path: &Path) -> io::Result<Document> {
             ext13,
             ext14,
             ext15,
+            ext16,
         ),
         dir_off,
     ) = read_dir(&store)?;
@@ -1450,6 +1484,12 @@ pub fn open(ctx: Arc<Context>, path: &Path) -> io::Result<Document> {
                 c.field = fi.filter(|&x| x < n || (multi && x == crate::fixed::LAYOUT_COL));
             }
             s.fixed = Some(std::sync::Arc::new(spec));
+        }
+    }
+    for (i, mut drawing) in ext16.drawings {
+        if let Some(sheet) = sheets.get_mut(i as usize) {
+            drawing.path = crate::draw_link::resolve(&drawing.path, path);
+            sheet.drawing = Some(drawing);
         }
     }
     for (i, r, c, k) in ext9.kept {
@@ -1854,6 +1894,41 @@ mod tests {
             d6.book.sheets[0].get(&ctx, 5, 0).unwrap(),
             Value::Number(4.0)
         );
+    }
+
+    #[test]
+    fn drawing_reference_follows_the_book_and_diagram_when_moved_together() {
+        let ctx = Context::for_tests();
+        let temp = tempfile::tempdir().unwrap();
+        let original = temp.path().join("作業");
+        let moved = temp.path().join("移動先");
+        std::fs::create_dir_all(original.join("図")).unwrap();
+        let diagram = original.join("図/構成 図.yyd");
+        std::fs::write(&diagram, b"test fixture").unwrap();
+        let mut doc = Document::with_book(ctx.clone(), book(&ctx, 4));
+        doc.edit(|book, _| {
+            book.sheets[1].drawing = Some(crate::draw_link::Drawing {
+                path: diagram,
+                page: "配線図".into(),
+            });
+            Ok(())
+        })
+        .unwrap();
+        save(&mut doc, &original.join("台帳.yys"), &mut |_, _| true).unwrap();
+        drop(doc);
+
+        std::fs::rename(&original, &moved).unwrap();
+        let mut reopened = open(ctx.clone(), &moved.join("台帳.yys")).unwrap();
+        assert!(reopened.book.sheets[0].drawing.is_none());
+        let link = reopened.book.sheets[1].drawing.as_ref().unwrap();
+        assert_eq!(link.page, "配線図");
+        assert!(same_path(&link.path, &moved.join("図/構成 図.yyd")));
+
+        let copy = temp.path().join("別名.yys");
+        save(&mut reopened, &copy, &mut |_, _| true).unwrap();
+        let again = open(ctx, &copy).unwrap();
+        let link = again.book.sheets[1].drawing.as_ref().unwrap();
+        assert!(same_path(&link.path, &moved.join("図/構成 図.yyd")));
     }
 
     #[test]

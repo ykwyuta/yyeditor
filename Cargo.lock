@@ -6305,6 +6305,7 @@ dependencies = [
  "html5ever",
  "markup5ever_rcdom",
  "rustls",
+ "serde",
  "serde_json",
  "tempfile",
  "ureq",
