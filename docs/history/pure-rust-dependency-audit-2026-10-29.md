@@ -2,6 +2,8 @@
 
 対象コミット: `7ec737683560f5e36b696d9108aade86dacc58ae`。Windows上のRust 1.99.0で、ルート・yymerge・yydbmanager・YY3Designerの4ワークスペースを調査した。依存変更・置換実装・動作試験は行っていない。
 
+> 2026-12-27追記: yydbmanagerのOracle・Db2のTLSはRustCryptoへ移し、ringとAWS-LCを外した。[確認記録](verification/yydbmanager-rustcrypto-2026-12-27.md)。下の表は調査時点の状態。
+
 ## 調査方法と判定基準
 
 各ワークスペースの`cargo metadata --format-version 1 --locked`、Windows/Linuxそれぞれの`cargo tree --locked --offline --target <target> --edges normal,build`、Cargo.toml・build.rs・利用コード・依存クレートの実ソースを確認した。比較先の公開文書は調査日時点のもの。置換候補について、この製品に組み込んだ状態の互換性や速度は未検証。

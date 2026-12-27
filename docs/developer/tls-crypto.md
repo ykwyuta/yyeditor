@@ -8,9 +8,9 @@
 - X25519、P-256、P-384の鍵交換。X25519の非寄与鍵、ECの不正な点や圧縮形式を拒否する。
 - RSA-PSS/PKCS#1のSHA-256/384/512、ECDSA P-256/P-384、Ed25519。RSAは2048〜8192 bit。PKCS#8、RSAのPKCS#1、ECのSEC1秘密鍵を読み、証明書との一致を確認する。
 - AES-GCMの1鍵あたりの暗号化回数上限はrustls/ringと同じ`2^24`レコード。短い暗号レコード、認証タグ・連番の改変、TLS 1.2の16 KiB超の平文を拒否する。
-- QUIC、FIPS認証、DBドライバへの組み込みはこの部品の現在の範囲に含めない。
+- QUICとFIPS認証は、この部品の現在の範囲に含めない。
 
-通常の3270/yyterm依存からring/AWS-LCを外している。ringは暗号文・署名・接続の比較対象として開発依存に残る。`yydbmanager`は別ワークスペースで、TLSとOpenSSLの移行は未実施。WebView2自体のTLSやOSの証明書ストアをRustへ置き換えたものではない。
+通常の3270/yyterm依存からring/AWS-LCを外している。ringは暗号文・署名・接続の比較対象として開発依存に残る。`yydbmanager`とyysheetのOracle、`yydbmanager`のDb2もこのバックエンドを使う。`yydbmanager`のPostgreSQL・MySQL・SQL Serverはnative-tls（WindowsはSchannel、LinuxはOpenSSL）のままで、LinuxのOpenSSLからの移行は未実施。WebView2自体のTLSやOSの証明書ストアをRustへ置き換えたものではない。
 
 ## 実装元と保守
 
@@ -22,7 +22,7 @@
 
 3270で新しく承認したTOFU証明書は、CertificateVerifyとFinishedを含むハンドシェイク成功後に保存する。署名不正・改変・途中切断時は承認済みでも保存しない。保存失敗は接続エラーとして通知する。
 
-TLS部品の最低Rustは1.87。暗号用`crypto-bigint`は旧版の公開取り下げと修正内容を確認し、ルート・yymergeのlockfileを0.7.10へそろえた。詳細は[上流変更履歴](https://github.com/RustCrypto/crypto-bigint/blob/v0.7.10/CHANGELOG.md)を参照。
+TLS部品の最低Rustは1.87。暗号用`crypto-bigint`は旧版の公開取り下げと修正内容を確認し、ルート・yymerge・yydbmanagerのlockfileを0.7.10へそろえた。詳細は[上流変更履歴](https://github.com/RustCrypto/crypto-bigint/blob/v0.7.10/CHANGELOG.md)を参照。
 
 ## 検証
 

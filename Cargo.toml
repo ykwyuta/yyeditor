@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-exclude = ["apps/yydbmanager", "apps/yymerge", "apps/yy3designer", "vendor/oracledb", "vendor/russh", "vendor/rustls-rustcrypto"]
+exclude = ["apps/yydbmanager", "apps/yymerge", "apps/yy3designer", "vendor/oracledb", "vendor/russh", "vendor/rust-db2-driver", "vendor/rustls-rustcrypto"]
 members = [
     "crates/yy-ui-win",
     "crates/yy-draw",

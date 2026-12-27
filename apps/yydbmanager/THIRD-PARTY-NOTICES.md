@@ -3,7 +3,8 @@
 ## rust-db2-driver (MIT)
 
 https://github.com/ykwyuta/rust-db2-driver at 14999cd983a666b209f0446b398005b141bebb08.
-The Db2 transport is used as a pinned Git dependency.
+The Db2 transport is used as a local source copy (vendor/rust-db2-driver) whose TLS
+uses the RustCrypto provider; see its YYEDITOR-PATCH.md.
 
 MIT License
 
@@ -126,6 +127,9 @@ DEALINGS IN THE SOFTWARE.
 
 
 ## oracledb-26.0.0-beta.4 / LICENSE.txt
+
+Used as a local source copy (vendor/oracledb) whose TLS uses the RustCrypto
+provider; see its YYEDITOR-PATCH.md.
 
 Copyright (c) 2026, Oracle and/or its affiliates.
 

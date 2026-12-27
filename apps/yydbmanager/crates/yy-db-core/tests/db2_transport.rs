@@ -1,4 +1,4 @@
-//! Opt-in regression on a disposable Db2 instance, using the application's TLS and cancellation paths.
+//! TLS regressions against local peers, and an opt-in regression on a disposable Db2 instance, using the application's TLS and cancellation paths.
 use std::{
     sync::{atomic::AtomicBool, mpsc},
     thread,
@@ -114,4 +114,90 @@ fn tls_bound_import_and_running_cancellation() {
     db.execute(&format!("DROP TABLE {table}"), &flag).unwrap();
     db.execute("COMMIT", &flag).unwrap();
     result.unwrap();
+}
+
+const FIXTURES: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../../crates/yy-tls-crypto/tests/fixtures/"
+);
+
+/// Accepts one TLS client and returns the first decrypted byte, if any.
+fn tls_server(kind: &str) -> (u16, thread::JoinHandle<Option<u8>>) {
+    use rust_db2_driver::rustls::{
+        self,
+        pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+    };
+    use std::{io::Read, sync::Arc};
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(yy_tls_crypto::provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from_pem_file(format!("{FIXTURES}{kind}.pem")).unwrap()],
+            PrivateKeyDer::from_pem_file(format!("{FIXTURES}{kind}-key.pem")).unwrap(),
+        )
+        .unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let (socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let connection = rustls::ServerConnection::new(Arc::new(config)).unwrap();
+        let mut byte = [0];
+        rustls::StreamOwned::new(connection, socket)
+            .read_exact(&mut byte)
+            .ok()
+            .map(|()| byte[0])
+    });
+    (port, server)
+}
+
+#[test]
+fn db2_tls_uses_the_private_ca_and_rejects_untrusted_servers() {
+    for kind in ["rsa", "p256", "p384"] {
+        for trusted in [true, false] {
+            let (port, server) = tls_server(kind);
+            let config = Config {
+                host: "127.0.0.1".into(),
+                port,
+                database: "TEST".into(),
+                username: "user".into(),
+                password: "test-only".into(),
+                tls: "require".into(),
+                ca_file: trusted.then(|| format!("{FIXTURES}ca.pem").into()),
+                trust_server_certificate: false,
+            };
+            let mut options = Options::memory(DbKind::Db2);
+            options.connection_string = config.encode().unwrap();
+            // The peer speaks only TLS, so the DRDA exchange itself always fails.
+            assert!(Database::open(&options).is_err());
+            assert_eq!(server.join().unwrap().is_some(), trusted, "{kind}");
+        }
+    }
+}
+
+#[test]
+fn oracle_tls_uses_the_wallet_ca_and_rejects_untrusted_servers() {
+    let wallet = tempfile::tempdir().unwrap();
+    std::fs::copy(
+        format!("{FIXTURES}ca.pem"),
+        wallet.path().join("ewallet.pem"),
+    )
+    .unwrap();
+    for kind in ["rsa", "p256", "p384"] {
+        for trusted in [true, false] {
+            let (port, server) = tls_server(kind);
+            let mut config = oracledb::Config::default()
+                .set_credentials("user", "test-only")
+                .set_connect_string(&format!("tcps://localhost:{port}/test"))
+                .unwrap();
+            if trusted {
+                config = config.set_wallet_location(wallet.path().to_string_lossy());
+            }
+            assert!(oracledb::connect(config).is_err());
+            assert_eq!(server.join().unwrap().is_some(), trusted, "{kind}");
+        }
+    }
 }
