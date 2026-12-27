@@ -173,6 +173,14 @@ impl Zip {
         })
     }
 
+    /// 部品の名前（小文字）の一覧。
+    #[cfg(test)]
+    pub(crate) fn names(&self) -> Vec<String> {
+        let mut all: Vec<String> = self.entries.keys().cloned().collect();
+        all.sort();
+        all
+    }
+
     pub(crate) fn has(&self, name: &str) -> bool {
         self.entries.contains_key(&key(name))
     }

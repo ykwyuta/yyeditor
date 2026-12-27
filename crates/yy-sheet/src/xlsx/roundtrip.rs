@@ -180,3 +180,134 @@ fn real_books_survive() {
         check(&ctx, &l.book);
     }
 }
+
+/// 本物のブック（`YY_DAMAGE` に `;` で並べる）の部品を壊しても、パニックしない。回数は `YY_DAMAGE_N`。
+#[test]
+fn damaged_real_books_do_not_panic() {
+    let Ok(list) = std::env::var("YY_DAMAGE") else {
+        return;
+    };
+    let times: u64 = std::env::var("YY_DAMAGE_N").map_or(200, |n| n.parse().unwrap());
+    let ctx = Context::for_tests();
+    let mut bad = Vec::new();
+    for p in list.split(';') {
+        let z = Zip::open(File::open(p).unwrap()).unwrap();
+        let parts: Vec<(String, Vec<u8>)> = z
+            .names()
+            .into_iter()
+            .map(|n| {
+                let body = z.read(&n, 1 << 28).unwrap().unwrap();
+                (n, body)
+            })
+            .collect();
+        // 部品の多さによらず、種類ごとに同じくらい壊す
+        let targets: Vec<usize> = (0..parts.len())
+            .filter(|i| !parts[*i].0.starts_with("docProps") && parts[*i].1.len() < 400_000)
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let mut ok = 0;
+        for round in 0..times {
+            let i = targets[round as usize % targets.len()];
+            let mut seed = (round + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut next = |n: usize| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (seed >> 16) as usize % n.max(1)
+            };
+            let mut b = parts[i].1.clone();
+            for _ in 0..1 + round % 4 {
+                let at = next(b.len());
+                // 数を極端な値に替えるのを多めに
+                let digit = (at..b.len()).find(|k| b[*k].is_ascii_digit());
+                match (next(6), digit) {
+                    (0..3, Some(k)) => {
+                        let end = (k..b.len())
+                            .find(|j| !b[*j].is_ascii_digit())
+                            .unwrap_or(b.len());
+                        let odd = [
+                            "-1",
+                            "0",
+                            "4294967295",
+                            "99999999999999999999",
+                            "1048576",
+                            "7",
+                        ];
+                        b.splice(k..end, odd[next(odd.len())].bytes());
+                    }
+                    (3, _) => b.truncate(at.max(1)),
+                    (4, _) => {
+                        // 要素を 1 つ抜く
+                        if let Some(s) = (at..b.len()).find(|j| b[*j] == b'<')
+                            && let Some(e) = (s..b.len()).find(|j| b[*j] == b'>')
+                        {
+                            b.drain(s..=e);
+                        }
+                    }
+                    _ => b[at] = b"0123456789<>/\"&;= A"[next(19)],
+                }
+                if b.is_empty() {
+                    break;
+                }
+            }
+            let path = dir.path().join("d.xlsx");
+            let mut w = ZipWriter::new(File::create(&path).unwrap());
+            for (k, (n, body)) in parts.iter().enumerate() {
+                w.add(n, if k == i { &b } else { body }).unwrap();
+            }
+            w.finish().unwrap();
+            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let Ok(l) = open(&ctx, &path, &mut |_, _| true) else {
+                    return false;
+                };
+                let mut book = l.book;
+                exercise(&ctx, &mut book);
+                true
+            }));
+            match run {
+                Ok(o) => ok += u32::from(o),
+                Err(_) => bad.push(format!("{p} {} 回目 {}", round, parts[i].0)),
+            }
+        }
+        println!("{p}: {times} 回のうち {ok} 回は開けた");
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// 描く・計算する・選ぶ・書く。
+fn exercise(ctx: &Arc<Context>, book: &mut Workbook) {
+    for i in 0..book.sheets.len() {
+        let (shapes, charts) = (book.sheets[i].shapes.clone(), book.sheets[i].charts.clone());
+        for c in charts.iter() {
+            for x in &c.series {
+                points(book, ctx, i, x);
+            }
+        }
+        for o in shapes.iter() {
+            crate::shape::layout(o, (300.0, 200.0), 1.0);
+            let Some(s) = book.slicer(i, o) else { continue };
+            let items = book.slicer_items(ctx, &s);
+            if let Some(t) = &s.time {
+                let _ = book.timeline_choose(ctx, &s, Some((t.from, t.from + 40.0)), true);
+            } else {
+                let on: Vec<bool> = (0..items.len()).map(|k| k % 2 == 0).collect();
+                let _ = book.slicer_choose(ctx, &s, &on, true);
+            }
+        }
+    }
+    let ids: Vec<u32> = book.caches.iter().map(|c| c.id).collect();
+    for id in ids {
+        let _ = crate::pivot::refresh(book, ctx, id, true);
+    }
+    book.copy_sheet(0);
+    book.sheets.iter_mut().for_each(|s| s.formulas.touch_all());
+    crate::formula::recalc(book, ctx);
+    let dir = tempfile::tempdir().unwrap();
+    let _ = save(ctx, book, 0, &dir.path().join("o.xlsx"), &mut |_, _| true);
+    let path = dir.path().join("o.yys");
+    let mut d = crate::Document::with_book(ctx.clone(), book.clone());
+    if crate::yys::save(&mut d, &path, &mut |_, _| true).is_ok() {
+        drop(d);
+        let _ = crate::yys::open(ctx.clone(), &path);
+    }
+}

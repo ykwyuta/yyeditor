@@ -407,3 +407,24 @@ fn makes_slicers() {
     assert!(book.sheets[1].shapes.is_empty() && book.sheets[1].extra.exts.is_empty());
     assert_eq!(book.exts.len(), 1);
 }
+
+/// 行に使う列に項目の一覧がないファイルでも、パニックしない。
+#[test]
+fn missing_item_lists_do_not_panic() {
+    let (ctx, mut book) = sample();
+    let from = Source::Area("表".into(), Rect::new(0, 0, 6, 3));
+    let k = create(&mut book, &ctx, &from, 1, (2, 0)).unwrap();
+    edit(&mut book, &ctx, (1, k), false, &mut |t, d| {
+        t.rows.push(0);
+        add_value(t, d, 3, None);
+        Ok(())
+    })
+    .unwrap();
+    let t = book.sheets[1].extra.pivots[k].table().unwrap();
+    let mut d = data(&book, book.caches[0].id, true).unwrap();
+    assert_eq!(kept(&t, &d).unwrap().len(), 6);
+    for c in &mut d.cols {
+        (c.items, c.ix, c.raw) = (None, Vec::new(), vec![Key::Blank; d.rows]);
+    }
+    assert!(calc::Cube::new(&t, &d).is_ok());
+}

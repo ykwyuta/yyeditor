@@ -836,6 +836,13 @@ impl Data {
 
     /// 列のすべての行の項目の番号。
     pub(crate) fn column(&self, f: usize) -> Vec<u32> {
+        let mut v = self.numbers(f);
+        // 項目の一覧のない列（壊れたファイル）は、どの項目でもないものとする
+        v.resize(self.rows, u32::MAX);
+        v
+    }
+
+    fn numbers(&self, f: usize) -> Vec<u32> {
         let c = &self.cols[f];
         let Some(g) = &c.group else {
             return c.ix.clone();
