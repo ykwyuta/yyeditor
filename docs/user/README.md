@@ -14,6 +14,7 @@
 | yytoolbox | [使い方](yytoolbox.md) / [同梱ヘルプ](../../apps/yytoolbox/help/help.md) | [ダミーCSVの8分野の定義](../../demo/yytoolbox/README.md) |
 | yyfilemanager | [同梱ヘルプ](../../crates/yy-win/help/filemanager.md) / [フォルダサイズ・WSL](yyfilemanager-folders-wsl.md) / [容量整理](yyfilemanager-cleanup.md) | 同期計画を作って確認する |
 | yybrowser | [同梱ヘルプ](../../crates/yy-win/help/browser.md) | プロファイル・接続経路を設定 |
+| yymail | [使い方・認証・MCP](yymail.md) | `yymail --demo` でデモメールを表示 |
 | yydraw | [使い方](yydraw.md) / [同梱ヘルプ](../../crates/yy-win/help/draw.md) | [業務・ITアイコン](yydraw-business-icons.md) / [イラスト](yydraw-friendly-icons.md) |
 | yydbmanager | [使い方](yydbmanager.md) / [同梱ヘルプ](../../apps/yydbmanager/help/help.md) | [7DBデモ](../../demo/yydbmanager/README.md) / [実行計画](../../demo/yydbmanager/plans/README.md) |
 | yyproject | [独立リポジトリの使い方](https://github.com/ykwyuta/YYproject/blob/master/docs/user/yyproject.md) / [ヘルプ・MCP](https://github.com/ykwyuta/YYproject/blob/master/help/help.md) | `yyproject --init-demo NEW_DATABASE` |

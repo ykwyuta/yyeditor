@@ -16,6 +16,7 @@ Windows tools for editing, terminals, transfer, spreadsheets, diagrams, database
 | **yytoolbox** | Regex, Base64, hashes, JWT, JSON/SQL formatting, passwords, dummy CSV and date/finance calculators | [Guide](docs/user/yytoolbox.md) |
 | **yyfilemanager** | File Explorer replacement (flat view, batch rename, archive browsing), folder synchronization, search, duplicate/version cleanup and recovery | [Guide](crates/yy-win/help/filemanager.md) |
 | **yybrowser** | Tabbed browsing, profiles, proxies and ad blocking | [Guide](crates/yy-win/help/browser.md) |
+| **yymail** | Gmail, Exchange Online and IMAP/SMTP mail, inbox rules and a stdio MCP server | [Guide](docs/user/yymail.md) |
 | **yydraw** | Architecture diagrams, cloud/business icons, grouping, alignment and SVG/PNG | [Guide](docs/user/yydraw.md) |
 | **yydbmanager** | SQL for seven databases, execution plans, ER diagrams and import/export | [Guide](docs/user/yydbmanager.md) |
 | **yymerge** | 2/3-way merge, disk-backed huge-file comparison, SSH inputs, folder sync, Office/images/PDF | [Guide](docs/user/yymerge.md) |

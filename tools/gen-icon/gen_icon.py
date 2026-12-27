@@ -29,6 +29,7 @@ DRAW = ((0x63, 0x66, 0xF1), (0x37, 0x30, 0xA3))
 DATABASE = ((0x14, 0xB8, 0xA6), (0x0F, 0x76, 0x6E))
 MERGE = ((0x84, 0xCC, 0x16), (0x3F, 0x62, 0x12))
 TOOLBOX = ((0xF9, 0x73, 0x16), (0x9A, 0x34, 0x12))
+MAIL = ((0x0E, 0x91, 0xA1), (0x15, 0x43, 0x65))
 PROMPT = (0x4A, 0xDE, 0x80, 255)
 WHITE = (255, 255, 255, 255)
 LINE = (255, 255, 255, 170)
@@ -105,6 +106,10 @@ def draw_symbol(d, kind, x, y, w, h, t, ot):
         d.rounded_rectangle([bx + bw * 0.25, y, bx + bw * 0.75, y + h * 0.38], radius=ot / 2, fill=WHITE)
         # 用紙の行
         d.rectangle([bx + bw * 0.25, y + h * 0.58, bx + bw * 0.75, y + h * 0.58 + ot], fill=WHITE)
+    elif kind == "mail":
+        d.rounded_rectangle([x, y, x + w, y + h], radius=ot, outline=WHITE, width=round(ot))
+        d.line([(x + ot, y + ot), (x + w / 2, y + h * .6), (x + w - ot, y + ot)],
+               fill=WHITE, width=round(ot), joint="curve")
     elif kind == "files":
         # フォルダ（つまみ付き）
         d.rounded_rectangle([x, y, x + w * 0.45, y + h * 0.4], radius=t / 2, fill=WHITE)
@@ -150,6 +155,7 @@ def render(size, kind="editor"):
         "database": DATABASE,
         "merge": MERGE,
         "toolbox": TOOLBOX,
+        "mail": MAIL,
     }[kind]
     n = size * SCALE
     img = Image.new("RGBA", (n, n), (0, 0, 0, 0))
@@ -236,6 +242,7 @@ def main():
         ("yydbmanager", "database"),
         ("yymerge", "merge"),
         ("yytoolbox", "toolbox"),
+        ("yymail", "mail"),
     ]:
         res = root / "apps" / app / ("app/res" if app in ("yydbmanager", "yymerge") else "res")
         res.mkdir(parents=True, exist_ok=True)
