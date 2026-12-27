@@ -616,7 +616,7 @@ fn anchor(s: &Sheet, from: &Corner, to: &Corner, place: Placement, o: &mut Strin
 }
 
 /// 印（続けて番号）を置き換える。
-pub(super) fn fill(s: &str, mark: &str, get: &dyn Fn(usize) -> String) -> String {
+pub(crate) fn fill(s: &str, mark: &str, get: &dyn Fn(usize) -> String) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
     let mark = format!("\"{mark}");

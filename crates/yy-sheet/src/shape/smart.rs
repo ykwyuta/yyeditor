@@ -18,6 +18,30 @@ const MAX_LEVEL: usize = 16;
 /// 1 つの項目の文字の数の上限。
 const MAX_TEXT: usize = 10_000;
 
+/// 作れる図の種類（レイアウトの名前・分類・画面に出す名前）。
+pub const LAYOUTS: [(&str, &str, &str); 16] = [
+    ("default", "list", "カード型リスト"),
+    ("vList2", "list", "縦の箇条書き"),
+    ("hList1", "list", "横の箇条書き"),
+    ("vList5", "list", "縦のボックスと箇条書き"),
+    ("process1", "process", "手順（矢印でつなぐ）"),
+    ("chevron1", "process", "手順（山形の矢印）"),
+    ("vProcess5", "process", "手順（段違い）"),
+    ("cycle2", "cycle", "循環（円）"),
+    ("cycle5", "cycle", "循環（四角）"),
+    ("orgChart1", "hierarchy", "組織図"),
+    ("hierarchy1", "hierarchy", "階層（縦）"),
+    ("hierarchy2", "hierarchy", "階層（横）"),
+    ("radial1", "relationship", "中心と周り"),
+    ("venn1", "relationship", "ベン図"),
+    ("matrix1", "matrix", "マトリックス"),
+    ("pyramid1", "pyramid", "ピラミッド"),
+];
+/// 標準の部品の番号の頭。
+const URN: &str = "urn:microsoft.com/office/officeart/2005/8/";
+const DIAGRAM: &str = "http://schemas.openxmlformats.org/drawingml/2006/diagram";
+const RELS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+
 /// 1 つの項目。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Item {
@@ -267,6 +291,104 @@ impl Ids {
     }
 }
 
+/// 新しい SmartArt。`size` は枠（EMU）。番号と名前は [`super::renumber`] で付ける。
+///
+/// レイアウト・色・スタイルの部品は付けない。Excel は番号を見て、自分の標準のもので描く。
+pub fn create(kind: usize, list: &[Item], size: (f64, f64), look: &Look) -> Object {
+    const MAIN: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
+    let (name, group, _) = LAYOUTS[kind.min(LAYOUTS.len() - 1)];
+    let data = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<dgm:dataModel xmlns:dgm=\"{DIAGRAM}\" xmlns:a=\"{MAIN}\"><dgm:ptLst><dgm:pt modelId=\"{{59595348-4545-4000-8000-000000000000}}\" type=\"doc\"><dgm:prSet loTypeId=\"{URN}layout/{name}\" loCatId=\"{group}\" qsTypeId=\"{URN}quickstyle/simple1\" qsCatId=\"simple\" csTypeId=\"{URN}colors/accent1_2\" csCatId=\"accent1\"/><dgm:spPr/><dgm:t><a:bodyPr/><a:lstStyle/><a:p><a:endParaRPr lang=\"ja-JP\"/></a:p></dgm:t></dgm:pt></dgm:ptLst><dgm:cxnLst/><dgm:bg/><dgm:whole/></dgm:dataModel>"
+    );
+    let links = vec![Link {
+        kind: format!("{RELS}/diagramData"),
+        to: Target::Part(Arc::new(Blob {
+            name: "diagrams/data".into(),
+            ext: "xml".into(),
+            ctype: "application/vnd.openxmlformats-officedocument.drawingml.diagramData+xml".into(),
+            bytes: data.into_bytes(),
+            links: Vec::new(),
+        })),
+    }];
+    let xml = format!(
+        "<xdr:graphicFrame macro=\"\"><xdr:nvGraphicFramePr><xdr:cNvPr id=\"2\" name=\"図表\"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"{:.0}\" cy=\"{:.0}\"/></xdr:xfrm><a:graphic><a:graphicData uri=\"{DIAGRAM}\"><dgm:relIds xmlns:dgm=\"{DIAGRAM}\" xmlns:r=\"{RELS}\" r:dm=\"{}0\" r:lo=\"\" r:qs=\"\" r:cs=\"\"/></a:graphicData></a:graphic></xdr:graphicFrame>",
+        size.0.max(1.0),
+        size.1.max(1.0),
+        super::REL,
+    );
+    let mut o = Object {
+        name: "図表".into(),
+        from: Default::default(),
+        to: Default::default(),
+        place: crate::geom::Placement::TwoCell,
+        z: 0,
+        view: Arc::new(view(&xml, &links, look)),
+        xml: xml.into(),
+        links,
+        client: String::new(),
+        text_links: Vec::new(),
+        charts: Vec::new(),
+    };
+    set_items(&mut o, list, look);
+    o
+}
+
+/// 図の種類（[`LAYOUTS`] の番号。ほかの種類なら `None`）。
+pub fn kind_of(o: &Object) -> Option<usize> {
+    let data = part(&o.links, "/diagramData")?;
+    let name = layout(data.kid("ptLst")?);
+    LAYOUTS.iter().position(|l| l.0 == name)
+}
+
+/// 図の種類を変える。変わったら `true`。
+pub fn set_kind(o: &mut Object, new: usize, look: &Look) -> bool {
+    let Some((name, group, _)) = LAYOUTS.get(new) else {
+        return false;
+    };
+    if o.sort() != Sort::SmartArt || kind_of(o) == Some(new) {
+        return false;
+    }
+    let Some(mut data) = part(&o.links, "/diagramData") else {
+        return false;
+    };
+    let Some(points) = data.kid_mut("ptLst") else {
+        return false;
+    };
+    // 描いた形の点と、そのつながりは、前の種類のもの
+    points
+        .kids
+        .retain(|k| !matches!(k, Kid::El(e) if kind(e) == "pres"));
+    let doc = points.els_mut().find(|p| kind(p) == "doc");
+    let Some(set) = doc.and_then(|p| p.kid_mut("prSet")) else {
+        return false;
+    };
+    set.set("loTypeId", Some(&format!("{URN}layout/{name}")));
+    set.set("loCatId", Some(group));
+    if let Some(l) = data.kid_mut("cxnLst") {
+        l.kids.retain(|k| matches!(k, Kid::El(c) if is_parent(c)));
+    }
+    forget_drawing(&mut data);
+    let mut links = o.links.clone();
+    put(&mut links, "/diagramData", &data);
+    // 番号は XML にあるので、外した部品の分を詰める
+    let gone = |l: &Link| l.kind.ends_with("/diagramDrawing") || l.kind.ends_with("/diagramLayout");
+    let mut at = Vec::new();
+    let mut left = 0;
+    for l in &links {
+        at.push((!gone(l)).then_some(left));
+        left += usize::from(!gone(l));
+    }
+    links.retain(|l| !gone(l));
+    let xml = crate::xlsx::objects::fill(&o.xml, super::REL, &|k| match at.get(k) {
+        Some(Some(n)) => format!("{}{n}", super::REL),
+        _ => String::new(),
+    });
+    o.xml = xml.into();
+    o.links = links;
+    o.view = Arc::new(view(&o.xml, &o.links, look));
+    true
+}
+
 /// 項目を変える。変わったら `true`。
 pub fn set_items(o: &mut Object, new: &[Item], look: &Look) -> bool {
     if o.sort() != Sort::SmartArt || new.is_empty() || new.len() > MAX_ITEMS {
@@ -510,7 +632,11 @@ fn rebuild(data: &mut El, doc: &str, old: &[Topic], new: &[Item], at: &[Option<u
         });
         l.kids.append(&mut made);
     }
-    // 描いた形の部品への参照
+    forget_drawing(data);
+}
+
+/// 描いた形の部品への参照を消す。
+fn forget_drawing(data: &mut El) {
     if let Some(l) = data.kid_mut("extLst") {
         l.kids
             .retain(|k| !matches!(k, Kid::El(e) if e.kid("dataModelExt").is_some()));
@@ -1625,6 +1751,42 @@ mod tests {
         assert!(all.contains(&"3".into()) && !all.contains(&"2".into()));
         assert_eq!(s.matches("b=\"1\"").count(), 3);
         assert_eq!(texts(&o).len(), 5);
+    }
+
+    #[test]
+    fn creates_and_changes_the_kind() {
+        let look = Look::default();
+        let new = list(&[(0, "社長"), (1, "営業 <1>"), (1, "開発"), (2, "試験")]);
+        for k in 0..LAYOUTS.len() {
+            let mut o = create(k, &new, (3_810_000.0, 2_540_000.0), &look);
+            assert_eq!(o.sort(), Sort::SmartArt);
+            assert_eq!((kind_of(&o), items(&o).as_ref()), (Some(k), Some(&new)));
+            assert!(texts(&o).concat().contains("社長"), "{k}");
+            let n = (k + 5) % LAYOUTS.len();
+            assert!(set_kind(&mut o, n, &look) && !set_kind(&mut o, n, &look));
+            assert_eq!((kind_of(&o), items(&o).as_ref()), (Some(n), Some(&new)));
+        }
+        // 部品の番号を詰める
+        let mut o = sample("default", "list");
+        let mut l = vec![blob("diagramLayout", "<a/>".into())];
+        l.append(&mut o.links);
+        l.push(blob("diagramColors", "<a/>".into()));
+        o.links = l;
+        o.xml = o
+            .xml
+            .replace(
+                "r:dm=\"yy:rel:0\"",
+                "r:dm=\"yy:rel:1\" r:lo=\"yy:rel:0\" r:cs=\"yy:rel:3\"",
+            )
+            .into();
+        assert!(set_kind(&mut o, 9, &look));
+        assert!(
+            o.xml
+                .contains("r:dm=\"yy:rel:0\" r:lo=\"\" r:cs=\"yy:rel:1\""),
+            "{}",
+            o.xml
+        );
+        assert!(o.links[1].kind.ends_with("Colors") && o.links.len() == 2);
     }
 
     #[test]

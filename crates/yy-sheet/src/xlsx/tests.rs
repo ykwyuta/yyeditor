@@ -1729,6 +1729,56 @@ fn makes_form_controls() {
     }
 }
 
+/// 新しい SmartArt を書いて読む（`YY_SMART_NEW` のフォルダーがあれば残す。Excel で確かめる）。
+#[test]
+fn makes_new_smart_art() {
+    use crate::shape::smart::{Item, LAYOUTS, create, items, set_kind};
+    let ctx = Context::new(1 << 30, std::env::temp_dir());
+    let mut b = Workbook::default();
+    let look = crate::shape::look(&b);
+    let list: Vec<Item> = [
+        (0, "社長"),
+        (1, "営業部"),
+        (1, "開発部"),
+        (2, "試験"),
+        (1, "総務部"),
+    ]
+    .into_iter()
+    .map(|(level, t)| Item {
+        level,
+        text: t.into(),
+    })
+    .collect();
+    let mut all = Vec::new();
+    for i in 0..LAYOUTS.len() * 2 {
+        let n = LAYOUTS.len();
+        let mut o = create(i % n, &list, (3_810_000.0, 2_286_000.0), &look);
+        if i >= n {
+            set_kind(&mut o, (i + 3) % n, &look);
+        }
+        let (row, col) = ((i / 4) as u64 * 14, (i % 4) as u32 * 6);
+        o.name = format!("{i}").into();
+        (o.from.row, o.from.col) = (row, col);
+        (o.to.row, o.to.col) = (row + 12, col + 5);
+        o.z = i as u32;
+        all.push(o);
+    }
+    crate::shape::renumber(&mut all, &[], &look);
+    b.sheets[0].shapes = Arc::new(all);
+    let dir = std::env::var("YY_SMART_NEW");
+    let own = std::env::temp_dir().join(format!("yy-smart-new-{}.xlsx", std::process::id()));
+    let path = dir
+        .as_ref()
+        .map_or(own.clone(), |d| std::path::Path::new(d).join("one1.xlsx"));
+    save(&ctx, &b, 0, &path, &mut |_, _| true).unwrap();
+    let again = open(&ctx, &path, &mut |_, _| true).unwrap();
+    let _ = std::fs::remove_file(own);
+    assert!(again.lost.is_empty(), "{:?}", again.lost);
+    let s = &again.book.sheets[0].shapes;
+    assert_eq!(s.len(), LAYOUTS.len() * 2);
+    assert!(s.iter().all(|o| items(o).as_ref() == Some(&list)));
+}
+
 /// Excel の作った SmartArt（`YY_SMART` のフォルダーの `sa.xlsx`）の項目を変えて書く（Excel で確かめる）。
 #[test]
 fn edits_smart_art() {

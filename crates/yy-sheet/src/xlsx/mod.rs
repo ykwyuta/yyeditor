@@ -15,7 +15,7 @@ pub(crate) mod extra;
 pub mod headpic;
 mod kept;
 mod notes;
-mod objects;
+pub(crate) mod objects;
 mod parts;
 mod read;
 mod sheet;

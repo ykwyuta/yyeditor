@@ -938,6 +938,12 @@ pub(super) fn insert_menu() -> Result<HMENU> {
             AppendMenuW(h, MF_STRING, usize::from(id), &HSTRING::from(name))?;
         }
         AppendMenuW(m, MF_POPUP, h.0 as usize, &HSTRING::from("手書き(&D)"))?;
+        AppendMenuW(
+            m,
+            MF_STRING,
+            usize::from(super::contentui::ID_SMART),
+            &HSTRING::from("SmartArt(&M)..."),
+        )?;
         Ok(m)
     }
 }

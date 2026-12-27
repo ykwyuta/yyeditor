@@ -10,6 +10,8 @@ use super::form::Form;
 use super::*;
 
 pub(super) const ID_CONTENT: u16 = 870;
+/// 新しい SmartArt
+pub(super) const ID_SMART: u16 = 875;
 
 /// 項目の中の改行の印。
 const BREAK: char = '↵';
@@ -62,22 +64,26 @@ fn read(text: &str) -> Vec<Item> {
         .collect()
 }
 
-fn smart_art(i: usize) {
-    let Some((frame, old)) = with(|a| {
-        let list = smart::items(&a.sheet().shapes[i])?;
-        Some((a.frame, list))
-    })
-    .flatten() else {
-        return;
-    };
-    let mut f = Form::new("SmartArt の中身");
-    let k = f.lines("項目（1 行に 1 つ）(&T):", &written(&old), 14);
+/// 中身を書く画面を出す。`now` は今の種類（`None` は、選べない種類）。
+fn ask(
+    frame: HWND,
+    title: &str,
+    old: &[Item],
+    now: Option<usize>,
+) -> Option<(Option<usize>, Vec<Item>)> {
+    let mut f = Form::new(title);
+    let mut kinds: Vec<&str> = smart::LAYOUTS.iter().map(|l| l.2).collect();
+    if now.is_none() {
+        kinds.push("今の種類のまま");
+    }
+    let c = f.choice("図の種類(&K):", &kinds, now.unwrap_or(kinds.len() - 1));
+    let k = f.lines("項目（1 行に 1 つ）(&T):", &written(old), 14);
     f.note(
         "行の頭の空白（全角 1 つ・半角 2 つ）ごとに 1 段下がります。項目の中の改行は「↵」と書きます。",
         2,
     );
     f.note(
-        "項目の数や段を変えると、図の種類に合わせて並べ直します。細かい形・大きさは、Excel で開いたときに Excel が決めます。",
+        "種類や、項目の数・段を変えると並べ直します。細かい形・大きさは、Excel で開いたときに Excel が決めます。",
         2,
     );
     let check = |a: &super::form::Answers| match read(a.text(k)).len() {
@@ -85,20 +91,76 @@ fn smart_art(i: usize) {
         n if n > MAX_ITEMS => Err(format!("項目は {MAX_ITEMS} 個までです。")),
         _ => Ok(()),
     };
-    let Some(a) = f.show(frame, &check) else {
+    let a = f.show(frame, &check)?;
+    let kind = Some(a.pick(c)).filter(|i| *i < smart::LAYOUTS.len());
+    Some((kind, read(a.text(k))))
+}
+
+fn smart_art(i: usize) {
+    let Some((frame, old, now)) = with(|a| {
+        let o = &a.sheet().shapes[i];
+        Some((a.frame, smart::items(o)?, smart::kind_of(o)))
+    })
+    .flatten() else {
         return;
     };
-    let new = read(a.text(k));
-    if new == old {
+    let Some((kind, new)) = ask(frame, "SmartArt の中身", &old, now) else {
+        return;
+    };
+    if new == old && kind == now {
         return;
     }
     with(|a| {
         let look = a.look();
         a.objects_edit("SmartArt を変えられ", |s| {
-            smart::set_items(&mut Arc::make_mut(&mut s.shapes)[i], &new, &look);
+            let o = &mut Arc::make_mut(&mut s.shapes)[i];
+            smart::set_items(o, &new, &look);
+            if let Some(k) = kind {
+                smart::set_kind(o, k, &look);
+            }
         });
         a.charts.forget();
         a.invalidate();
+    });
+}
+
+/// 新しい SmartArt を、選んでいるセルの所に置く。
+fn new_smart_art() {
+    let Some(frame) = with(|a| {
+        a.end_edit(true);
+        a.frame
+    }) else {
+        return;
+    };
+    let sample = [1, 2, 3].map(|n| Item {
+        level: 0,
+        text: format!("項目 {n}"),
+    });
+    let Some((Some(kind), list)) = ask(frame, "SmartArt の挿入", &sample, Some(0)) else {
+        return;
+    };
+    with(|a| {
+        /// 枠の大きさ（DIP）
+        const SIZE: (f32, f32) = (480.0, 288.0);
+        let k = a.dip_emu();
+        let size = (f64::from(SIZE.0) * k, f64::from(SIZE.1) * k);
+        let o = smart::create(kind, &list, size, &a.look());
+        let (t, l, ..) = a.selection();
+        let (x, y) = a.chart_corner(&yy_sheet::chart::Corner {
+            row: t,
+            col: l,
+            ..Default::default()
+        });
+        let f = super::frame::Frame {
+            c: (x + SIZE.0 / 2.0, y + SIZE.1 / 2.0),
+            w: SIZE.0,
+            h: SIZE.1,
+            ..Default::default()
+        };
+        let item = super::shapeui::Item::Shape(Box::new(o));
+        if a.add_items(vec![(item, f)], "SmartArt を作れ", &[]) {
+            set_status("SmartArt を作りました（ダブルクリックか F2 で中身を編集）");
+        }
     });
 }
 
@@ -297,6 +359,10 @@ fn pick_target(owner: HWND, name: &str, ext: &str) -> Option<PathBuf> {
 }
 
 pub(super) fn command(id: u16) -> bool {
+    if id == ID_SMART {
+        new_smart_art();
+        return true;
+    }
     if id != ID_CONTENT {
         return false;
     }

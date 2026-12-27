@@ -309,7 +309,7 @@ pub(super) fn command(id: u16) -> bool {
 
 impl App {
     /// 1 DIP の EMU。
-    fn dip_emu(&self) -> f64 {
+    pub(super) fn dip_emu(&self) -> f64 {
         PT / f64::from(self.painter.point())
     }
 
