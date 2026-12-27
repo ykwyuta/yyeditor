@@ -31,7 +31,7 @@ use crate::store::{Region, Store};
 use crate::style::{Layer, Styles};
 use crate::tables::{ColumnInfo, TableDef};
 use crate::value::Value;
-use crate::yysmore::{Ext14, ext14, put14, uses_parts};
+use crate::yysmore::{Ext14, Ext15, ext14, ext15, put14, put15, uses_parts};
 
 pub const MAGIC: &[u8; 8] = b"YYSHEET\0";
 pub const END_MAGIC: &[u8; 8] = b"YYSEND01";
@@ -1167,6 +1167,7 @@ fn write_into(
     bytes.extend(postcard::to_allocvec(&ext12(book)).map_err(|e| invalid(&e.to_string()))?);
     bytes.extend(postcard::to_allocvec(&ext13(book)).map_err(|e| invalid(&e.to_string()))?);
     bytes.extend(postcard::to_allocvec(&ext14(book)).map_err(|e| invalid(&e.to_string()))?);
+    bytes.extend(postcard::to_allocvec(&ext15(book)).map_err(|e| invalid(&e.to_string()))?);
     let dir_off = store.append(&bytes)?;
     let mut trailer = Vec::with_capacity(TRAILER as usize);
     trailer.extend_from_slice(&dir_off.to_le_bytes());
@@ -1199,6 +1200,7 @@ type Exts = (
     Ext12,
     Ext13,
     Ext14,
+    Ext15,
 );
 
 fn read_dir(store: &Store) -> io::Result<(Dir, Exts, u64)> {
@@ -1245,12 +1247,13 @@ fn read_dir(store: &Store) -> io::Result<(Dir, Exts, u64)> {
         let (ext11, rest): (Ext11, &[u8]) = postcard::take_from_bytes(rest).unwrap_or_default();
         let (ext12, rest): (Ext12, &[u8]) = postcard::take_from_bytes(rest).unwrap_or_default();
         let (ext13, rest): (Ext13, &[u8]) = postcard::take_from_bytes(rest).unwrap_or_default();
-        let (ext14, _): (Ext14, &[u8]) = postcard::take_from_bytes(rest).unwrap_or_default();
+        let (ext14, rest): (Ext14, &[u8]) = postcard::take_from_bytes(rest).unwrap_or_default();
+        let (ext15, _): (Ext15, &[u8]) = postcard::take_from_bytes(rest).unwrap_or_default();
         Some((
             d,
             (
                 ext, ext2, ext3, ext4, ext5, ext6, ext7, ext8, ext9, ext10, ext11, ext12, ext13,
-                ext14,
+                ext14, ext15,
             ),
             off,
         ))
@@ -1293,7 +1296,23 @@ pub fn open(ctx: Arc<Context>, path: &Path) -> io::Result<Document> {
     let store = Store::open(path)?;
     let (
         dir,
-        (ext, ext2, ext3, ext4, ext5, ext6, ext7, ext8, ext9, ext10, ext11, ext12, ext13, ext14),
+        (
+            ext,
+            ext2,
+            ext3,
+            ext4,
+            ext5,
+            ext6,
+            ext7,
+            ext8,
+            ext9,
+            ext10,
+            ext11,
+            ext12,
+            ext13,
+            ext14,
+            ext15,
+        ),
         dir_off,
     ) = read_dir(&store)?;
     let chunks: Vec<Arc<Chunk>> = dir
@@ -1558,11 +1577,13 @@ pub fn open(ctx: Arc<Context>, path: &Path) -> io::Result<Document> {
         caches: Arc::default(),
         exts: Arc::default(),
         outside: None,
+        iterate: None,
         protect: None,
     };
     let mut book = book;
     put13(&mut book, ext13);
     put14(&mut book, ext14, &look);
+    put15(&mut book, ext15);
     crate::formula::recalc(&mut book, &ctx);
     let mut doc = Document::with_book(ctx, book);
     doc.file = Some(store);

@@ -50,6 +50,7 @@ mod styleui;
 mod tableui;
 mod tabsui;
 mod view;
+mod whatifui;
 mod workspace;
 
 use std::cell::RefCell;
@@ -755,6 +756,20 @@ fn create_menu() -> Result<HMENU> {
             MF_POPUP,
             pivots.0 as usize,
             &HSTRING::from("ピボットテーブル(&P)"),
+        )?;
+        let whatif = CreatePopupMenu()?;
+        for (id, t) in whatifui::MENU {
+            if id == 0 {
+                sep(whatif);
+            } else {
+                add(whatif, id, t);
+            }
+        }
+        AppendMenuW(
+            data,
+            MF_POPUP,
+            whatif.0 as usize,
+            &HSTRING::from("What-If 分析(&I)"),
         )?;
         add(data, linkui::ID_LINKS, "ほかのブックへのリンク(&K)...");
         add(data, ID_DEDUP, "重複の削除(&U)...");

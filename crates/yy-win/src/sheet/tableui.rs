@@ -29,12 +29,12 @@ pub(super) const MENU: [(u16, &str); 9] = [
     (ID_NAMES_FROM, "見出しから名前を作る(&C)...\tCtrl+Shift+F3"),
 ];
 
-fn area_text(r: &Rect) -> String {
+pub(super) fn area_text(r: &Rect) -> String {
     let cell = |r: u64, c: u32| format!("{}{}", yy_sheet::col_name(c), r + 1);
     format!("{}:{}", cell(r.top, r.left), cell(r.bottom, r.right))
 }
 
-fn parse_area(text: &str) -> std::result::Result<Rect, String> {
+pub(super) fn parse_area(text: &str) -> std::result::Result<Rect, String> {
     let t = text.trim().trim_start_matches('=');
     match yy_formula::parse(&format!("={t}")) {
         Ok(yy_formula::Expr::Ref(r))

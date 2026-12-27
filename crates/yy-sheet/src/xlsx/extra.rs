@@ -18,6 +18,7 @@ use crate::extra::{
 };
 use crate::formula::Formula;
 use crate::style::{NO_COLOR, Rect, Rgb, Style};
+use crate::whatif::{MAX_SCENARIOS, Scenario};
 
 /// 入力規則・リンク・スパークラインの数の上限。
 const MAX_ITEMS: usize = 200_000;
@@ -73,6 +74,7 @@ pub(super) fn handles(name: &str) -> bool {
             | "autoFilter"
             | "sheetProtection"
             | "protectedRanges"
+            | "scenarios"
             | "printOptions"
             | "pageMargins"
             | "pageSetup"
@@ -148,6 +150,26 @@ impl Reader {
                 });
                 let list = list.filter(|r| !r.ranges.is_empty());
                 self.extra.open_ranges.extend(list);
+            }
+            "scenarios" => {
+                let at = |c: &Elem| {
+                    let r =
+                        range(&c.str("r")).filter(|r| r.top == r.bottom && r.left == r.right)?;
+                    let ok = r.top < MAX_ROWS && r.left < MAX_COLS && !c.on("deleted");
+                    ok.then(|| ((r.top, r.left), c.str("val")))
+                };
+                let list = e.all("scenario").take(MAX_SCENARIOS).map(|s| Scenario {
+                    name: s.str("name"),
+                    cells: (s.all("inputCells").filter_map(at))
+                        .take(Scenario::MAX_CELLS)
+                        .collect(),
+                    comment: s.str("comment"),
+                    user: s.str("user"),
+                    locked: s.on("locked"),
+                    hidden: s.on("hidden"),
+                });
+                let list = list.filter(|s| !s.name.is_empty() && !s.cells.is_empty());
+                self.extra.scenarios.extend(list);
             }
             "rowBreaks" | "colBreaks" => {
                 let ids: Vec<u64> = e
@@ -588,6 +610,31 @@ pub(super) fn write(
             let _ = write!(out.guard, " sqref=\"{at}\" name=\"{}\"/>", esc(&r.name));
         }
         out.guard.push_str("</protectedRanges>");
+    }
+    if !x.scenarios.is_empty() {
+        let o = &mut out.guard;
+        o.push_str("<scenarios current=\"0\">");
+        for s in &x.scenarios {
+            let _ = write!(o, "<scenario name=\"{}\"", esc(&s.name));
+            for (on, n) in [(s.locked, "locked"), (s.hidden, "hidden")] {
+                if on {
+                    let _ = write!(o, " {n}=\"1\"");
+                }
+            }
+            let _ = write!(o, " count=\"{}\"", s.cells.len());
+            for (v, n) in [(&s.user, "user"), (&s.comment, "comment")] {
+                if !v.is_empty() {
+                    let _ = write!(o, " {n}=\"{}\"", esc(v));
+                }
+            }
+            o.push('>');
+            for ((r, c), v) in &s.cells {
+                let at = cell_name(*r, *c);
+                let _ = write!(o, "<inputCells r=\"{at}\" val=\"{}\"/>", esc(v));
+            }
+            o.push_str("</scenario>");
+        }
+        o.push_str("</scenarios>");
     }
     if let Some(f) = &x.filter
         && let Some(at) = range_name(&f.area)

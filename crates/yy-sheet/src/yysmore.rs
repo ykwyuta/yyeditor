@@ -338,6 +338,57 @@ impl Get {
     }
 }
 
+/// 反復計算とデータ テーブル（シートの番号・一覧）。
+#[derive(Default, Serialize, Deserialize)]
+pub(crate) struct Ext15 {
+    iterate: Option<crate::formula::Iterate>,
+    tables: Vec<(u32, Vec<crate::whatif::DataTable>)>,
+    /// 反復計算をするブックの、式の結果（続きから計算するため。シート・列・行・値）
+    results: Vec<(u32, u32, u64, crate::value::Value)>,
+}
+
+/// 書く結果の数の上限。
+const RESULTS_MAX: usize = 1_000_000;
+
+pub(crate) fn ext15(book: &Workbook) -> Ext15 {
+    let all = book.sheets.iter().enumerate();
+    Ext15 {
+        iterate: book.iterate,
+        tables: all
+            .filter(|(_, s)| !s.extra.tables.is_empty())
+            .map(|(i, s)| (i as u32, s.extra.tables.clone()))
+            .collect(),
+        results: (book.sheets.iter().enumerate())
+            .filter(|_| book.iterate.is_some_and(|i| i.on))
+            .flat_map(|(i, s)| {
+                let f = &s.formulas;
+                f.cells.keys().filter_map(move |&(r, c)| {
+                    Some((i as u32, c, r, f.results.get(&(c, r))?.clone()))
+                })
+            })
+            .take(RESULTS_MAX)
+            .collect(),
+    }
+}
+
+pub(crate) fn put15(book: &mut Workbook, ext: Ext15) {
+    book.iterate = ext.iterate.filter(|i| i.change >= 0.0);
+    for (i, mut list) in ext.tables {
+        if let Some(s) = book.sheets.get_mut(i as usize) {
+            list.retain(crate::whatif::DataTable::sound);
+            Arc::make_mut(&mut s.extra).tables = list;
+        }
+    }
+    for (i, c, r, v) in ext.results {
+        if let Some(s) = book.sheets.get_mut(i as usize)
+            && s.formulas.cells.contains_key(&(r, c))
+        {
+            Arc::make_mut(&mut s.formulas.results).insert((c, r), v);
+            s.formulas.touch_all();
+        }
+    }
+}
+
 /// ブックに入れる（壊れた値は使わない）。
 pub(crate) fn put14(book: &mut Workbook, ext: Ext14, look: &Look) {
     let mut g = Get {

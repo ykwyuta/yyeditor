@@ -27,6 +27,7 @@ use crate::ruby::{Rubies, Ruby};
 use crate::shared::Shared;
 use crate::sheet::Table;
 use crate::style::{Layer, NO_COLOR, Rect, Rgb, Style, Styles};
+use crate::whatif::DataTable;
 use crate::{CellError, Context, Sheet, Value, Workbook};
 
 /// 自由なセルに置く数の上限（超えたら表にする）。
@@ -694,12 +695,38 @@ enum CellKind {
     Date,
 }
 
+/// データ テーブルの式。
+fn data_table(t: &super::xml::Tag<'_>) -> Option<DataTable> {
+    if t.raw("t") != Some("dataTable") || t.flag("del1") == Some(true) {
+        return None;
+    }
+    let two = t.flag("dt2D") == Some(true);
+    let cell = |n| {
+        let a = t.raw(n).and_then(area_ref)?;
+        ((a.r0, a.c0) == (a.r1, a.c1)).then_some((a.r0, a.c0))
+    };
+    let one = cell("r1")?;
+    let (row, col) = match (two, t.flag("dtr") == Some(true)) {
+        (true, _) if t.flag("del2") == Some(true) => return None,
+        (true, _) => (Some(one), Some(cell("r2")?)),
+        (_, true) => (Some(one), None),
+        _ => (None, Some(one)),
+    };
+    let a = t.raw("ref").and_then(area_ref)?;
+    let area = Rect::new(a.r0, a.c0, a.r1, a.c1);
+    Some(DataTable { area, row, col }).filter(DataTable::sound)
+}
+
+/// 1 つのシートのデータ テーブルの数の上限。
+const TABLES_MAX: usize = 10_000;
+
 #[derive(Default)]
 struct FormulaXml {
     text: String,
     kind: FormulaKind,
     area: Option<Area>,
     si: Option<u32>,
+    table: Option<DataTable>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -721,7 +748,8 @@ struct Reader<'a> {
     rich: Riches,
     xfs: &'a Xfs,
     font: &'a BaseFont,
-    tables: u64,
+    tables: Vec<DataTable>,
+    bad_tables: u64,
 }
 
 impl Reader<'_> {
@@ -813,7 +841,10 @@ impl Reader<'_> {
         let parse = |t: &str| super::read::localize(yy_formula::parse_file(t), &links);
         match f.kind {
             FormulaKind::DataTable => {
-                self.tables += 1;
+                match f.table.filter(|_| self.tables.len() < TABLES_MAX) {
+                    Some(t) => self.tables.push(t),
+                    None => self.bad_tables += 1,
+                }
                 match v {
                     Some(v) => self.cells.put(row, col, v),
                     None => Ok(()),
@@ -1036,7 +1067,8 @@ pub(super) fn read(input: Input<'_>, r: EntryReader, meter: &mut Meter<'_>) -> i
         rich: Riches::new(),
         xfs,
         font,
-        tables: 0,
+        tables: Vec::new(),
+        bad_tables: 0,
     };
     let mut styles = StyleRuns {
         cols: Vec::new(),
@@ -1191,6 +1223,7 @@ pub(super) fn read(input: Input<'_>, r: EntryReader, meter: &mut Meter<'_>) -> i
                             },
                             area: t.raw("ref").and_then(area_ref),
                             si: t.num("si"),
+                            table: data_table(&t),
                         });
                         take = Some(true);
                     }
@@ -1348,7 +1381,6 @@ pub(super) fn read(input: Input<'_>, r: EntryReader, meter: &mut Meter<'_>) -> i
                     let head = Elem::of(&t);
                     linked.exts.push(x.tree(head)?);
                 }
-                "scenarios" => lost.add("シナリオ"),
                 _ => {}
             },
         }
@@ -1357,7 +1389,8 @@ pub(super) fn read(input: Input<'_>, r: EntryReader, meter: &mut Meter<'_>) -> i
         return Err(invalid("ファイルが壊れています（シートではありません）"));
     }
     rd.runs.finish()?;
-    lost.add_n("データテーブル（値は残ります）", rd.tables);
+    extra.extra.tables = std::mem::take(&mut rd.tables);
+    lost.add_n("データテーブルの一部（値は残ります）", rd.bad_tables);
     sheet.styles = styles.finish(xfs, lost);
     rd.cells.finish(&mut sheet)?;
     sheet.rubies = Arc::new(rd.rubies);

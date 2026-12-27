@@ -817,20 +817,22 @@ pub(crate) fn cells_moved(book: &mut Workbook, sheet: usize, edit: yy_formula::E
 impl crate::Sheet {
     /// 行・列の挿入・削除が、ピボットテーブルを途中で切るか。
     pub(crate) fn pivot_cut(&self, edit: yy_formula::Edit) -> bool {
-        use yy_formula::Edit;
-        self.extra.pivots.iter().any(|p| {
-            let w = p.whole();
-            let (a, b) = match edit {
-                Edit::InsertRows(..) | Edit::DeleteRows(..) => (w.top, w.bottom),
-                _ => (u64::from(w.left), u64::from(w.right)),
-            };
-            match edit {
-                Edit::InsertRows(at, _) => at > a && at <= b,
-                Edit::InsertCols(at, _) => u64::from(at) > a && u64::from(at) <= b,
-                Edit::DeleteRows(at, n) => cut(at, at + n - 1, a, b),
-                Edit::DeleteCols(at, n) => cut(at.into(), u64::from(at) + u64::from(n) - 1, a, b),
-            }
-        })
+        self.extra.pivots.iter().any(|p| cuts(&p.whole(), edit))
+    }
+}
+
+/// 行・列の挿入・削除が、範囲 `w` を途中で切るか。
+pub(crate) fn cuts(w: &Rect, edit: yy_formula::Edit) -> bool {
+    use yy_formula::Edit;
+    let (a, b) = match edit {
+        Edit::InsertRows(..) | Edit::DeleteRows(..) => (w.top, w.bottom),
+        _ => (u64::from(w.left), u64::from(w.right)),
+    };
+    match edit {
+        Edit::InsertRows(at, _) => at > a && at <= b,
+        Edit::InsertCols(at, _) => u64::from(at) > a && u64::from(at) <= b,
+        Edit::DeleteRows(at, n) => cut(at, at + n - 1, a, b),
+        Edit::DeleteCols(at, n) => cut(at.into(), u64::from(at) + u64::from(n) - 1, a, b),
     }
 }
 

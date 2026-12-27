@@ -635,6 +635,19 @@ impl Sheet {
         r
     }
 
+    /// 絞り込みをしないときの格子の位置に値を入れる。
+    pub fn put_source(&mut self, ctx: &Context, row: u64, col: u32, v: Value) -> io::Result<()> {
+        self.set_source(ctx, row, col, v)
+    }
+
+    /// 絞り込みをしないときの範囲の、値と式を消す。
+    pub fn clear_source(&mut self, ctx: &Context, r: &Rect) -> io::Result<()> {
+        let saved = std::mem::take(&mut self.view.rows);
+        let done = self.clear_cells(ctx, (r.top, r.left, r.bottom, r.right));
+        self.view.rows = saved;
+        done
+    }
+
     /// 絞り込みをしないときの格子の位置に式を入れる。
     pub(crate) fn set_formula_source(
         &mut self,
@@ -770,6 +783,15 @@ impl Sheet {
     /// 範囲（格子の上・左・下・右）の値と式を消す。
     pub fn clear_cells(&mut self, ctx: &Context, r: (u64, u32, u64, u32)) -> io::Result<()> {
         self.cut_shared(r);
+        // すべて消したデータ テーブルは、なくす
+        let area = Rect::new(self.source_row(r.0), r.1, self.source_row(r.2), r.3);
+        let gone =
+            |t: &crate::whatif::DataTable| t.area.intersects(&area) && !self.cuts_data_table(&area);
+        if self.extra.tables.iter().any(gone) {
+            Arc::make_mut(&mut self.extra)
+                .tables
+                .retain(|t| !t.area.intersects(&area));
+        }
         for row in r.0..=r.2 {
             for col in r.1..=r.3 {
                 self.set(ctx, row, col, Value::Empty)?;
@@ -1251,6 +1273,8 @@ pub struct Workbook {
     pub outside: Option<Arc<crate::extra::Frag>>,
     /// ブックの保護
     pub protect: Option<Arc<crate::extra::BookProtect>>,
+    /// 循環する式の計算のしかた（なければ既定）
+    pub iterate: Option<crate::formula::Iterate>,
     /// ファイルの場所（保存していなければ `None`。`CELL("filename")` 用）
     pub file: Option<Arc<str>>,
 }
@@ -1292,6 +1316,12 @@ impl Workbook {
         if self.sheets[sheet].pivot_cut(edit) {
             return Err(io::Error::other(
                 "ピボットテーブルの途中には、行・列を入れたり消したりできません",
+            ));
+        }
+        let tables = &self.sheets[sheet].extra.tables;
+        if tables.iter().any(|t| crate::pivot::cuts(&t.area, edit)) {
+            return Err(io::Error::other(
+                "データ テーブルの途中には、行・列を入れたり消したりできません",
             ));
         }
         if let yy_formula::Edit::DeleteRows(at, n) = edit {
@@ -1349,6 +1379,7 @@ impl Default for Workbook {
             caches: Arc::default(),
             exts: Arc::default(),
             outside: None,
+            iterate: None,
             protect: None,
             file: None,
         }

@@ -218,6 +218,7 @@ fn need(id: u16) -> Need {
         | ID_AUTO_SUM
         | ID_TODAY
         | ID_TIME => Cells,
+        super::whatifui::ID_SCENARIOS => Name("scenarios"),
         ID_PASTE_FORMATS
         | ID_FORMAT_CELLS
         | ID_BOLD
@@ -270,6 +271,8 @@ fn need(id: u16) -> Need {
     }
 }
 
+const TABLE_PART: &str = "データ テーブルの一部だけは変えられません。表の値・式や入力のセルを変えると、結果は計算し直します。設定は「データ」メニューの「What-If 分析」→「データ テーブル」で変えられます。";
+
 /// 保護されていてできない操作なら、知らせて `true`。
 pub(super) fn refused(id: u16) -> bool {
     let why = with(|a| {
@@ -288,6 +291,7 @@ pub(super) fn refused(id: u16) -> bool {
             Need::Cells if a.in_pivot(a.selection()) => Some(
                 "ピボットテーブルの中のセルは、直接には変えられません。「データ」メニューの「ピボットテーブル」で変えてください。",
             ),
+            Need::Cells if a.in_data_table(a.selection()) => Some(TABLE_PART),
             Need::Cells => (!a.may_write(a.selection())).then_some(sheet),
             Need::Name(n) => p.filter(|p| n.is_empty() || p.denies(n)).map(|_| sheet),
         }
@@ -319,11 +323,17 @@ impl App {
         all.any(|p| p.area.intersects(&area) || p.whole().intersects(&area))
     }
 
+    /// 範囲が、データ テーブルの結果の一部に掛かるか。
+    pub(super) fn in_data_table(&self, (t, l, b, r): Range4) -> bool {
+        let s = self.sheet();
+        s.cuts_data_table(&Rect::new(s.source_row(t), l, s.source_row(b), r))
+    }
+
     /// セルに書いてよいか（保護されていて、ロックされたセルがあれば書けない）。
     pub(super) fn may_write(&self, (t, l, b, r): Range4) -> bool {
         let s = self.sheet();
         let x = &s.extra;
-        if self.in_pivot((t, l, b, r)) {
+        if self.in_pivot((t, l, b, r)) || self.in_data_table((t, l, b, r)) {
             return false;
         }
         if !x.protect.as_ref().is_some_and(|p| p.on) {
@@ -353,6 +363,8 @@ impl App {
             && !self.may_write((row, col, row, col));
         if hide {
             String::new()
+        } else if let Some(t) = s.data_table_at(s.source_row(row), col) {
+            t.text()
         } else {
             self.cell_edit_text(row, col)
         }
@@ -368,6 +380,10 @@ impl App {
                 self.frame,
                 "ピボットテーブルの中のセルは、直接には変えられません。「データ」メニューの「ピボットテーブル」で変えてください。",
             );
+            return true;
+        }
+        if self.in_data_table(at) {
+            info_box(self.frame, TABLE_PART);
             return true;
         }
         let s = self.sheet();

@@ -722,6 +722,9 @@ pub struct Extra {
     pub open_ranges: Vec<OpenRange>,
     pub print: Print,
     pub sparks: Vec<Sparks>,
+    /// データ テーブル・シナリオ（What-If）
+    pub tables: Vec<crate::whatif::DataTable>,
+    pub scenarios: Vec<crate::whatif::Scenario>,
     pub pivots: Vec<crate::pivot::Pivot>,
     pub controls: Vec<Control>,
     /// コントロールなどの、前の版向けの図形（番号・`v:shape`）
@@ -770,6 +773,8 @@ impl Extra {
             && self.open_ranges.is_empty()
             && self.sparks.is_empty()
             && self.pivots.is_empty()
+            && self.tables.is_empty()
+            && self.scenarios.is_empty()
             && p.row_breaks.is_empty()
             && p.col_breaks.is_empty()
             && p.area.is_empty()
@@ -841,6 +846,7 @@ impl Extra {
             }
             None => false,
         });
+        crate::whatif::shift(&mut self.tables, &mut self.scenarios, edit);
         let p = &mut self.print;
         p.area = p.area.iter().filter_map(|r| r.shifted(edit)).collect();
         p.row_breaks.retain_mut(|r| {
@@ -883,6 +889,10 @@ impl Extra {
     /// 範囲の入力規則・リンクを除く（`notes` ならメモも）。
     pub fn clear_cells(&mut self, rect: &Rect, notes: bool) {
         self.checks.retain_mut(|c| c.cut(rect));
+        self.tables.retain(|t| {
+            let a = &t.area;
+            !(rect.contains(a.top, a.left) && rect.contains(a.bottom, a.right))
+        });
         let links = std::mem::take(&mut self.links);
         for l in links {
             let Some(r) = l.range else { continue };

@@ -1243,6 +1243,16 @@ impl Saver<'_> {
         if externals.is_empty() {
             o.push_str(" fullCalcOnLoad=\"1\"");
         }
+        if let Some(i) = self.book.iterate {
+            if i.on {
+                o.push_str(" iterate=\"1\"");
+            }
+            let _ = write!(
+                o,
+                " iterateCount=\"{}\" iterateDelta=\"{}\"",
+                i.count, i.change
+            );
+        }
         o.push_str("/>");
         if !caches.is_empty() {
             o.push_str("<pivotCaches>");
@@ -1755,6 +1765,31 @@ impl Saver<'_> {
         }
         for (&(r, c), v) in s.cells.range((r0, 0)..(r1, 0)) {
             put(r, c, 2, v.clone(), None);
+        }
+        for t in &s.extra.tables {
+            let a = &t.area;
+            if (r0..r1).contains(&a.top)
+                && let Some(at) = super::cond::range_name(a)
+            {
+                let cell = |x: Option<(u64, u32)>| x.map(|x| cell_name(x.0, x.1));
+                let (row, col) = (cell(t.row), cell(t.col));
+                let mut xml = format!(
+                    "<f t=\"dataTable\" ref=\"{at}\" dt2D=\"{}\" dtr=\"{}\"",
+                    u8::from(row.is_some() && col.is_some()),
+                    u8::from(row.is_some())
+                );
+                for (i, x) in row.iter().chain(&col).enumerate() {
+                    let _ = write!(xml, " r{}=\"{x}\"", i + 1);
+                }
+                xml.push_str("/>");
+                put(
+                    a.top,
+                    a.left,
+                    3,
+                    Value::Empty,
+                    Some(FormulaOut { xml, array: false }),
+                );
+            }
         }
         let head = u64::from(s.table.header);
         for (c, col) in s.table.columns.iter().enumerate() {

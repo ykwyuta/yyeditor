@@ -21,6 +21,7 @@ use crate::chunk::CellRef;
 use crate::gridmap::GridMap;
 use crate::shared::{Shared, results_column};
 use crate::sheet::{Place, Workbook};
+use crate::style::Rect;
 use crate::value::{CellError, Value};
 
 /// 式。
@@ -555,6 +556,9 @@ struct BookGrid<'a> {
     reads: std::cell::RefCell<Vec<(usize, yy_formula::Area)>>,
     /// 覚え書き（1 つの式・共有式を計算する間だけ）: 最後に使った索引
     memo: std::cell::RefCell<GridMemo>,
+    /// 計算している式のセルと、式がそれを読んだか（自分を参照する範囲を持つ式だけ）
+    own: Option<(usize, u64, u32)>,
+    hit: std::cell::Cell<bool>,
 }
 
 /// 計算の途中の結果（どれもシートごと）。
@@ -660,6 +664,8 @@ impl<'a> BookGrid<'a> {
             hidden,
             reads: Default::default(),
             memo: Default::default(),
+            own: None,
+            hit: Default::default(),
         }
     }
 
@@ -1088,6 +1094,9 @@ impl Grid for BookGrid<'_> {
         if let Some(s) = self.link(sheet) {
             return s.cells.get(&(col, row)).map(to_val).unwrap_or_default();
         }
+        if self.own == Some((sheet, row, col)) {
+            self.hit.set(true);
+        }
         if let Some(v) = self.results(sheet).get(&(col, row)) {
             return to_val(v);
         }
@@ -1117,6 +1126,12 @@ impl Grid for BookGrid<'_> {
             }
             (next..rows.end).for_each(|r| f(r, Cell::Empty));
             return;
+        }
+        if self
+            .own
+            .is_some_and(|o| (o.0, o.2) == (sheet, col) && rows.contains(&o.1))
+        {
+            self.hit.set(true);
         }
         // 共有式の範囲は結果の列から、それ以外はふつうに読む
         let list = &self.book.sheets[sheet].formulas.shared;
@@ -1583,21 +1598,35 @@ fn unfinished_dep(j: usize, n: usize, deps: &[Vec<usize>], done: &mut [bool]) ->
 /// 1 つずつの式に分ける共有式の行数の合計の上限。
 const EXPAND_MAX: u64 = 300_000;
 
-/// 循環に入っている共有式を 1 つずつの式に分ける。分けたら `true`。
-fn expand_cyclic(
-    book: &mut Workbook,
-    list: &[Node],
-    users: &[Vec<usize>],
-    cyclic: &[bool],
-) -> bool {
-    if !cyclic
+/// 依存の順（Kahn）に並べた `on` の番号と、並べられずに残った（循環する）もの。
+fn sorted(deps: &[Vec<usize>], users: &[Vec<usize>], on: &[bool]) -> (Vec<usize>, Vec<bool>) {
+    let mut indeg: Vec<usize> = deps
         .iter()
-        .zip(list)
-        .any(|(c, n)| *c && n.shared.is_some())
-    {
-        return false;
+        .map(|d| d.iter().filter(|&&j| on[j]).count())
+        .collect();
+    let mut order: Vec<usize> = (0..deps.len())
+        .filter(|&i| on[i] && indeg[i] == 0)
+        .collect();
+    let mut k = 0;
+    while k < order.len() {
+        let i = order[k];
+        k += 1;
+        for &u in users[i].iter().filter(|&&u| on[u]) {
+            indeg[u] -= 1;
+            if indeg[u] == 0 {
+                order.push(u);
+            }
+        }
     }
-    // 循環の後ろにつながるだけの式を外す（使う側のない式から順に）
+    let mut cyclic = on.to_vec();
+    for &i in &order {
+        cyclic[i] = false;
+    }
+    (order, cyclic)
+}
+
+/// `cyclic` から、循環の後ろにつながるだけの式を外す（使う側のない式から順に）。
+fn loops(users: &[Vec<usize>], cyclic: &[bool]) -> Vec<bool> {
     let mut left = cyclic.to_vec();
     let mut outs: Vec<usize> = users
         .iter()
@@ -1623,6 +1652,34 @@ fn expand_cyclic(
             }
         }
     }
+    left
+}
+
+fn users_of(deps: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    let mut users: Vec<Vec<usize>> = vec![Vec::new(); deps.len()];
+    for (i, d) in deps.iter().enumerate() {
+        for &j in d {
+            users[j].push(i);
+        }
+    }
+    users
+}
+
+/// 循環に入っている共有式を 1 つずつの式に分ける。分けたら `true`。
+fn expand_cyclic(
+    book: &mut Workbook,
+    list: &[Node],
+    users: &[Vec<usize>],
+    cyclic: &[bool],
+) -> bool {
+    if !cyclic
+        .iter()
+        .zip(list)
+        .any(|(c, n)| *c && n.shared.is_some())
+    {
+        return false;
+    }
+    let left = loops(users, cyclic);
     let picks: Vec<(usize, usize, u64)> = list
         .iter()
         .zip(&left)
@@ -1698,17 +1755,73 @@ pub fn recalc(book: &mut Workbook, ctx: &Context) {
 const DEEP_STACK: usize = 512 << 20;
 /// スピルした範囲が変わったために計算し直す回数の上限。
 const MAX_PASSES: usize = 16;
+/// 反復計算で、循環を探し直す回数の上限。
+const MAX_ROUNDS: usize = 1000;
+/// 反復計算で、式を計算する回数（式の数 × 回数）の上限。
+const MAX_STEPS: usize = 20_000_000;
+
+/// 循環する式の計算のしかた（反復計算）。
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Iterate {
+    pub on: bool,
+    /// 回数の上限
+    pub count: u32,
+    /// 値の変化がこれより小さくなったら止める
+    pub change: f64,
+}
+
+impl Iterate {
+    pub const MAX_COUNT: u32 = 32_767;
+}
+
+impl Default for Iterate {
+    fn default() -> Self {
+        Iterate {
+            on: false,
+            count: 100,
+            change: 0.001,
+        }
+    }
+}
 
 fn recalc_all(book: &mut Workbook, ctx: &Context) {
-    for _ in 0..MAX_PASSES {
-        if !recalc_once(book, ctx) {
+    // データ テーブルは、結果を使う式より先に計算できないので、変わった値を置いて計算し直す
+    let mut times: HashMap<(usize, usize), u32> = HashMap::new();
+    let mut first = true;
+    loop {
+        let mut stale = Vec::new();
+        for _ in 0..MAX_PASSES {
+            let more = recalc_once(book, ctx, &mut stale, first);
+            first = false;
+            if !more {
+                break;
+            }
+        }
+        stale.sort_unstable();
+        stale.dedup();
+        let mut changed = false;
+        for (sheet, i) in stale {
+            // 計算のたびに変わる式があっても止まるように、2 回まで
+            let n = times.entry((sheet, i)).or_default();
+            *n += 1;
+            if *n <= 2 {
+                changed |= crate::whatif::refill(book, ctx, sheet, i);
+            }
+        }
+        if !changed {
             break;
         }
     }
 }
 
-/// 1 回計算する。スピルした範囲が変わって、もう一度計算する式があれば `true`。
-fn recalc_once(book: &mut Workbook, ctx: &Context) -> bool {
+/// 1 回計算する。スピルした範囲が変わって、もう一度計算する式があれば `true`。計算し直すデータ
+/// テーブル（シート・番号）を `stale` に足す。`tick` なら、循環する式を（変わっていなくても）進める。
+fn recalc_once(
+    book: &mut Workbook,
+    ctx: &Context,
+    stale: &mut Vec<(usize, usize)>,
+    tick: bool,
+) -> bool {
     let clear_touched = |book: &mut Workbook| {
         for s in book.sheets.iter_mut() {
             s.formulas.touched = Touched::default();
@@ -1809,12 +1922,21 @@ fn recalc_once(book: &mut Workbook, ctx: &Context) -> bool {
     drop(ranges);
     // 式と節の数
     let total = deps.len();
-    let mut users: Vec<Vec<usize>> = vec![Vec::new(); total];
-    for (i, d) in deps.iter().enumerate() {
-        for &j in d {
-            users[j].push(i);
+    // 反復計算をするなら、自分を読む式も循環として扱う
+    let iterate = book.iterate.filter(|i| i.on);
+    if iterate.is_some() {
+        for (i, node) in list.iter().enumerate() {
+            let own = |x: &(usize, yy_formula::Area)| {
+                x.0 == node.sheet && x.1.contains(node.row, node.col)
+            };
+            if node.shared.is_none() && ref_lists[i].iter().any(own) {
+                deps[i].push(i);
+            }
         }
     }
+    let users = users_of(&deps);
+    let all = vec![true; total];
+    let early = iterate.map(|_| sorted(&deps, &users, &all));
     // 計算し直す式
     let full = book.sheets.iter().any(|s| s.formulas.touched.all)
         || book.sheets.iter().all(|s| {
@@ -1855,6 +1977,12 @@ fn recalc_once(book: &mut Workbook, ctx: &Context) -> bool {
                 || node.volatile
                 || (node.subtotal && book.sheets.iter().any(|s| s.formulas.touched.view));
         }
+        // 循環している式は、計算のたびに進む
+        if let Some((_, cyclic)) = early.as_ref().filter(|_| tick) {
+            for (d, l) in dirty[..n].iter_mut().zip(loops(&users, cyclic)) {
+                *d |= l;
+            }
+        }
         let mut stack: Vec<usize> = (0..n).filter(|&i| dirty[i]).collect();
         while let Some(i) = stack.pop() {
             for &u in &users[i] {
@@ -1865,28 +1993,40 @@ fn recalc_once(book: &mut Workbook, ctx: &Context) -> bool {
             }
         }
     }
+    for (si, s) in book.sheets.iter().enumerate() {
+        for (k, t) in s.extra.tables.iter().enumerate() {
+            let area = |r: Rect| yy_formula::Area {
+                r1: r.bottom,
+                c1: r.right,
+                ..yy_formula::Area::cell(r.top, r.left)
+            };
+            let (whole, m) = (area(t.whole()), t.masters());
+            let moved = s
+                .formulas
+                .touched
+                .rects
+                .iter()
+                .any(|x| x.intersects(&whole));
+            let from = |c: u32| {
+                let own = index[si].range((c, m.top)..=(c, m.bottom)).map(|x| *x.1);
+                own.collect::<Vec<_>>()
+            };
+            let shared = s.formulas.shared.touching(&area(m));
+            if full
+                || moved
+                || (m.left..=m.right).any(|c| from(c).iter().any(|&i| dirty[i]))
+                || shared.map(|k| shared_nodes[si][k]).any(|i| dirty[i])
+            {
+                stale.push((si, k));
+            }
+        }
+    }
     clear_touched(book);
     if !dirty.iter().any(|&d| d) {
         return false;
     }
-    // 依存の順（Kahn）。残ったものは循環
-    let mut indeg: Vec<usize> = deps.iter().map(Vec::len).collect();
-    let mut order: Vec<usize> = (0..total).filter(|&i| indeg[i] == 0).collect();
-    let mut k = 0;
-    while k < order.len() {
-        let i = order[k];
-        k += 1;
-        for &u in &users[i] {
-            indeg[u] -= 1;
-            if indeg[u] == 0 {
-                order.push(u);
-            }
-        }
-    }
-    let mut cyclic = vec![true; total];
-    for &i in &order {
-        cyclic[i] = false;
-    }
+    // 依存の順。残ったものは循環
+    let (order, cyclic) = early.unwrap_or_else(|| sorted(&deps, &users, &all));
     // 共有式どうしの循環（残高の列など、行ごとに見れば循環しないもの）は、1 つずつの式に分けて計算し直す
     if expand_cyclic(book, &list, &users, &cyclic) {
         return true;
@@ -1946,7 +2086,7 @@ fn recalc_once(book: &mut Workbook, ctx: &Context) -> bool {
     }
     let calc_err = || Value::Error(CellError::Calc);
     for (i, node) in list.iter().enumerate() {
-        if cyclic[i] && dirty[i] {
+        if cyclic[i] && dirty[i] && (iterate.is_none() || node.shared.is_some()) {
             match node.shared {
                 Some((k, rows)) => {
                     shared_res[node.sheet][k] = results_column(ctx, |push| {
@@ -2011,13 +2151,17 @@ fn recalc_once(book: &mut Workbook, ctx: &Context) -> bool {
     };
     // 計算が済んだか（計算し直さない式・循環する式は済み）
     let mut done: Vec<bool> = (0..total)
-        .map(|i| !dirty[i] || (i < n && cyclic[i]))
+        .map(|i| {
+            let failed = |i: usize| iterate.is_none() || list[i].shared.is_some();
+            !dirty[i] || (i < n && cyclic[i] && failed(i))
+        })
         .collect();
     // 計算の順の番号（スピルした範囲が変わったとき、先に計算した式を見つける）
     let mut finished: Vec<usize> = vec![0; n];
     let mut clock = 0;
     let mut waiters: Vec<Vec<usize>> = vec![Vec::new(); n];
-    let mut waiting = false;
+    let mut waiting = iterate.is_some() && cyclic[..n].contains(&true);
+    let mut rounds = 0;
     // 自分の列を読む共有式（1 つずつの式に分ける）
     let mut split: Vec<(usize, usize, u64)> = Vec::new();
     let mut queue: std::collections::VecDeque<usize> = order
@@ -2025,7 +2169,119 @@ fn recalc_once(book: &mut Workbook, ctx: &Context) -> bool {
         .copied()
         .filter(|&i| i < n && dirty[i])
         .collect();
-    while let Some(i) = queue.pop_front() {
+    loop {
+        let Some(i) = queue.pop_front() else {
+            // 残ったのは、循環する式と、それを待つ式
+            let Some(how) = iterate.filter(|_| rounds < MAX_ROUNDS) else {
+                break;
+            };
+            rounds += 1;
+            let on: Vec<bool> = (0..total).map(|i| i >= n || !done[i]).collect();
+            let users = users_of(&deps);
+            let (order, cyclic) = sorted(&deps, &users, &on);
+            queue.extend(order.into_iter().filter(|&i| i < n));
+            if !queue.is_empty() {
+                continue;
+            }
+            let ring = loops(&users, &cyclic);
+            let mut ring: Vec<usize> = (0..n).filter(|&i| ring[i]).collect();
+            // 分けられなかった共有式があれば、計算できない
+            if ring.is_empty() || ring.iter().any(|&i| list[i].shared.is_some()) {
+                break;
+            }
+            // Excel と同じく、上の行から、左から。前の値から始める
+            ring.sort_by_key(|&i| (list[i].sheet, list[i].row, list[i].col));
+            for &i in &ring {
+                let (si, at) = (list[i].sheet, (list[i].col, list[i].row));
+                let old = match book.sheets[si].formulas.results.get(&at) {
+                    None | Some(Value::Empty | Value::Error(CellError::Calc)) => 0.0.into(),
+                    Some(v) => v.clone(),
+                };
+                results[si].insert(at, old);
+                done[i] = true;
+            }
+            let most = (MAX_STEPS / ring.len()).max(1);
+            let mut found = false;
+            for step in 0..(how.count.max(1) as usize).min(most) {
+                let mut change = 0.0f64;
+                for &i in &ring {
+                    let node = &list[i];
+                    let (si, r, c) = (node.sheet, node.row, node.col);
+                    cache.forget();
+                    hidden.iter().for_each(SheetMemo::forget);
+                    let grid = BookGrid {
+                        book,
+                        ctx,
+                        work: Some(Work {
+                            results: &results,
+                            formulas: &index,
+                            shared: &shared_res,
+                            spills: &spills,
+                            done: &done,
+                        }),
+                        hidden: &hidden,
+                        reads: Default::default(),
+                        memo: Default::default(),
+                        own: None,
+                        hit: Default::default(),
+                    };
+                    let cx = yy_formula::Context {
+                        grid: &grid,
+                        sheet: si,
+                        sys,
+                        cache: Some(&cache),
+                        offset: 0,
+                        row: r,
+                        col: c,
+                        now,
+                        scope: None,
+                        depth: 0,
+                    };
+                    let v = match yy_formula::eval(&node.expr, &cx) {
+                        // 循環の中では、範囲にあふれる式・値を置く式は使えない
+                        Val::Array(a) if a.rows * a.cols > 1 => calc_err(),
+                        _ if contains_move(&node.expr) => calc_err(),
+                        Val::Array(a) => from_val(&fit(si, r, c, a.get(0, 0).clone(), false)),
+                        v => from_val(&fit(si, r, c, v, false)),
+                    };
+                    if step == 0 {
+                        // 計算して初めて、まだ計算していない式を読むと分かったなら、そちらを先に
+                        let mut reads = std::mem::take(&mut *grid.reads.borrow_mut());
+                        let mut wait = Vec::new();
+                        reads.iter().for_each(|x| unfinished(&done, x, &mut wait));
+                        found |= !wait.is_empty();
+                        deps[i].extend(wait);
+                        ref_lists[i].append(&mut reads);
+                    }
+                    let old = results[si].insert((c, r), v.clone());
+                    change = change.max(match (&old, &v) {
+                        (Some(Value::Number(a)), Value::Number(b)) => (a - b).abs(),
+                        (Some(a), b) if a == b => 0.0,
+                        _ => f64::INFINITY,
+                    });
+                }
+                if found || change < how.change {
+                    break;
+                }
+            }
+            cache.forget();
+            hidden.iter().for_each(SheetMemo::forget);
+            for &i in &ring {
+                if found {
+                    done[i] = false;
+                } else {
+                    finish(
+                        i,
+                        &mut done,
+                        &mut finished,
+                        &mut clock,
+                        &mut waiters,
+                        &mut queue,
+                    );
+                }
+            }
+            continue;
+        };
         if done[i] {
             continue;
         }
@@ -2071,6 +2327,8 @@ fn recalc_once(book: &mut Workbook, ctx: &Context) -> bool {
                     hidden: &hidden,
                     reads: Default::default(),
                     memo: Default::default(),
+                    own: None,
+                    hit: Default::default(),
                 };
                 let cx = yy_formula::Context {
                     grid: &grid,
@@ -2116,6 +2374,7 @@ fn recalc_once(book: &mut Workbook, ctx: &Context) -> bool {
             );
             continue;
         }
+        let mut hit = false;
         let v = {
             let grid = BookGrid {
                 book,
@@ -2130,6 +2389,10 @@ fn recalc_once(book: &mut Workbook, ctx: &Context) -> bool {
                 hidden: &hidden,
                 reads: Default::default(),
                 memo: Default::default(),
+                own: (ref_lists[i].iter())
+                    .any(|x| x.0 == si && x.1.contains(r, c))
+                    .then_some((si, r, c)),
+                hit: Default::default(),
             };
             if node.target.is_none() && contains_move(&node.expr) {
                 // CBL.MOVE は式の全体でだけ使える（ほかの式の中では受け取り範囲に置けない）。
@@ -2175,9 +2438,23 @@ fn recalc_once(book: &mut Workbook, ctx: &Context) -> bool {
                     },
                 );
                 reads.append(&mut grid.reads.borrow_mut());
+                hit = grid.hit.get();
                 v
             }
         };
+        // 自分を直接に読む式は循環
+        if hit {
+            results[si].insert((c, r), calc_err());
+            finish(
+                i,
+                &mut done,
+                &mut finished,
+                &mut clock,
+                &mut waiters,
+                &mut queue,
+            );
+            continue;
+        }
         if !reads.is_empty() {
             let mut wait = Vec::new();
             reads.iter().for_each(|x| unfinished(&done, x, &mut wait));
@@ -2187,6 +2464,11 @@ fn recalc_once(book: &mut Workbook, ctx: &Context) -> bool {
             {
                 waiting = true;
                 waiters[j].push(i);
+                deps[i].extend(wait);
+                continue;
+            }
+            if wait.contains(&i) && iterate.is_some() {
+                waiting = true;
                 deps[i].extend(wait);
                 continue;
             }
@@ -2231,6 +2513,8 @@ fn recalc_once(book: &mut Workbook, ctx: &Context) -> bool {
                 hidden: &hidden,
                 reads: Default::default(),
                 memo: Default::default(),
+                own: None,
+                hit: Default::default(),
             };
             let blocked_at = (ts == si && t.contains(r, c))
                 || (t.r0..=t.r1).any(|rr| {
@@ -2295,6 +2579,8 @@ fn recalc_once(book: &mut Workbook, ctx: &Context) -> bool {
                     hidden: &hidden,
                     reads: Default::default(),
                     memo: Default::default(),
+                    own: None,
+                    hit: Default::default(),
                 };
                 let is_blocked = (0..a.rows).any(|dr| {
                     (0..a.cols).any(|dc| {
@@ -2486,7 +2772,13 @@ mod tests {
         // Undo で式に戻る
         assert!(d.undo());
         assert_eq!(val(&d, 0, 2), 20.0.into());
-        // 循環
+        // 循環（自分を読む式も）
+        formula(&mut d, 3, 4, "=E4+1");
+        formula(&mut d, 4, 4, "=SUM(E1:E9)");
+        formula(&mut d, 5, 4, "=ROW(E6)");
+        assert_eq!(val(&d, 3, 4), Value::Error(CellError::Calc));
+        assert_eq!(val(&d, 4, 4), Value::Error(CellError::Calc));
+        assert_eq!(val(&d, 5, 4), 6.0.into());
         formula(&mut d, 5, 0, "=A7+1");
         formula(&mut d, 6, 0, "=A6");
         assert_eq!(val(&d, 5, 0), Value::Error(CellError::Calc));
@@ -2568,6 +2860,69 @@ mod tests {
         .unwrap();
         assert_eq!(val(&d, 1, 1), 43.0.into());
         assert_eq!(val(&d, 5, 0), 2.0.into());
+    }
+
+    #[test]
+    fn iterates_circular_formulas() {
+        let mut d = Document::with_book(Context::for_tests(), Workbook::default());
+        let on = |count, change| {
+            Some(Iterate {
+                on: true,
+                count,
+                change,
+            })
+        };
+        formula(&mut d, 0, 0, "=A1+1");
+        formula(&mut d, 0, 1, "=A1*10");
+        assert_eq!(val(&d, 0, 0), Value::Error(CellError::Calc));
+        d.edit(|b, _| {
+            b.iterate = on(10, 0.001);
+            Ok(())
+        })
+        .unwrap();
+        // 循環する式は、関わらない編集でも進む（Excel と同じ）
+        assert_eq!(val(&d, 0, 0), 10.0.into());
+        assert_eq!(val(&d, 0, 1), 100.0.into());
+        put(&mut d, 0, 9, 5.0.into());
+        assert_eq!(val(&d, 0, 1), 200.0.into());
+        assert!(d.undo());
+        assert_eq!(val(&d, 0, 0), 10.0.into());
+        // 収束する循環と、その後ろの式（循環より上にある）
+        let mut d = Document::with_book(Context::for_tests(), Workbook::default());
+        d.book.iterate = on(100, 0.001);
+        put(&mut d, 0, 4, 100.0.into());
+        formula(&mut d, 0, 0, "=E2+E3");
+        formula(&mut d, 1, 4, "=E1-E3");
+        formula(&mut d, 2, 4, "=E2*0.1");
+        let near = |d: &Document, r, c, x: f64| match val(d, r, c) {
+            Value::Number(n) => assert!((n - x).abs() < 0.01, "{n} {x}"),
+            v => panic!("{v:?}"),
+        };
+        near(&d, 1, 4, 90.909);
+        near(&d, 0, 0, 100.0);
+        put(&mut d, 0, 4, 50.0.into());
+        near(&d, 0, 0, 50.0);
+        // 計算して初めて分かる循環・エラー・範囲の式
+        formula(&mut d, 4, 0, "=INDIRECT(\"B5\")*0.5+1");
+        formula(&mut d, 4, 1, "=A5");
+        formula(&mut d, 4, 2, "=B5+1");
+        near(&d, 4, 2, 3.0);
+        formula(&mut d, 6, 0, "=SEQUENCE(2)+A7");
+        assert_eq!(val(&d, 6, 0), Value::Error(CellError::Calc));
+        // 下へコピーした式の列どうしの循環
+        d.edit(|b, ctx| {
+            for r in 10..60 {
+                let s = &mut b.sheets[0];
+                s.set_formula(ctx, r, 0, &format!("=B{}*0.5+1", r + 1))
+                    .unwrap();
+                s.set_formula(ctx, r, 1, &format!("=A{}", r + 1)).unwrap();
+            }
+            Ok(())
+        })
+        .unwrap();
+        for r in 10..60 {
+            near(&d, r, 1, 2.0);
+        }
     }
 
     #[test]

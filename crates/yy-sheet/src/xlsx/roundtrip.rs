@@ -104,6 +104,60 @@ fn check(ctx: &Arc<Context>, first: &Workbook) {
 }
 
 #[test]
+fn what_if_survives() {
+    let mut b = Book::new(
+        "<row r=\"1\"><c r=\"B1\"><v>2</v></c><c r=\"E1\"><f>B1*10</f><v>20</v></c></row>\
+         <row r=\"2\"><c r=\"D2\"><v>3</v></c><c r=\"E2\"><f t=\"dataTable\" ref=\"E2:E3\" dt2D=\"0\" dtr=\"0\" r1=\"B1\"/><v>30</v></c></row>\
+         <row r=\"3\"><c r=\"D3\"><v>4</v></c><c r=\"E3\"><v>40</v></c></row>\
+         <row r=\"5\"><c r=\"A5\"><f>A5+1</f><v>7</v></c></row>",
+    );
+    b.after =
+        "<calcPr calcId=\"191029\" iterate=\"1\" iterateCount=\"3\" iterateDelta=\"0.5\"/>".into();
+    b.sheet(
+        "二",
+        "<sheetData/><scenarios current=\"0\"><scenario name=\"良&amp;い\" locked=\"1\" count=\"2\" user=\"u\" comment=\"こ\"><inputCells r=\"B1\" val=\"0.1\"/><inputCells r=\"B2\" val=\"あ\"/></scenario>\
+         <scenario name=\"空\" hidden=\"1\" count=\"1\"><inputCells r=\"B1\" deleted=\"1\" val=\"0.1\"/></scenario></scenarios>",
+    );
+    let (ctx, l) = b.open();
+    assert!(l.lost.is_empty(), "{:?}", l.lost);
+    let i = l.book.iterate.unwrap();
+    assert_eq!((i.on, i.count, i.change), (true, 3, 0.5));
+    let t = &l.book.sheets[0].extra.tables;
+    assert_eq!(t.len(), 1);
+    assert_eq!(t[0].text(), "{=TABLE(,B1)}");
+    let s = &l.book.sheets[1].extra.scenarios;
+    assert_eq!((s.len(), &*s[0].name, s[0].cells.len()), (1, "良&い", 2));
+    let at = |b: &Workbook, r, c| b.sheets[0].get(&ctx, r, c).unwrap();
+    assert_eq!(at(&l.book, 4, 0), 7.0.into());
+    let (l, lost) = round(&ctx, &l.book);
+    assert!(lost.is_empty(), "{lost:?}");
+    assert_eq!(
+        (l.book.iterate, l.book.sheets[0].extra.tables.len()),
+        (Some(i), 1)
+    );
+    assert_eq!(l.book.sheets[1].extra.scenarios.len(), 1);
+    // 開くと計算し直す印のあるファイルは、Excel と同じく、開いたときにも続きから進む
+    assert_eq!(at(&l.book, 4, 0), 10.0.into());
+    let mut d = crate::Document::with_book(ctx.clone(), l.book);
+    let set = |b: &mut Workbook, ctx: &Context| b.sheets[0].set(ctx, 1, 3, 5.0.into());
+    d.edit(set).unwrap();
+    assert_eq!(at(&d.book, 4, 0), 13.0.into());
+    assert_eq!(at(&d.book, 1, 4), 50.0.into());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("r.yys");
+    crate::yys::save(&mut d, &path, &mut |_, _| true).unwrap();
+    let e = crate::yys::open(ctx.clone(), &path).unwrap();
+    assert_eq!(e.book.iterate, Some(i));
+    assert_eq!(at(&e.book, 1, 4), 50.0.into());
+    assert_eq!(at(&e.book, 4, 0), 16.0.into());
+    assert_eq!(e.book.sheets[0].extra.tables, d.book.sheets[0].extra.tables);
+    assert_eq!(
+        e.book.sheets[1].extra.scenarios,
+        d.book.sheets[1].extra.scenarios
+    );
+}
+
+#[test]
 fn sheet_settings_survive() {
     let mut b = Book::new("<row r=\"1\"><c r=\"A1\"><v>1</v></c><c r=\"B1\"><v>2</v></c></row>");
     b.sheet(

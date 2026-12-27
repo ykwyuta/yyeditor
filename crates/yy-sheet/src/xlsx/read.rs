@@ -17,6 +17,7 @@ use super::xml::{Elem, Event, Xml, decode_x, unescape};
 use super::zip::{Zip, invalid};
 use super::{Loaded, Lost, Progress, cancelled, extra, parts, sheet, styles};
 use crate::extra::{BookProtect, Control, State};
+use crate::formula::Iterate;
 use crate::formula::{Formula, Name};
 use crate::geom::BaseFont;
 use crate::links::Link;
@@ -386,7 +387,8 @@ pub fn open(ctx: &Context, path: &Path, progress: Progress<'_>) -> io::Result<Lo
         exts,
         ns,
         model,
-    } = workbook(&b, &mut lost)?;
+        iterate,
+    } = workbook(&b)?;
     let mut font = None;
     let (look, theme_xml) = match part("theme").map(|p| zip.read(&p, MAX_PART)).transpose()? {
         Some(Some(b)) => (Look::read(&b)?, styles::keep_theme(&b)),
@@ -490,6 +492,7 @@ pub fn open(ctx: &Context, path: &Path, progress: Progress<'_>) -> io::Result<Lo
         caches: Arc::default(),
         exts: Arc::default(),
         outside: None,
+        iterate,
         protect: protect.map(Arc::new),
         file: None,
     };
@@ -723,6 +726,7 @@ struct BookInfo {
     date1904: bool,
     /// 開くときに計算し直す
     full: bool,
+    iterate: Option<Iterate>,
     protect: Option<BookProtect>,
     /// ピボットテーブルのもとのデータ（番号・関連の番号）
     caches: Vec<(u32, String)>,
@@ -844,7 +848,7 @@ pub(super) fn localize(e: Expr, links: &[Link]) -> Expr {
 }
 
 /// `workbook.xml` を読む。
-fn workbook(b: &[u8], lost: &mut Lost) -> io::Result<BookInfo> {
+fn workbook(b: &[u8]) -> io::Result<BookInfo> {
     let mut info = BookInfo::default();
     let BookInfo {
         sheets,
@@ -852,6 +856,7 @@ fn workbook(b: &[u8], lost: &mut Lost) -> io::Result<BookInfo> {
         links,
         date1904,
         full,
+        iterate,
         protect,
         caches,
         exts,
@@ -874,9 +879,16 @@ fn workbook(b: &[u8], lost: &mut Lost) -> io::Result<BookInfo> {
                 "workbookPr" => *date1904 = t.flag("date1904").unwrap_or(false),
                 "calcPr" => {
                     *full = t.flag("fullCalcOnLoad").unwrap_or(false);
-                    if t.flag("iterate") == Some(true) {
-                        lost.add("反復計算の設定");
-                    }
+                    let d = Iterate::default();
+                    let i = Iterate {
+                        on: t.flag("iterate") == Some(true),
+                        count: (t.num("iterateCount"))
+                            .map_or(d.count, |n: u32| n.clamp(1, Iterate::MAX_COUNT)),
+                        change: (t.num("iterateDelta"))
+                            .filter(|x: &f64| x.is_finite() && *x >= 0.0)
+                            .unwrap_or(d.change),
+                    };
+                    *iterate = (i != d).then_some(i);
                 }
                 "workbookProtection" => *protect = Some(extra::book_protect(&Elem::of(&t))),
                 "pivotCache" if caches.len() < MAX_SHEETS => {

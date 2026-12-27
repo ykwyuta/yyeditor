@@ -58,6 +58,7 @@ pub mod table_look;
 pub mod tableedit;
 pub mod tables;
 pub mod value;
+pub mod whatif;
 pub mod xlsx;
 pub mod yys;
 mod yysmore;
