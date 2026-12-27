@@ -1766,7 +1766,7 @@ impl App {
         let (t, l, b, rr) = self.selection();
         let one = self.one_cell();
         let name = self.place_name();
-        let text = self.cell_edit_text(r, c);
+        let text = self.bar_text(r, c);
         unsafe {
             if GetFocus() != self.name_box {
                 let _ = SetWindowTextW(self.name_box, &HSTRING::from(name));
@@ -2433,7 +2433,7 @@ impl App {
         let text = entry_text(self.formula);
         self.entry_reset();
         let (r, c) = self.cur;
-        if text != self.cell_edit_text(r, c) {
+        if text != self.bar_text(r, c) {
             self.set_cell(r, c, &text);
         }
     }

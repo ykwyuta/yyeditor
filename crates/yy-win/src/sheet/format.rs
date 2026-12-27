@@ -320,6 +320,8 @@ const D_SHRINK: u16 = 32;
 const D_INDENT: u16 = 33;
 const D_TURN: u16 = 34;
 const D_VALIGN: u16 = 35;
+const D_LOCK: u16 = 36;
+const D_HIDE: u16 = 37;
 
 /// COBOL の型の候補（固定長）。
 const COBOL_PRESETS: [&str; 17] = [
@@ -491,7 +493,7 @@ pub(super) fn format_dialog() {
         })
     })
     .flatten();
-    let mut t = Template::dialog("セルの書式設定", 260, 274);
+    let mut t = Template::dialog("セルの書式設定", 260, 292);
     let label = |t: &mut Template, x, y, cx, id, text: &str| {
         t.item(0, x, y, cx, 10, id, CLASS_STATIC, text);
     };
@@ -589,27 +591,37 @@ pub(super) fn format_dialog() {
     combo(&mut t, 60, 174, 60, D_LINE, CBS_DROPDOWNLIST as u32);
     button(&mut t, 124, 173, 60, D_LINE_COLOR, "線の色...");
     label(&mut t, 190, 176, 63, D_LINE_LABEL, "");
-    label(&mut t, 7, 198, 52, 0, "COBOL の型:");
+    label(&mut t, 7, 195, 50, 0, "保護:");
+    check(&mut t, 60, 195, 50, D_LOCK, "ロックする");
+    check(
+        &mut t,
+        113,
+        195,
+        140,
+        D_HIDE,
+        "数式を見せない（シートの保護中）",
+    );
+    label(&mut t, 7, 216, 52, 0, "COBOL の型:");
     combo(
         &mut t,
         60,
-        196,
+        214,
         193,
         D_COBOL,
         CBS_DROPDOWN_ | CBS_AUTOHSCROLL as u32,
     );
-    t.item(0, 60, 213, 193, 34, D_COBOL_INFO, CLASS_STATIC, "");
+    t.item(0, 60, 231, 193, 34, D_COBOL_INFO, CLASS_STATIC, "");
     t.item(
         WS_TABSTOP.0 | BS_DEFPUSHBUTTON as u32,
         149,
-        254,
+        272,
         50,
         14,
         IDOK_,
         CLASS_BUTTON,
         "OK",
     );
-    button(&mut t, 203, 254, 50, IDCANCEL_, "キャンセル");
+    button(&mut t, 203, 272, 50, IDCANCEL_, "キャンセル");
 
     let base = with(|a| a.base_font()).unwrap_or((String::new(), 11.0));
     let mut state = FormatState {
@@ -787,6 +799,8 @@ fn more(hwnd: HWND, st: &FormatState) -> std::result::Result<More, &'static str>
     m.strike = changed(D_STRIKE, st.now.strike);
     m.wrap = changed(D_WRAP, st.now.wrap);
     m.shrink = changed(D_SHRINK, st.now.shrink);
+    m.hidden = changed(D_HIDE, st.now.hidden);
+    m.unlocked = Some(!on(D_LOCK)).filter(|v| *v != st.now.unlocked.unwrap_or(false));
     let at = |id| usize::try_from(send(hwnd, id, CB_GETCURSEL, 0, 0)).ok();
     m.underline = at(D_UNDERLINE)
         .and_then(|i| UNDERLINES.get(i))
@@ -833,6 +847,8 @@ extern "system" fn format_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                     (D_STRIKE, st.now.strike.unwrap_or(false)),
                     (D_WRAP, st.now.wrap.unwrap_or(false)),
                     (D_SHRINK, st.now.shrink.unwrap_or(false)),
+                    (D_LOCK, !st.now.unlocked.unwrap_or(false)),
+                    (D_HIDE, st.now.hidden.unwrap_or(false)),
                 ] {
                     let _ = CheckDlgButton(
                         hwnd,

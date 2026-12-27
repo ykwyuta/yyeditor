@@ -343,6 +343,20 @@ impl App {
         })
     }
 
+    /// 数式バーに出す文字。シートを保護していて、数式を見せない設定のセルでは空。
+    pub(super) fn bar_text(&self, row: u64, col: u32) -> String {
+        let s = self.sheet();
+        let hide = s.extra.protect.as_ref().is_some_and(|p| p.on)
+            && s.style_at(row, col).more.hidden == Some(true)
+            && s.formula_source(s.source_row(row), col).is_some()
+            && !self.may_write((row, col, row, col));
+        if hide {
+            String::new()
+        } else {
+            self.cell_edit_text(row, col)
+        }
+    }
+
     /// セルに書けなければ、知らせて `true`。パスワードで開ける範囲なら尋ねる。
     pub(super) fn locked(&mut self, at: Range4) -> bool {
         if self.may_write(at) {

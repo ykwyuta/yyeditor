@@ -31,6 +31,16 @@ CSV取り込み・固定長レイアウト・クエリ・数式・`.yys`保存�
 （外部クレートはflate2とcrc32fastだけ）。大きな表は列チャンクへ、少ないセルは自由なセルへ入れます。
 展開後の大きさ・圧縮率・エントリー数・XMLの深さ・行列の範囲に上限を設け、外部参照は取得しません。
 引き継げないものは種類ごとに集め、開いたとき・上書きするときに画面が知らせます。
+値・書式のほかのシートの設定（グループ化・入力規則・メモ・リンク・オートフィルター・保護・印刷・スパークライン）は
+[extra](../../crates/yy-sheet/src/extra.rs)の`Extra`にまとめ、`.yys`には`.xlsx`と同じ書き手のXMLで入れます。中身を解釈しない部品
+（SmartArt・埋め込みのオブジェクト・拡張）は、関連する部品ごと`Frag`で持ち、`Elem`で必要な属性だけを直して書き戻します。
+[pivot](../../crates/yy-sheet/src/pivot/mod.rs)はピボットテーブルで、元のXMLを正とし、`Table`（配置）と`Data`（キャッシュ）を読んで
+計算し、変えたところをXMLに戻します。結果はExcelが書いたセルと突き合わせます（`YY_PIVOTS`にブックを並べて`pivot::`の試験を動かす）。
+[slicer](../../crates/yy-sheet/src/slicer.rs)の部品は、画面の設定がシート側、選んだ項目がブック側にあり、図の名前でつながります。
+図やシートを写す・消すときは`tidy_slicers`・`copy_slicers`で名前と部品をそろえます（そろわないとExcelが開けません）。
+`YY_ROUND`にブックを並べて`real_books`の試験を動かすと、`.xlsx`と`.yys`の往復で設定が変わらないことを確かめられます。
+ほかのブックのファイルは、`yy-win`の[linkui](../../crates/yy-win/src/sheet/linkui.rs)で利用者が更新を選んだときだけ読みます。
+印刷のページ分けは[page](../../crates/yy-sheet/src/page.rs)、作画は`yy-win`の`sheet/printui`です。
 セルの書式は[style](../../crates/yy-sheet/src/style.rs)の層で持ち、テーブルの色（[table_look](../../crates/yy-sheet/src/table_look.rs)）
 →セルの書式→条件付き書式の順に重ねます。条件付き書式は[cond](../../crates/yy-sheet/src/cond/mod.rs)が規則を持ち、
 [view](../../crates/yy-sheet/src/cond/view.rs)が見えているセルだけを計算します。順位・平均・重複・最小と最大は範囲の全体が要るので、
