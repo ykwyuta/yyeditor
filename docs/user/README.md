@@ -20,6 +20,9 @@
 | yymerge | [使い方](yymerge.md) / [同梱ヘルプ](../../apps/yymerge/help/help.md) | [テキスト・Office・画像・PDF](../../demo/yymerge/README.md) |
 | YY3Designer | [使い方](yy3designer.md) / [同梱ヘルプ](../../apps/yy3designer/help/help.md) | [椅子・車・猫・時計塔など](../../demo/yy3designer/README.md) |
 
+[yydraw と yysheet の連携](draw-sheet.md)では、台帳からの作図、図形から元データへの移動、レコード構造図の作成を説明します。
+[MCP で操作する](draw-sheet-mcp.md)では、AI が画面を参照しながら図やシートを編集するための設定とツールを説明します。
+
 ## 使い始める
 
 yyeditor・yyterm・yysftpの接続先は共通の[SSH接続先管理GUI](../../crates/yy-win/help/help.md#ssh-sites)から登録できます。

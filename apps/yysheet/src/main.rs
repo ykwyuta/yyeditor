@@ -3,9 +3,24 @@
 
 #[cfg(windows)]
 fn main() {
-    // yysheet [ファイル（.yys・.xlsx・.csv・.tsv・固定長）| ssh://接続先/パス]
-    let initial = std::env::args_os().nth(1).map(std::path::PathBuf::from);
-    if let Err(e) = yy_win::run_sheet(initial, ssh(), db()) {
+    // yysheet [ファイル（.yys・.xlsx・.xlsb・.xls・.csv・.tsv・固定長）| ssh://接続先/パス]
+    let mut args = std::env::args_os().skip(1);
+    let first = args.next();
+    if first.as_deref().is_some_and(|arg| arg == "--mcp") {
+        if let Err(e) =
+            yy_win::run_sheet_mcp(args.next().map(std::path::PathBuf::from), ssh(), db())
+        {
+            eprintln!("yysheet: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    let initial = first.map(std::path::PathBuf::from);
+    let target = args
+        .next()
+        .filter(|s| s == "--yy-draw-target")
+        .and_then(|_| args.next()?.into_string().ok());
+    if let Err(e) = yy_win::run_sheet_at(initial, ssh(), db(), target) {
         eprintln!("yysheet: {e}");
         std::process::exit(1);
     }

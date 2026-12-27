@@ -33,6 +33,7 @@ pub mod controls;
 mod crypt;
 pub mod csv;
 pub mod ctlmake;
+pub mod draw_link;
 pub mod extra;
 pub mod fixed;
 pub mod formula;

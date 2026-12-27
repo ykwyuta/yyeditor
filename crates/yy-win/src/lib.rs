@@ -23,6 +23,7 @@ mod diagnosticui;
 mod diffview;
 mod download;
 mod draw;
+mod draw_sheet;
 mod explorer;
 mod findbar;
 mod fm;
@@ -33,6 +34,7 @@ mod help;
 mod highlight;
 mod htmlmarkdown;
 mod ime;
+mod mcp;
 mod preview;
 mod recentdlg;
 mod recorddlg;
@@ -60,14 +62,14 @@ use crate::util::Context;
 /// タブブラウザ（yybrowser）を起動する
 pub use browser::{DevCertFn, run_browser};
 /// 構成図エディタ（yydraw）を起動する。
-pub use draw::run_draw;
+pub use draw::{run_draw, run_draw_at, run_draw_mcp};
 pub use explorer::{ExplorerApp, explorer_command};
 /// ファイル管理（yyfilemanager）を起動する
 pub use fm::run_filemanager;
 /// ファイル転送（yysftp）を起動する
 pub use sftp::{SftpArgs, run_sftp, run_sftp_args, run_sftp_console, run_sftp_with};
 /// スプレッドシート（yysheet）を起動する
-pub use sheet::{DbReadFn, run_sheet};
+pub use sheet::{DbReadFn, run_sheet, run_sheet_at, run_sheet_mcp};
 /// ターミナル（yyterm）を起動する
 pub use term::run_terminal;
 /// SSH の接続の実装を作る関数（`yy-ssh`。実行ファイルが [`run`] に渡す）

@@ -19,6 +19,7 @@ mod contentui;
 mod ctlui;
 mod dbread;
 mod delimui;
+mod draw;
 mod entry;
 mod fillhandle;
 mod filter;
@@ -29,6 +30,7 @@ mod frame;
 mod inkui;
 mod linkui;
 mod look;
+mod mcp;
 mod multiui;
 mod nav;
 mod olepic;
@@ -276,6 +278,7 @@ struct App {
     config: Config,
     ctx: Arc<SheetCtx>,
     doc: Document,
+    document_id: u64,
     origin: Origin,
     sheet: usize,
     top: u64,
@@ -389,11 +392,38 @@ pub fn run_sheet(
     ssh: Option<yy_remote::ConnectorFactory>,
     db: Option<DbReadFn>,
 ) -> Result<()> {
+    run_sheet_at(initial, ssh, db, None)
+}
+
+pub fn run_sheet_at(
+    initial: Option<PathBuf>,
+    ssh: Option<yy_remote::ConnectorFactory>,
+    db: Option<DbReadFn>,
+    target: Option<String>,
+) -> Result<()> {
+    run_mode(initial, ssh, db, target, false)
+}
+
+pub fn run_sheet_mcp(
+    initial: Option<PathBuf>,
+    ssh: Option<yy_remote::ConnectorFactory>,
+    db: Option<DbReadFn>,
+) -> Result<()> {
+    run_mode(initial, ssh, db, None, true)
+}
+
+fn run_mode(
+    initial: Option<PathBuf>,
+    ssh: Option<yy_remote::ConnectorFactory>,
+    db: Option<DbReadFn>,
+    target: Option<String>,
+    serve_mcp: bool,
+) -> Result<()> {
     dbread::set(db);
     crate::util::set_app_name("yysheet");
     let previous_crash = crate::crash::install("yysheet");
     PREVIOUS_CRASH.with(|p| *p.borrow_mut() = previous_crash);
-    let r = run_inner(initial, ssh);
+    let r = run_inner(initial, ssh, target, serve_mcp);
     crate::crash::clean_exit();
     if let Err(e) = &r {
         error_box(
@@ -404,7 +434,12 @@ pub fn run_sheet(
     r
 }
 
-fn run_inner(initial: Option<PathBuf>, ssh: Option<yy_remote::ConnectorFactory>) -> Result<()> {
+fn run_inner(
+    initial: Option<PathBuf>,
+    ssh: Option<yy_remote::ConnectorFactory>,
+    target: Option<String>,
+    serve_mcp: bool,
+) -> Result<()> {
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED)
             .ok()
@@ -428,8 +463,17 @@ fn run_inner(initial: Option<PathBuf>, ssh: Option<yy_remote::ConnectorFactory>)
     }
     if let Some(p) = initial {
         remotefile::open_item(&p, remotefile::How::Open, false);
+        if let Some(target) = target {
+            draw::go_to_target(frame, &p, &target);
+        }
     }
-    let _ = frame;
+    if serve_mcp {
+        crate::mcp::start(frame, "yysheet", mcp::tools(), mcp::call, set_status)?;
+        with(|a| a.update_title());
+        unsafe {
+            let _ = ShowWindow(frame, SW_SHOW);
+        }
+    }
     unsafe {
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -818,6 +862,14 @@ fn create_menu() -> Result<HMENU> {
         );
         add(data, ID_TO_NUMBER, "列を数値に変換(&V)");
         add(data, ID_TO_TEXT, "列を文字列に変換(&T)");
+        let draw_menu = CreatePopupMenu()?;
+        for &(id, title) in draw::MENU {
+            if id == 0 {
+                sep(draw_menu);
+            } else {
+                add(draw_menu, id, title);
+            }
+        }
         let help = CreatePopupMenu()?;
         add(help, crate::sites::ID_MANAGE, "SSH接続先を管理…");
         crate::diagnosticui::append_menu(help)?;
@@ -837,6 +889,7 @@ fn create_menu() -> Result<HMENU> {
             (fmt, "書式(&O)"),
             (sheet, "シート(&S)"),
             (data, "データ(&D)"),
+            (draw_menu, "連携"),
             (help, "ヘルプ(&H)"),
         ] {
             AppendMenuW(bar, MF_POPUP, m.0 as usize, &HSTRING::from(t))?;
@@ -1054,6 +1107,7 @@ fn create(ssh: Option<yy_remote::ConnectorFactory>) -> Result<HWND> {
                 d.defer_recalc = true;
                 d
             },
+            document_id: 1,
             ctx,
             origin: Origin::New,
             sheet: 0,
@@ -1755,7 +1809,7 @@ impl App {
             .title()
             .map(|t| format!(" ({t})"))
             .unwrap_or_default();
-        let title = format!("{star}{name}{ws} - yysheet");
+        let title = format!("{star}{name}{ws} - yysheet{}", crate::mcp::title_suffix());
         unsafe {
             let _ = SetWindowTextW(self.frame, &HSTRING::from(title));
         }
@@ -2993,6 +3047,7 @@ impl App {
         self.charts.clip = clip;
         self.forget_looks();
         self.doc = doc;
+        self.document_id = self.document_id.wrapping_add(1);
         self.doc.defer_recalc = true;
         self.origin = origin;
         // 前の文書のために取り寄せた写しを片付ける（状態を借りたままなので後で）
@@ -3132,7 +3187,7 @@ fn transpose_rows(rows: Vec<Vec<String>>) -> Vec<Vec<Option<String>>> {
     out
 }
 
-fn parse_tsv(text: &str) -> Vec<Vec<String>> {
+pub(crate) fn parse_tsv(text: &str) -> Vec<Vec<String>> {
     let mut rows = Vec::new();
     let mut row = Vec::new();
     let mut cur = String::new();
@@ -3990,6 +4045,16 @@ fn show_memory() {
 }
 
 fn command(id: u16) {
+    if id == crate::mcp::TOGGLE {
+        with(|a| {
+            crate::mcp::toggle(a.frame);
+            a.update_title();
+        });
+        return;
+    }
+    if draw::command(id) {
+        return;
+    }
     if let Some(frame) = with(|a| a.frame) {
         if crate::diagnosticui::command(frame, id) {
             return;
@@ -4856,6 +4921,20 @@ extern "system" fn frame_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
             LRESULT(0)
         }
         crate::remote::WM_APP_REMOTE_WAKE => LRESULT(0),
+        crate::mcp::REQUEST => {
+            crate::mcp::dispatch();
+            LRESULT(0)
+        }
+        crate::mcp::DISCONNECTED => {
+            crate::mcp::disconnected();
+            with(|a| a.update_title());
+            if with(|a| !a.doc.dirty && !mcp::manual_edit(a)).unwrap_or(false) {
+                unsafe {
+                    let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+            }
+            LRESULT(0)
+        }
         m if m == crate::remote::WM_APP_REMOTE_PROMPT => {
             crate::remote::on_prompt(hwnd, lparam);
             LRESULT(0)

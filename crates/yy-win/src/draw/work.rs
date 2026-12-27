@@ -108,6 +108,7 @@ pub enum Outcome {
         doc: Document,
         /// draw.io 形式から変換した文書か（元のファイルには保存しない）。
         converted: bool,
+        focus: Option<Id>,
     },
     Exported,
     Imported {
@@ -121,6 +122,31 @@ pub enum Outcome {
     },
 }
 impl App {
+    pub(super) fn begin_open(&mut self, path: PathBuf, focus: Option<(usize, Id)>) -> bool {
+        if self.busy() {
+            return false;
+        }
+        let renderer = self.renderer.clone();
+        self.work = Some(yy_draw::jobs::Task::spawn(move |control| {
+            control.checkpoint(5, "文書を読み込み中")?;
+            let (mut doc, converted) = yy_draw::drawio_import::open(&path, &renderer, &control)?;
+            if !converted {
+                crate::draw_sheet::local_paths(&mut doc, &path)?;
+            }
+            if let Some((page, _)) = focus {
+                doc.switch_page(page)?;
+            }
+            control.checkpoint(95, "文書を表示")?;
+            Ok(Outcome::Opened {
+                path,
+                doc,
+                converted,
+                focus: focus.map(|(_, id)| id),
+            })
+        }));
+        true
+    }
+
     pub(super) fn begin_import(
         &mut self,
         load: impl FnOnce(&Renderer, &yy_draw::jobs::Control) -> std::result::Result<Document, String>
@@ -158,13 +184,28 @@ impl App {
         }
     }
     pub(super) fn begin_save(&mut self, path: PathBuf) -> bool {
+        self.queue_save(path, false)
+    }
+
+    pub(super) fn queue_save(&mut self, path: PathBuf, create_new: bool) -> bool {
         if self.busy() {
             return false;
         }
         let snapshot = self.tabs[self.tab].doc.clone();
         let uid = self.tabs[self.tab].uid;
         self.work = Some(yy_draw::jobs::Task::spawn(move |control| {
-            format::save_control(&path, &snapshot, &control)?;
+            let stored = if crate::draw_sheet::has_links(&snapshot) {
+                let mut doc = snapshot.clone();
+                crate::draw_sheet::portable_paths(&mut doc, &path)?;
+                Some(doc)
+            } else {
+                None
+            };
+            crate::mcp::write_destination(&path, create_new, |target| {
+                format::save_control(target, stored.as_ref().unwrap_or(&snapshot), &control)
+                    .map_err(std::io::Error::other)
+            })
+            .map_err(|e| e.to_string())?;
             Ok(Outcome::Saved {
                 uid,
                 path,
@@ -220,6 +261,7 @@ impl App {
             result
         };
         self.work = None;
+        let reply = self.mcp_reply.take();
         match result {
             Ok(Outcome::Saved {
                 uid,
@@ -243,6 +285,9 @@ impl App {
                 }
                 self.refresh_tabs();
                 self.status("保存しました");
+                if let Some(reply) = &reply {
+                    let _ = reply.send(Ok(mcp::state(self)));
+                }
                 if self.close_after.take() == Some(uid) && close {
                     if let Some(i) = found {
                         self.tab = i;
@@ -259,6 +304,7 @@ impl App {
                 path,
                 doc,
                 converted,
+                focus,
             }) => {
                 if self.tabs.len() == 1
                     && self.tabs[0].path.is_none()
@@ -278,6 +324,21 @@ impl App {
                     Tab::new(doc, Some(path))
                 });
                 self.tab = self.tabs.len() - 1;
+                if let Some(id) = focus {
+                    let (_, _, w, h) = self.viewport();
+                    let dpi = self.dpi;
+                    let tab = self.current();
+                    let bounds = if let Some(node) = tab.doc.node(id) {
+                        let bounds = node.rect.expand(48.);
+                        tab.selected = vec![id];
+                        bounds
+                    } else {
+                        tab.doc.bounds()
+                    };
+                    tab.zoom =
+                        ((w as f64 / bounds.w).min(h as f64 / bounds.h) / dpi).clamp(0.1, 2.);
+                    tab.origin = Point::new(bounds.x, bounds.y);
+                }
                 self.properties();
                 self.rebuild_palette();
                 self.refresh_tabs();
@@ -286,6 +347,9 @@ impl App {
                     self.status(
                         "draw.io 形式を読み込みました（保存は .yyd の別ファイルになります）",
                     );
+                }
+                if let Some(reply) = &reply {
+                    let _ = reply.send(Ok(mcp::state(self)));
                 }
             }
             Ok(Outcome::Imported {
@@ -323,7 +387,10 @@ impl App {
             Err(e) => {
                 self.close_after = None;
                 self.closing_all = false;
-                if e.contains("取り消") {
+                if let Some(reply) = reply {
+                    self.status(&format!("MCP: {e}"));
+                    let _ = reply.send(Err(e));
+                } else if e.contains("取り消") {
                     self.status(&e);
                 } else {
                     self.pending_error = Some(e);
