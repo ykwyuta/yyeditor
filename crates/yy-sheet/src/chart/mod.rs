@@ -192,6 +192,8 @@ pub struct Series {
     /// バブルの大きさ
     pub sizes: Option<Formula>,
     pub labels: Option<Labels>,
+    /// ラベルの表示形式（なければセルと同じ）
+    pub label_code: Option<Arc<str>>,
     pub trends: Vec<Trend>,
 }
 
@@ -440,6 +442,7 @@ impl Series {
             lines: false,
             sizes: None,
             labels: None,
+            label_code: None,
             trends: Vec::new(),
         }
     }
@@ -526,6 +529,8 @@ pub struct Chart {
     /// 棒の間隔と、値の軸の範囲（第 1 軸・第 2 軸・散布図の横軸）
     pub bars: Bars,
     pub ranges: [AxisRange; 3],
+    /// 同じ軸の、目盛りの表示形式（なければセルと同じ）
+    pub codes: [Option<Arc<str>>; 3],
     /// 重なりの順（大きいほど手前）
     pub z: u32,
     pub looks: Looks,

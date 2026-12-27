@@ -140,6 +140,11 @@ impl File {
         Some(&self.entries[self.find(name)?].data)
     }
 
+    /// 入れ物（フォルダー）があるか。
+    pub(crate) fn has(&self, name: &str) -> bool {
+        (self.entries.iter()).any(|e| e.kind() == 1 && e.name().eq_ignore_ascii_case(name))
+    }
+
     pub(crate) fn replace(&mut self, name: &str, data: Vec<u8>) -> bool {
         let at = self.find(name);
         if let Some(i) = at {

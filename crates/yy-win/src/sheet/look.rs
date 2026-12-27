@@ -222,6 +222,14 @@ impl App {
         }
     }
 
+    /// 色を決めていない系列の色。
+    pub(super) fn accents(&self) -> [u32; 6] {
+        match &self.looks.theme {
+            Some(t) => t.accents(),
+            None => theme_of(self.sheet()).accents(),
+        }
+    }
+
     /// ブックの色。
     pub(super) fn theme(&mut self) -> &Theme {
         let s = &self.doc.book.sheets[self.sheet];

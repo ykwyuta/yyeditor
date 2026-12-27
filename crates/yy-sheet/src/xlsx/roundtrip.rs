@@ -104,6 +104,24 @@ fn check(ctx: &Arc<Context>, first: &Workbook) {
 }
 
 #[test]
+fn huge_numbers_are_written_short() {
+    let (ctx, mut l) = Book::new("<row r=\"1\"><c r=\"A1\"><v>1.5E+293</v></c></row>").open();
+    for (r, v) in [(1, -1e-300), (2, 123_456_789_012_345.0), (3, 0.1)] {
+        l.book.sheets[0].set(&ctx, r, 0, v.into()).unwrap();
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("n.xlsx");
+    save(&ctx, &l.book, 0, &p, &mut |_, _| true).unwrap();
+    let x = part(&p, "xl/worksheets/sheet1.xml");
+    for v in ["1.5E293", "-1E-300", "123456789012345", "0.1"] {
+        assert!(x.contains(&format!("<v>{v}</v>")), "{x}");
+    }
+    let b = open(&ctx, &p, &mut |_, _| true).unwrap().book;
+    assert_eq!(b.sheets[0].get(&ctx, 0, 0).unwrap(), 1.5e293.into());
+    assert_eq!(b.sheets[0].get(&ctx, 1, 0).unwrap(), (-1e-300).into());
+}
+
+#[test]
 fn what_if_survives() {
     let mut b = Book::new(
         "<row r=\"1\"><c r=\"B1\"><v>2</v></c><c r=\"E1\"><f>B1*10</f><v>20</v></c></row>\
@@ -329,7 +347,7 @@ fn damaged_real_books_do_not_panic() {
 }
 
 /// 描く・計算する・選ぶ・書く。
-fn exercise(ctx: &Arc<Context>, book: &mut Workbook) {
+pub(super) fn exercise(ctx: &Arc<Context>, book: &mut Workbook) {
     for i in 0..book.sheets.len() {
         let (shapes, charts) = (book.sheets[i].shapes.clone(), book.sheets[i].charts.clone());
         for c in charts.iter() {
@@ -566,4 +584,87 @@ fn theme_colors_survive() {
     );
     let text = l.book.sheets[0].get(&ctx, 0, 0).unwrap();
     assert_eq!(text, Value::text(" rgb=\"FF4472C4\""));
+}
+
+/// 同じブックを別の形式で保存したもの（`YY_SAME` に `基準=比べる側` を `;` で並べる）が、同じに読めること。
+/// 違うところをすべて書き出す。
+#[test]
+fn other_formats_read_the_same() {
+    let Ok(list) = std::env::var("YY_SAME") else {
+        return;
+    };
+    let ctx = Context::for_tests();
+    let mut bad = 0;
+    for (a, b) in list.split(';').filter_map(|p| p.split_once('=')) {
+        println!("## {b}");
+        let read = |p: &str| open(&ctx, Path::new(p), &mut |_, _| true).unwrap();
+        let (a, b) = (read(a), read(b));
+        println!("  読まないもの: {:?} / {:?}", a.lost, b.lost);
+        if let Ok(dir) = std::env::var("YY_SAME_OUT") {
+            let n = std::fs::read_dir(&dir).unwrap().count();
+            let to = Path::new(&dir).join(format!("{n:02}.xlsx"));
+            save(&ctx, &b.book, 0, &to, &mut |_, _| true).unwrap();
+        }
+        let all = |b: &Workbook| {
+            let mut out = facets(b, false);
+            out.push((
+                "計算の設定".into(),
+                format!("{:?}{:?}", b.iterate, b.date_system),
+            ));
+            out.push(("ほかのブック".into(), format!("{:#?}", b.links)));
+            for (i, s) in b.sheets.iter().enumerate() {
+                let mut cells = String::new();
+                let (rows, cols) = s.extent();
+                for r in 0..rows.min(3000) {
+                    for c in 0..cols.min(300) {
+                        use std::fmt::Write as _;
+                        let v = s.get(&ctx, r, c).unwrap();
+                        let f = s.formula_at(r, c).map(|f| f.text.to_string());
+                        let look = s.style_at(r, c);
+                        writeln!(
+                            cells,
+                            "{r},{c}: {v:?} {f:?} {look:?} {:?}",
+                            s.rich.get(&(r, c))
+                        )
+                        .unwrap();
+                    }
+                }
+                out.push((format!("シート {} {} のセル", i + 1, s.name), cells));
+                let x = &s.extra;
+                out.push((
+                    format!("シート {} の What-If", i + 1),
+                    format!("{:#?}{:#?}", x.tables, x.scenarios),
+                ));
+                out.push((
+                    format!("シート {} の部品", i + 1),
+                    format!("{:#?}", x.vml.iter().map(|v| v.0).collect::<Vec<_>>()),
+                ));
+                out.push((
+                    format!("シート {} の大きさ", i + 1),
+                    format!(
+                        "{:#?}{:#?}{:#?}{:#?}{:?}{:?}",
+                        s.col_widths,
+                        s.row_heights,
+                        (&s.hidden_cols, &s.hidden_rows, &s.filtered_rows),
+                        s.merges,
+                        s.tab,
+                        s.no_grid
+                    ),
+                ));
+            }
+            out
+        };
+        for (x, y) in all(&a.book).iter().zip(&all(&b.book)) {
+            let diff = x.1.lines().zip(y.1.lines()).filter(|(p, q)| p != q);
+            for (p, q) in diff.take(6) {
+                bad += 1;
+                println!("  {}\n    前: {p}\n    後: {q}", x.0);
+            }
+            if x.1.lines().count() != y.1.lines().count() {
+                bad += 1;
+                println!("  {} の長さが違う", x.0);
+            }
+        }
+    }
+    assert_eq!(bad, 0);
 }

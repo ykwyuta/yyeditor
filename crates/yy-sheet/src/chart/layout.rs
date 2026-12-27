@@ -61,25 +61,33 @@ pub struct Metrics<'a> {
     pub point: (f32, f32),
     pub width: &'a dyn Fn(&str) -> f32,
     pub dates: DateSystem,
+    /// 色を決めていない系列の色（テーマのアクセント）
+    pub colors: [u32; 6],
 }
 
 /// `i` 番目の色。一巡したら濃さを変えて、隣と見分けられるようにする。
-pub(super) fn color(i: usize) -> u32 {
-    let c = COLORS[i % COLORS.len()];
-    let shade = [1.0, 0.6, 0.8, 0.45][i / COLORS.len() % 4];
+pub(super) fn color(m: &Metrics<'_>, i: usize) -> u32 {
+    let all = m.colors;
+    let c = all[i % all.len()];
+    let shade = [1.0, 0.6, 0.8, 0.45][i / all.len() % 4];
     [16, 8, 0].into_iter().fold(0, |out, s| {
         out | (((c >> s & 0xFF) as f32 * shade) as u32) << s
     })
 }
 
 /// 系列の色（指定がなければ順に）。
-pub(super) fn series_color(c: &Chart, i: usize) -> u32 {
-    c.series[i].color.unwrap_or_else(|| color(i))
+pub(super) fn series_color(m: &Metrics<'_>, c: &Chart, i: usize) -> u32 {
+    c.series[i].color.unwrap_or_else(|| color(m, i))
 }
 
 /// 円の項目の色。
-pub(super) fn slice_color(c: &Chart, i: usize) -> u32 {
-    c.plus.bands.get(i).copied().flatten().unwrap_or(color(i))
+pub(super) fn slice_color(m: &Metrics<'_>, c: &Chart, i: usize) -> u32 {
+    c.plus
+        .bands
+        .get(i)
+        .copied()
+        .flatten()
+        .unwrap_or(color(m, i))
 }
 
 /// 1 本の軸の目盛り。
@@ -173,8 +181,8 @@ impl Scale {
 
 pub(super) fn number(v: f64, format: Option<&str>, m: &Metrics<'_>) -> String {
     match format {
-        Some(f) => yy_numfmt::format_number(f, v, m.dates),
-        None => yy_numfmt::general_fit(v, 10).unwrap_or_else(|| yy_numfmt::general(v)),
+        Some(f) if !f.eq_ignore_ascii_case("General") => yy_numfmt::format_number(f, v, m.dates),
+        _ => yy_numfmt::general_fit(v, 10).unwrap_or_else(|| yy_numfmt::general(v)),
     }
 }
 
@@ -303,7 +311,7 @@ pub fn layout(c: &Chart, data: &[Points], (w, h): (f32, f32), m: &Metrics<'_>) -
                     .get(i)
                     .cloned()
                     .unwrap_or_else(|| (i + 1).to_string());
-                (name, slice_color(c, i), Key::Box)
+                (name, slice_color(o.m, c, i), Key::Box)
             })
             .collect()
     } else {
@@ -321,7 +329,7 @@ pub fn layout(c: &Chart, data: &[Points], (w, h): (f32, f32), m: &Metrics<'_>) -
                     ChartKind::Stock => Key::Blank,
                     _ => Key::Box,
                 };
-                (name, series_color(c, i), key)
+                (name, series_color(o.m, c, i), key)
             })
             .collect()
     };
@@ -333,7 +341,7 @@ pub fn layout(c: &Chart, data: &[Points], (w, h): (f32, f32), m: &Metrics<'_>) -
                 } else {
                     t.name.clone()
                 };
-                let color = t.color.unwrap_or_else(|| series_color(c, i));
+                let color = t.color.unwrap_or_else(|| series_color(o.m, c, i));
                 entries.push((name, color, Key::Dots));
             }
         }
@@ -498,7 +506,7 @@ fn round(c: &Chart, data: &[Points], area: Box4, o: &mut Out<'_>) {
                 continue;
             }
             let to = from + part;
-            let color = slice_color(c, i);
+            let color = slice_color(o.m, c, i);
             let steps = ((part * 120.0).ceil() as usize).max(2);
             let arc = |r: f32| {
                 (0..=steps).map(move |s| {
@@ -525,7 +533,7 @@ fn round(c: &Chart, data: &[Points], area: Box4, o: &mut Out<'_>) {
             if let Some(l) = &c.series[k].labels {
                 let a = ((from + part / 2.0) * std::f64::consts::TAU - std::f64::consts::FRAC_PI_2)
                     as f32;
-                let text = label_text(l, d, i, Some(part), o);
+                let text = label_text(l, (d, c.series[0].label_code.as_deref()), i, Some(part), o);
                 let (tw, th) = label_size(&text, l, o);
                 let out = c.kind == ChartKind::Pie
                     && match l.pos {
@@ -553,7 +561,7 @@ fn round(c: &Chart, data: &[Points], area: Box4, o: &mut Out<'_>) {
 /// データ ラベルの文字。
 pub(super) fn label_text(
     l: &Labels,
-    d: &Points,
+    (d, code): (&Points, Option<&str>),
     j: usize,
     part: Option<f64>,
     o: &Out<'_>,
@@ -569,12 +577,12 @@ pub(super) fn label_text(
     if l.value
         && let Some(v) = d.vals.get(j).copied().flatten()
     {
-        t.push(number(v, d.format.as_deref(), o.m));
+        t.push(number(v, code.or(d.format.as_deref()), o.m));
     }
     if l.percent
         && let Some(p) = part
     {
-        t.push(format!("{:.0}%", p * 100.0));
+        t.push(number(p, code.filter(|_| !l.value).or(Some("0%")), o.m));
     }
     t.retain(|t| !t.is_empty());
     t.join("; ")
@@ -661,7 +669,7 @@ fn trends(
             .map(|p| at(p.0, p.1))
             .map(|p| (p.0, p.1.clamp(plot.1, plot.3)))
             .collect();
-        let color = t.color.unwrap_or_else(|| series_color(c, i));
+        let color = t.color.unwrap_or_else(|| series_color(o.m, c, i));
         if line.len() > 1 {
             o.shapes.push(Shape::Dotted(line.clone(), 1.5, color));
         }
@@ -896,6 +904,7 @@ fn bars_and_lines(c: &Chart, data: &[Points], mut area: Box4, o: &mut Out<'_>) {
                 .find(on)
                 .and_then(|i| data[i].format.as_deref())
         };
+        let format = c.codes[usize::from(second)].as_deref().or(format);
         let (labels, w) = axis_labels(s, format, y_look, &gauge);
         (s, labels, w)
     };
@@ -956,9 +965,10 @@ fn bars_and_lines(c: &Chart, data: &[Points], mut area: Box4, o: &mut Out<'_>) {
                 let y = plot.3 - slot * j as f32 - first - next * k as f32;
                 let (xa, xb) = (x_at(a), x_at(b));
                 let r = (xa.min(xb), y - bw.max(1.0), xa.max(xb), y);
-                o.shapes.push(Shape::Rect(r, series_color(c, i)));
+                o.shapes.push(Shape::Rect(r, series_color(o.m, c, i)));
                 if let Some(l) = &c.series[i].labels {
-                    let text = label_text(l, &data[i], j, None, o);
+                    let text =
+                        label_text(l, (&data[i], c.series[i].label_code.as_deref()), j, None, o);
                     labels.push((text, r, b < a, *l));
                 }
             }
@@ -1023,7 +1033,7 @@ fn bars_and_lines(c: &Chart, data: &[Points], mut area: Box4, o: &mut Out<'_>) {
         let at = |v: Option<(f64, f64)>| v.unwrap_or((0.0, 0.0));
         let mut p: Vec<(f32, f32)> = (0..n).map(|j| (x_at(j), y_at(s, at(sp[j]).1))).collect();
         p.extend((0..n).rev().map(|j| (x_at(j), y_at(s, at(sp[j]).0))));
-        o.shapes.push(Shape::Polygon(p, series_color(c, i)));
+        o.shapes.push(Shape::Polygon(p, series_color(o.m, c, i)));
     }
     let columns: Vec<usize> = (0..data.len())
         .filter(|i| kind(*i) == ChartKind::Column)
@@ -1050,9 +1060,10 @@ fn bars_and_lines(c: &Chart, data: &[Points], mut area: Box4, o: &mut Out<'_>) {
                 let x = plot.0 + slot * j as f32 + first + next * k as f32;
                 let (ya, yb) = (y_at(s, a), y_at(s, b));
                 let r = (x, ya.min(yb), x + bw.max(1.0), ya.max(yb));
-                o.shapes.push(Shape::Rect(r, series_color(c, i)));
+                o.shapes.push(Shape::Rect(r, series_color(o.m, c, i)));
                 if let Some(l) = &c.series[i].labels {
-                    let text = label_text(l, &data[i], j, None, o);
+                    let text =
+                        label_text(l, (&data[i], c.series[i].label_code.as_deref()), j, None, o);
                     labels.push((text, r, b < a, *l));
                 }
             }
@@ -1072,11 +1083,11 @@ fn bars_and_lines(c: &Chart, data: &[Points], mut area: Box4, o: &mut Out<'_>) {
             .collect();
         if kind(i) == ChartKind::Stock {
             let dots = points.iter().flatten().filter(|_| c.series[i].markers);
-            let dots = dots.map(|p| Shape::Dot(p.0, p.1, 3.0, series_color(c, i)));
+            let dots = dots.map(|p| Shape::Dot(p.0, p.1, 3.0, series_color(o.m, c, i)));
             o.shapes.extend(dots);
             continue;
         }
-        polyline(&points, c.series[i].markers, series_color(c, i), o);
+        polyline(&points, c.series[i].markers, series_color(o.m, c, i), o);
     }
     if let Some(first) = (0..data.len()).find(|i| kind(*i) == ChartKind::Stock) {
         let s = scale(first);
@@ -1115,7 +1126,7 @@ fn bars_and_lines(c: &Chart, data: &[Points], mut area: Box4, o: &mut Out<'_>) {
         let s = scale(i);
         for (j, v) in sp.iter().enumerate() {
             let Some(v) = v else { continue };
-            let text = label_text(l, &data[i], j, None, o);
+            let text = label_text(l, (&data[i], c.series[i].label_code.as_deref()), j, None, o);
             if kind(i) == ChartKind::Area {
                 label_at(&text, (x_at(j), y_at(s, (v.0 + v.1) / 2.0)), l, o);
             } else {
@@ -1175,8 +1186,10 @@ fn scatter(c: &Chart, data: &[Points], mut area: Box4, o: &mut Out<'_>) {
     let ticks = ticks_up((area.3 - area.1 - line / 2.0 - under) / m.point.1);
     let sy = Scale::new(all_y, false, ticks, c.ranges[0]);
     let y_format = data.first().and_then(|d| d.format.as_deref());
+    let y_format = c.codes[0].as_deref().or(y_format);
     let (y_labels, yw) = axis_labels(sy, y_format, y_look, o);
     let x_format = data.first().and_then(|d| d.x_format.as_deref());
+    let x_format = c.codes[2].as_deref().or(x_format);
     let sx = |ticks| Scale::new(xs.iter().flatten().copied(), false, ticks, c.ranges[2]);
     let xw = axis_labels(sx(5), x_format, x_look, o).1;
     let plot = (
@@ -1214,7 +1227,7 @@ fn scatter(c: &Chart, data: &[Points], mut area: Box4, o: &mut Out<'_>) {
             .zip(&xs[i])
             .map(|(v, x)| v.map(|v| (x_at(*x), y_at(v))))
             .collect();
-        let color = series_color(c, i);
+        let color = series_color(o.m, c, i);
         let s = &c.series[i];
         if c.kind == ChartKind::Bubble {
             // 大きさは面積。いちばん大きい泡は、短い辺の 1/4
@@ -1263,7 +1276,7 @@ fn scatter(c: &Chart, data: &[Points], mut area: Box4, o: &mut Out<'_>) {
                     if c.kind == ChartKind::Bubble && l.pos == LabelPos::Auto {
                         l.pos = LabelPos::Center;
                     }
-                    let text = label_text(&l, d, j, None, o);
+                    let text = label_text(&l, (d, s.label_code.as_deref()), j, None, o);
                     dot_label(&text, *p, &l, o);
                 }
             }
@@ -1283,6 +1296,7 @@ mod tests {
             point: (96.0 / 72.0, 96.0 / 72.0),
             width: &|s| s.chars().count() as f32 * 7.0,
             dates: DateSystem::D1900,
+            colors: COLORS,
         }
     }
 

@@ -97,7 +97,7 @@ fn frame(
 
 fn waterfall(c: &Chart, d: &Points, mut area: Box4, o: &mut Out<'_>) {
     let own = c.series[0].color;
-    let colors = [own.unwrap_or(color(0)), color(1), color(2)];
+    let colors = [own.unwrap_or(color(o.m, 0)), color(o.m, 1), color(o.m, 2)];
     let entries = ["増加", "減少", "合計"].map(str::to_owned);
     let entries: Vec<Entry> = (entries.into_iter().zip(colors))
         .map(|(n, c)| (n, c, Key::Box))
@@ -197,7 +197,7 @@ fn funnel(c: &Chart, d: &Points, area: Box4, o: &mut Out<'_>) {
         let y = area.1 + slot * j as f32 + first;
         let w = (v.abs() / max) as f32 * full;
         let r = (mid - w / 2.0, y, mid + w / 2.0, y + h.max(1.0));
-        o.shapes.push(Shape::Rect(r, series_color(c, 0)));
+        o.shapes.push(Shape::Rect(r, series_color(o.m, c, 0)));
         if j % every == 0 {
             let m = y + h / 2.0;
             o.text(
@@ -327,7 +327,7 @@ fn bins(c: &Chart, d: &Points, area: Box4, o: &mut Out<'_>) {
         let x = f.plot.0 + f.slot * j as f32 + first;
         let (ya, yb) = (f.y(0.0), f.y(*v));
         let r = (x, ya.min(yb), (x + w - 1.0).max(x + 1.0), ya.max(yb));
-        o.shapes.push(Shape::Rect(r, series_color(c, 0)));
+        o.shapes.push(Shape::Rect(r, series_color(o.m, c, 0)));
         if let Some(l) = &c.series[0].labels {
             let text = number(*v, format, o.m);
             bar_label(&text, r, (*v < 0.0, false, false), l, o);
@@ -342,7 +342,7 @@ fn bins(c: &Chart, d: &Points, area: Box4, o: &mut Out<'_>) {
         line.push(Some((x + w / 2.0, y)));
     }
     if pareto {
-        polyline(&line, false, color(1), o);
+        polyline(&line, false, color(o.m, 1), o);
         let h = o.height(look);
         for k in 0..=5 {
             let y = f.plot.3 - k as f32 / 5.0 * (f.plot.3 - f.plot.1);
@@ -369,7 +369,7 @@ fn boxes(c: &Chart, data: &[Points], mut area: Box4, o: &mut Out<'_>) {
     let entries: Vec<Entry> = data
         .iter()
         .enumerate()
-        .map(|(i, d)| (d.name.clone(), series_color(c, i), Key::Box))
+        .map(|(i, d)| (d.name.clone(), series_color(o.m, c, i), Key::Box))
         .collect();
     legend(c.legend, &entries, &mut area, o);
     let mut names: Vec<String> = Vec::new();
@@ -421,7 +421,7 @@ fn boxes(c: &Chart, data: &[Points], mut area: Box4, o: &mut Out<'_>) {
             let hi = v.iter().rev().find(inside).copied().unwrap_or(q3);
             let x = f.plot.0 + f.slot * k as f32 + first + next * i as f32;
             let mid = x + w / 2.0;
-            let color = series_color(c, i);
+            let color = series_color(o.m, c, i);
             const EDGE: u32 = 0x59_5959;
             let (top, bottom) = (f.y(q3), f.y(q1));
             o.shapes.push(Shape::Rect(
@@ -570,17 +570,17 @@ fn node_text(l: &Labels, n: &Node, d: &Points, o: &Out<'_>) -> String {
     t.join("; ")
 }
 
-fn top_entries(roots: &[Node]) -> Vec<Entry> {
+fn top_entries(m: &super::layout::Metrics<'_>, roots: &[Node]) -> Vec<Entry> {
     let mut e: Vec<&Node> = roots.iter().collect();
     e.sort_by_key(|n| n.top);
     e.iter()
-        .map(|n| (n.name.clone(), color(n.top), Key::Box))
+        .map(|n| (n.name.clone(), color(m, n.top), Key::Box))
         .collect()
 }
 
 fn treemap(c: &Chart, d: &Points, mut area: Box4, o: &mut Out<'_>) {
     let roots = tree(d);
-    legend(c.legend, &top_entries(&roots), &mut area, o);
+    legend(c.legend, &top_entries(o.m, &roots), &mut area, o);
     let l = part_label(c);
     let white = TextLook {
         color: Some(0xFF_FFFF),
@@ -605,7 +605,7 @@ fn treemap(c: &Chart, d: &Points, mut area: Box4, o: &mut Out<'_>) {
             if r.2 <= r.0 || r.3 <= r.1 {
                 continue;
             }
-            o.shapes.push(Shape::Rect(r, color(n.top)));
+            o.shapes.push(Shape::Rect(r, color(o.m, n.top)));
             let text = node_text(&l, leaf, d, o);
             let own = o.width(&text, white) + 6.0 <= r.2 - r.0 && line <= r.3 - r.1;
             if own && (list.len() > 1 || !n.kids.is_empty() || k == 0) {
@@ -635,7 +635,7 @@ fn treemap(c: &Chart, d: &Points, mut area: Box4, o: &mut Out<'_>) {
 
 fn sunburst(c: &Chart, d: &Points, mut area: Box4, o: &mut Out<'_>) {
     let roots = tree(d);
-    legend(c.legend, &top_entries(&roots), &mut area, o);
+    legend(c.legend, &top_entries(o.m, &roots), &mut area, o);
     fn depth(n: &[Node]) -> usize {
         n.iter().map(|n| 1 + depth(&n.kids)).max().unwrap_or(0)
     }
@@ -674,7 +674,7 @@ fn sunburst(c: &Chart, d: &Points, mut area: Box4, o: &mut Out<'_>) {
             p.extend(inner);
             let mut edge = p.clone();
             edge.push(p[0]);
-            o.shapes.push(Shape::Polygon(p, color(n.top)));
+            o.shapes.push(Shape::Polygon(p, color(o.m, n.top)));
             o.shapes.push(Shape::Line(edge, 1.0, 0xFF_FFFF));
             let a =
                 ((from + part / 2.0) * std::f64::consts::TAU - std::f64::consts::FRAC_PI_2) as f32;
@@ -772,7 +772,7 @@ pub(super) fn radar(c: &Chart, data: &[Points], area: Box4, o: &mut Out<'_>) {
             .map(|j| d.vals.get(j).copied().flatten().map(|v| at(j, s.at(v))))
             .collect();
         p.push(p[0]);
-        polyline(&p, c.series[i].markers, series_color(c, i), o);
+        polyline(&p, c.series[i].markers, series_color(o.m, c, i), o);
         if let Some(l) = &c.series[i].labels {
             for (j, p) in p[..n].iter().enumerate() {
                 if let (Some(p), Some(v)) = (p, d.vals.get(j).copied().flatten()) {

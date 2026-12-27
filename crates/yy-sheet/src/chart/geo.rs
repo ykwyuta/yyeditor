@@ -524,7 +524,7 @@ pub(super) fn draw(c: &Chart, d: &Points, mut area: Box4, o: &mut Out<'_>) {
         v
     };
     let (lo, hi) = (nums.iter()).fold((f64::MAX, f64::MIN), |s, v| (s.0.min(*v), s.1.max(*v)));
-    let own = c.series[0].color.unwrap_or(super::layout::color(0));
+    let own = c.series[0].color.unwrap_or(super::layout::color(o.m, 0));
     let high = c.plus.shades[2].unwrap_or(mix(own, 0, 0.25));
     let low = c.plus.shades[0].unwrap_or(mix(own, 0xFF_FFFF, 0.75));
     let shade = |t: f64| match c.plus.shades[1] {
@@ -539,7 +539,7 @@ pub(super) fn draw(c: &Chart, d: &Points, mut area: Box4, o: &mut Out<'_>) {
         }
         let w = d.words.iter().find(|w| w.0 == j)?;
         let k = words.iter().position(|x| *x == w.1)?;
-        Some(super::layout::color(k))
+        Some(super::layout::color(o.m, k))
     };
     if area.2 - area.0 < 40.0 || area.3 - area.1 < o.height(o.looks.all) * 2.0 {
         return;
@@ -625,7 +625,7 @@ pub(super) fn draw(c: &Chart, d: &Points, mut area: Box4, o: &mut Out<'_>) {
             .map(|(k, w)| {
                 (
                     (*w).to_owned(),
-                    super::layout::color(k),
+                    super::layout::color(o.m, k),
                     super::layout::Key::Box,
                 )
             })
@@ -760,7 +760,11 @@ pub(super) fn draw(c: &Chart, d: &Points, mut area: Box4, o: &mut Out<'_>) {
             }
         }
         if let (Some(l), Some(j), Some((_, at))) = (&c.series[0].labels, hits[i], big) {
-            labels.push((super::layout::label_text(l, d, j, None, o), at, *l));
+            labels.push((
+                super::layout::label_text(l, (d, c.series[0].label_code.as_deref()), j, None, o),
+                at,
+                *l,
+            ));
         }
     }
     for (text, at, mut l) in labels {

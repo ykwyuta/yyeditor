@@ -276,6 +276,7 @@ impl ChartDir {
                     lines: s.lines,
                     sizes: None,
                     labels: None,
+                    label_code: None,
                     trends: Vec::new(),
                 })
                 .collect(),

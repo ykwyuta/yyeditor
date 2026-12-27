@@ -16,6 +16,7 @@ use super::styles::{Colors, Xfs};
 use super::xml::{Elem, Event, Xml, decode_x, unescape};
 use super::zip::{Zip, invalid};
 use super::{Loaded, Lost, Progress, cancelled, extra, parts, sheet, styles};
+use crate::biff::{xls, xlsb};
 use crate::extra::{BookProtect, Control, State};
 use crate::formula::Iterate;
 use crate::formula::{Formula, Name};
@@ -44,7 +45,7 @@ pub(super) const MAX_PART: u64 = 256 << 20;
 
 /// 関連（部品から部品への参照）。
 #[derive(Clone, Debug)]
-pub(super) struct Rel {
+pub(crate) struct Rel {
     pub id: String,
     /// 種類（URL の最後の部分。`worksheet`・`drawing` など）と、URL の全体
     pub kind: String,
@@ -55,7 +56,7 @@ pub(super) struct Rel {
 }
 
 /// 部品の関連を読む（なければ空）。
-pub(super) fn rels(zip: &Zip, part: &str) -> io::Result<Vec<Rel>> {
+pub(crate) fn rels(zip: &Zip, part: &str) -> io::Result<Vec<Rel>> {
     let (dir, file) = part.rsplit_once('/').unwrap_or(("", part));
     let name = if dir.is_empty() {
         format!("_rels/{file}.rels")
@@ -338,13 +339,17 @@ struct NameEntry {
 }
 
 /// 開けるように直した入れ物。
-fn container(path: &Path, password: Option<&str>, lost: &mut Lost) -> io::Result<Zip> {
+fn container(
+    path: &Path,
+    password: Option<&str>,
+    lost: &mut Lost,
+) -> io::Result<(Zip, Option<xls::Losses>)> {
     let mut file = File::open(path)?;
     let mut head = Vec::new();
     file.by_ref().take(8).read_to_end(&mut head)?;
     file.rewind()?;
     if head != cfb::MAGIC {
-        return Zip::open(file);
+        return Ok((Zip::open(file)?, None));
     }
     let len = file.metadata()?.len();
     crypt::check_size(len)?;
@@ -357,11 +362,10 @@ fn container(path: &Path, password: Option<&str>, lost: &mut Lost) -> io::Result
         let b = crypt::unlock(&f, password)?;
         lost.add("開くときのパスワード");
         let len = b.len() as u64;
-        return Zip::of(Box::new(io::Cursor::new(b)), len);
+        return Ok((Zip::of(Box::new(io::Cursor::new(b)), len)?, None));
     }
-    Err(invalid(
-        "古い形式（.xls）のファイルです。Excel で .xlsx に保存し直してから開いてください",
-    ))
+    let (zip, losses) = xls::convert(&f)?;
+    Ok((zip, Some(losses)))
 }
 
 /// パスワードが要る・違うために開けなかったか（違うときは `Some(true)`）。
@@ -382,16 +386,16 @@ pub fn open_with(
     progress: Progress<'_>,
 ) -> io::Result<Loaded> {
     let mut lost = Lost::default();
-    let zip = container(path, password, &mut lost)?;
+    let (mut zip, old) = container(path, password, &mut lost)?;
     let main = rels(&zip, "")?
         .into_iter()
         .find(|r| r.kind == "officeDocument")
         .map_or_else(|| "xl/workbook.xml".to_owned(), |r| r.target);
-    if main.to_lowercase().ends_with(".bin") {
-        return Err(invalid(
-            "Excel のバイナリ形式（.xlsb）には対応していません。Excel で .xlsx に保存し直してから開いてください",
-        ));
-    }
+    let losses = if main.to_lowercase().ends_with(".bin") {
+        Some(xlsb::convert(&mut zip, &main)?)
+    } else {
+        None
+    };
     let Some(b) = zip.read(&main, MAX_PART)? else {
         return Err(invalid(
             "Excel のブックではありません（ブックの情報が見つかりません）",
@@ -736,6 +740,10 @@ pub fn open_with(
         }
     }
     xfs.lost(&used, &mut lost);
+    let old = old.iter().flat_map(|l| l.list());
+    for l in losses.iter().flat_map(|l| l.list()).chain(old) {
+        lost.add(l);
+    }
     crate::tables::sync(&mut book, ctx)?;
     if stale {
         for s in &mut book.sheets {

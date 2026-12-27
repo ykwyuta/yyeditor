@@ -845,7 +845,7 @@ fn malformed_files_are_errors() {
     for (bytes, want) in [
         (&b""[..], "ではない"),
         (b"PK\x03\x04", "ではない"),
-        (b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1", "パスワード"),
+        (b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1", "壊れて"),
     ] {
         std::fs::write(&p, bytes).unwrap();
         let e = open(&ctx, &p, &mut |_, _| true).unwrap_err().to_string();
@@ -1411,6 +1411,9 @@ fn default_font_and_sizes_are_kept() {
 
 #[path = "roundtrip.rs"]
 mod roundtrip;
+
+#[path = "oldtests.rs"]
+mod oldtests;
 
 /// 株価・等高線・補助円のグラフを作り、保存して読み直しても同じ設定になる。書き出した物を Excel で開いて
 /// 確かめるときは `YY_CHART_OUT` に置き場所を入れる（`YY_CHART_IN` のブックも、題名を変えて書き出す）。

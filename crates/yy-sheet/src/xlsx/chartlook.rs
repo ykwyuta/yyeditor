@@ -13,7 +13,7 @@ use crate::chart::{
     TrendKind,
 };
 use crate::formula::Formula;
-use crate::{Context, Workbook};
+use crate::{Arc, Context, Workbook};
 
 // ---- 読む ------------------------------------------------------------------------------
 
@@ -173,6 +173,38 @@ fn axes(root: &Elem, xy: bool) -> [Option<&Elem>; 2] {
     out
 }
 
+/// 決めてある表示形式（セルと同じにするものは `None`）。
+fn code(e: &Elem) -> Option<Arc<str>> {
+    let f = e.kid("numFmt")?;
+    let linked = f.tag().flag("sourceLinked").unwrap_or(false);
+    let c = f.str("formatCode");
+    (!linked && !c.is_empty()).then(|| c.as_str().into())
+}
+
+/// 値の軸の表示形式（第 1 軸・第 2 軸・散布図の横軸）。
+fn codes(root: &Elem, xy: bool) -> [Option<Arc<str>>; 3] {
+    let mut out = [None, None, None];
+    let Some(plot) = root.kid("chart").and_then(|c| c.kid("plotArea")) else {
+        return out;
+    };
+    let first: Vec<String> = (plot.kids.iter().find(|g| g.name.ends_with("Chart")))
+        .into_iter()
+        .flat_map(|g| g.all("axId"))
+        .map(|a| a.str("val"))
+        .collect();
+    for a in plot.all("valAx") {
+        let main = val(a, "axId").is_some_and(|i| first.contains(&i));
+        let across = matches!(val(a, "axPos").as_deref(), Some("b" | "t"));
+        let k = match (xy && across, main) {
+            (true, true) => 2,
+            (true, false) => continue,
+            (_, main) => usize::from(!main),
+        };
+        out[k] = code(a);
+    }
+    out
+}
+
 /// 株価・等高線・補助円の設定。
 fn plus(root: &Elem, theme: &Theme) -> Option<Plus> {
     let chart = root.kid("chart")?;
@@ -269,13 +301,24 @@ pub(super) fn details(root: &Elem, c: &mut Chart, theme: &Theme) {
         ticks: of(&|a| text_look(a.kid("txPr"), theme)),
         axis_titles: of(&|a| title_look(a.kid("title"), theme)),
     };
+    // 書いていない題名の書式の、Excel の既定（18 ポイントか全体の 1.2 倍の太字・軸は太字）
+    let l = &mut c.looks;
+    let size = l.all.size.map_or(18.0, |s| s * 1.2);
+    l.title.size.get_or_insert(size);
+    l.title.bold.get_or_insert(true);
+    l.all.size.get_or_insert(10.0);
+    for t in &mut l.axis_titles {
+        t.bold.get_or_insert(true);
+    }
     c.plus = plus(root, theme).unwrap_or_default();
+    c.codes = codes(root, c.kind.is_xy());
     let list = series(root);
     if list.len() != c.series.len() {
         return;
     }
     for ((g, s), out) in list.into_iter().zip(&mut c.series) {
         out.labels = labels(s.kid("dLbls").or_else(|| g.kid("dLbls")), theme);
+        out.label_code = (s.kid("dLbls").or_else(|| g.kid("dLbls"))).and_then(code);
         out.trends = s
             .all("trendline")
             .take(20)
@@ -358,9 +401,19 @@ pub(super) fn title_xml(t: &str, l: &TextLook) -> String {
     o
 }
 
-pub(super) fn labels_xml(l: Option<&Labels>, c: &Chart, kind: ChartKind) -> String {
-    let Some(l) = l else { return String::new() };
-    let mut o = String::from("<c:dLbls><c:spPr><a:noFill/><a:ln><a:noFill/></a:ln></c:spPr>");
+pub(super) fn labels_xml(s: &Series, c: &Chart, kind: ChartKind) -> String {
+    let Some(l) = &s.labels else {
+        return String::new();
+    };
+    let mut o = String::from("<c:dLbls>");
+    if let Some(f) = &s.label_code {
+        let _ = write!(
+            o,
+            "<c:numFmt formatCode=\"{}\" sourceLinked=\"0\"/>",
+            esc(f)
+        );
+    }
+    o.push_str("<c:spPr><a:noFill/><a:ln><a:noFill/></a:ln></c:spPr>");
     o.push_str(&text_xml(&l.look, "c:txPr"));
     let p = LabelPos::ALL.iter().find(|p| p.0 == l.pos);
     if let Some(p) = p.filter(|p| p.0 != LabelPos::Auto && p.0.fits(kind, c.stacking)) {
@@ -743,12 +796,7 @@ fn patch(root: &mut Elem, old: &Chart, new: &Chart) {
             let kind = now.kind.unwrap_or(new.kind);
             if was.labels != now.labels {
                 own_labels = true;
-                put(
-                    s,
-                    "dLbls",
-                    &labels_xml(now.labels.as_ref(), new, kind),
-                    SERIES_ORDER,
-                );
+                put(s, "dLbls", &labels_xml(now, new, kind), SERIES_ORDER);
             }
             if was.trends != now.trends {
                 put(s, "trendline", &trends_xml(&now.trends, kind), SERIES_ORDER);
@@ -882,4 +930,35 @@ pub fn change(old: &Chart, mut new: Chart, book: &Workbook, ctx: &Context, sheet
         v.strip_prefix(crate::shape::REL)?.parse().ok()
     });
     new
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn axis_and_label_formats_are_read() {
+        let one = "<c:ser><c:dLbls><c:numFmt formatCode=\"0.0\" sourceLinked=\"0\"/><c:showVal val=\"1\"/></c:dLbls><c:val><c:numRef><c:f>A1</c:f></c:numRef></c:val></c:ser>";
+        let xml = format!(
+            "<c:chartSpace xmlns:c=\"{C}\"><c:chart><c:plotArea><c:barChart>{one}<c:axId val=\"1\"/><c:axId val=\"2\"/></c:barChart><c:catAx><c:axId val=\"1\"/></c:catAx><c:valAx><c:axId val=\"2\"/><c:axPos val=\"l\"/><c:numFmt formatCode=\"0.00\" sourceLinked=\"0\"/></c:valAx><c:valAx><c:axId val=\"3\"/><c:axPos val=\"r\"/><c:numFmt formatCode=\"0%\" sourceLinked=\"1\"/></c:valAx></c:plotArea></c:chart></c:chartSpace>"
+        );
+        let root = Elem::parse(xml.as_bytes()).unwrap();
+        let vals = Formula::parse("=A1").unwrap();
+        let mut c = Chart {
+            series: vec![Series::new(crate::chart::SeriesName::None, None, vals)],
+            ..Chart::default()
+        };
+        details(&root, &mut c, &Theme::default());
+        assert_eq!(
+            c.codes.clone().map(|f| f.map(|f| f.to_string())),
+            [Some("0.00".into()), None, None]
+        );
+        assert_eq!(c.series[0].label_code.as_deref(), Some("0.0"));
+        // 書式を書いていなければ、Excel の既定
+        assert_eq!(
+            (c.looks.title.size, c.looks.title.bold),
+            (Some(18.0), Some(true))
+        );
+        assert!(labels_xml(&c.series[0], &c, ChartKind::Column).contains("formatCode=\"0.0\""));
+    }
 }

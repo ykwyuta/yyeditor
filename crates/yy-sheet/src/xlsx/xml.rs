@@ -655,6 +655,20 @@ pub(crate) fn escape(s: &str, cell: bool, out: &mut String) {
     }
 }
 
+/// 数の書き方。とても大きい・小さい数は指数にする（桁を並べて書くと、Excel がファイルごと開かない）。
+pub(crate) struct Num(pub f64);
+
+impl std::fmt::Display for Num {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let a = self.0.abs();
+        if a == 0.0 || (1e-5..1e15).contains(&a) {
+            write!(f, "{}", self.0)
+        } else {
+            write!(f, "{:E}", self.0)
+        }
+    }
+}
+
 /// 属性の値・要素の文字。
 pub(crate) fn esc(s: &str) -> String {
     let mut o = String::with_capacity(s.len());

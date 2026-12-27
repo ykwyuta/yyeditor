@@ -144,6 +144,17 @@ impl Zip {
         }
     }
 
+    /// 直した中身を持たない、同じファイルの入れ物。
+    pub(crate) fn plain(&self) -> Zip {
+        Zip {
+            file: self.file.clone(),
+            len: self.len,
+            entries: self.entries.clone(),
+            swaps: HashMap::new(),
+            total: self.total.clone(),
+        }
+    }
+
     pub(crate) fn swap(&mut self, name: &str, with: Swap) {
         self.swaps.insert(key(name), with);
     }
@@ -231,7 +242,6 @@ impl Zip {
     }
 
     /// 部品の名前（小文字）の一覧。
-    #[cfg(test)]
     pub(crate) fn names(&self) -> Vec<String> {
         let mut all: Vec<String> = self.entries.keys().cloned().collect();
         all.sort();

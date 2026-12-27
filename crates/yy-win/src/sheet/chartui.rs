@@ -775,6 +775,7 @@ impl App {
             point: (point(size.0, real.0), point(size.1, real.1)),
             width: &|t| self.painter.text_width(t) * text,
             dates: self.sys(),
+            colors: self.accents(),
         };
         layout(c, points, size, &m)
     }

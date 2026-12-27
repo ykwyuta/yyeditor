@@ -493,6 +493,7 @@ pub(super) fn chart(b: &[u8], book: &Workbook, theme: &Theme) -> io::Result<Char
                 lines: g.kind == ChartKind::Scatter && !s.no_line,
                 sizes: s.sizes.formula(book),
                 labels: None,
+                label_code: None,
                 trends: Vec::new(),
             });
         }
@@ -800,7 +801,7 @@ impl Out<'_> {
                     .push_str("<c:marker><c:symbol val=\"none\"/></c:marker>");
             }
         }
-        self.o.push_str(&labels_xml(s.labels.as_ref(), c, kind));
+        self.o.push_str(&labels_xml(s, c, kind));
         self.o.push_str(&trends_xml(&s.trends, kind));
         let (cat, val) = if kind.is_xy() {
             ("xVal", "yVal")

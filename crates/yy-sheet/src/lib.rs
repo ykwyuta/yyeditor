@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 pub mod arealist;
 pub mod autofill;
 pub mod autofilter;
+mod biff;
 pub mod budget;
 pub mod bulk;
 pub mod catalog;

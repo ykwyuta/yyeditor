@@ -408,7 +408,7 @@ pub(super) fn link_xml(l: &Link) -> String {
                 for &(r, c, v) in row {
                     let (kind, text) = match v {
                         Value::Empty => continue,
-                        Value::Number(n) => ("", n.to_string()),
+                        Value::Number(n) => ("", super::xml::Num(*n).to_string()),
                         Value::Text(s) => (" t=\"str\"", attr_text(s)),
                         Value::Bool(b) => (" t=\"b\"", u8::from(*b).to_string()),
                         Value::Error(e) => (" t=\"e\"", e.text().to_owned()),

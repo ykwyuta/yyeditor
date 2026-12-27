@@ -1889,7 +1889,7 @@ impl Saver<'_> {
                 let _ = write!(o, "{cm}>{xml}</c>");
             }
             Value::Number(n) if n.is_finite() => {
-                let _ = write!(o, "{cm}>{xml}<v>{n}</v></c>");
+                let _ = write!(o, "{cm}>{xml}<v>{}</v></c>", super::xml::Num(*n));
             }
             Value::Number(_) => {
                 let _ = write!(o, " t=\"e\"{cm}>{xml}<v>#NUM!</v></c>");

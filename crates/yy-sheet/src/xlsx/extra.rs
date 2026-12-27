@@ -387,9 +387,13 @@ pub(super) fn filter(
         let Some(col) = t.num::<u32>("colId").filter(|c| *c <= a.right - a.left) else {
             continue;
         };
+        // 新しい Excel は、日付のまとまりを拡張の側に書くことがある
+        let more = c.all("extLst").flat_map(|e| e.all("ext"));
+        let more = more.flat_map(|e| e.all("filterColumn"));
         let test = c
             .kids
             .iter()
+            .chain(more.flat_map(|c| &c.kids))
             .find_map(|k| test(k, colors, dxfs))
             .unwrap_or_default();
         cols.push(FilterCol {

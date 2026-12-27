@@ -188,6 +188,74 @@ fn head_set(xml: &str, name: &str, value: Option<&str>) -> Option<String> {
     Some(format!("{}{new}{}", &xml[..start], &xml[end..]))
 }
 
+/// ほかの形式から直したコントロールの、4 つの部品。
+pub(crate) struct Made {
+    pub shape: String,
+    pub props: String,
+    pub vml: String,
+    /// `<control>`（`r:id` は空）
+    pub control: String,
+}
+
+/// `text` は文字、`at` は位置（セルとピクセル）、`list` は設定（`ctrlProps` の名前）。
+pub(crate) fn made(
+    kind: Kind,
+    id: u32,
+    n: usize,
+    text: Option<&str>,
+    first: bool,
+    at: [i64; 8],
+    list: &[(&'static str, String)],
+) -> Option<Made> {
+    let l = known(kind)?;
+    let mut o = Made {
+        shape: xml_of(kind, &l, id, u64::from(id), n, (0.0, 0.0)),
+        props: props_of(kind, &l, first),
+        vml: vml_of(kind, &l, id, n, first, at),
+        control: format!(
+            "<control shapeId=\"{id}\" r:id=\"\" name=\"{} {n}\">{}</control>",
+            l.name,
+            control_pr(kind)
+        ),
+    };
+    if let Some(t) = l.text {
+        let (old, new) = (
+            format!(">{t} {n}<"),
+            format!(">{}<", esc(text.unwrap_or(""))),
+        );
+        o.shape = o.shape.replacen(&old, &new, 1);
+        o.vml = o.vml.replacen(&old, &new, 1);
+    }
+    for (k, v) in list {
+        o.props = head_set(&o.props, k, Some(v))?;
+        o.vml = match *k {
+            "checked" => vml_set(
+                &o.vml,
+                "Checked",
+                Some(if v == "Mixed" { "2" } else { "1" }),
+            ),
+            "horiz" => vml_set(&o.vml, "Horiz", Some("")),
+            _ => match VML.iter().find(|x| x.0 == *k) {
+                Some(x) => vml_set(&o.vml, x.1, Some(v)),
+                None => continue,
+            },
+        };
+    }
+    Some(o)
+}
+
+fn control_pr(kind: Kind) -> String {
+    format!(
+        "<controlPr defaultSize=\"0\"{} autoPict=\"0\"><anchor moveWithCells=\"1\" xmlns:xdr=\"http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing\"><from></from><to></to></anchor></controlPr>",
+        match kind {
+            Kind::Button => " print=\"0\" autoFill=\"0\"",
+            Kind::Check | Kind::Radio => " autoFill=\"0\" autoLine=\"0\"",
+            Kind::Label | Kind::List(true) => " autoFill=\"0\"",
+            _ => "",
+        }
+    )
+}
+
 /// 設定の 1 つの項目を変える（VML にも書く）。
 pub(crate) fn put(x: &mut Extra, id: u32, name: &str, value: Option<&str>) {
     let Some(c) = x.controls.iter_mut().find(|c| c.id == id) else {
@@ -451,13 +519,15 @@ impl Workbook {
             })
         };
         let frag = Frag {
-            xml: format!("<control shapeId=\"{id}\" r:id=\"{REL}0\" name=\"{name}\"><controlPr defaultSize=\"0\"{} autoPict=\"0\"><anchor moveWithCells=\"1\" xmlns:xdr=\"http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing\"><from></from><to></to></anchor></controlPr></control>", match kind {
-                Kind::Button => " print=\"0\" autoFill=\"0\"",
-                Kind::Check | Kind::Radio => " autoFill=\"0\" autoLine=\"0\"",
-                Kind::Label | Kind::List(true) => " autoFill=\"0\"",
-                _ => "",
-            }).into(),
-            links: vec![Link { kind: format!("{RELS}/ctrlProp"), to: Target::Part(props(false)) }],
+            xml: format!(
+                "<control shapeId=\"{id}\" r:id=\"{REL}0\" name=\"{name}\">{}</control>",
+                control_pr(kind)
+            )
+            .into(),
+            links: vec![Link {
+                kind: format!("{RELS}/ctrlProp"),
+                to: Target::Part(props(false)),
+            }],
         };
         let x = Arc::make_mut(&mut s.extra);
         x.controls.push(Control {

@@ -17,7 +17,7 @@ mod kept;
 mod notes;
 pub(crate) mod objects;
 mod parts;
-mod read;
+pub(crate) mod read;
 mod sheet;
 pub(crate) mod styles;
 mod write;

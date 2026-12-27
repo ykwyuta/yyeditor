@@ -88,6 +88,12 @@ const INDEXED: [Rgb; 56] = [
     0x333399, 0x333333,
 ];
 
+/// 色の番号の、既定の色。
+pub(crate) fn indexed(i: u32) -> Rgb {
+    let i = i as usize;
+    INDEXED[if i < 8 { i } else { (i - 8).min(55) }]
+}
+
 /// テーマの色（dk1・lt1・dk2・lt2・accent1〜6・hlink・folHlink。Office 2013 以降の既定）。
 #[derive(Clone, Debug)]
 pub struct Theme(pub(crate) [Rgb; 12]);
@@ -117,6 +123,11 @@ pub(crate) fn hex(s: &str) -> Option<Rgb> {
 }
 
 impl Theme {
+    /// アクセントの 6 色。
+    pub fn accents(&self) -> [Rgb; 6] {
+        std::array::from_fn(|i| self.0[4 + i])
+    }
+
     pub fn read(b: &[u8]) -> io::Result<Theme> {
         let mut t = Theme::default();
         let mut x = Xml::new(b);
@@ -263,13 +274,16 @@ mod tint_tests {
     }
 }
 
+/// 読んだ色と、そのテーマの色（番号・明るさ）。ほかの書き方でも使われていれば `None`。
+type Seen = HashMap<Rgb, Option<(u8, f64)>>;
+
 /// 色の決め方（テーマと色の番号の表）。
 #[derive(Clone, Debug)]
 pub(crate) struct Colors {
     theme: Theme,
     palette: Vec<Rgb>,
     /// 読んだ色のもと（テーマの色でないものと重なれば `None`）
-    seen: Arc<Mutex<HashMap<Rgb, Option<(u8, f64)>>>>,
+    seen: Arc<Mutex<Seen>>,
 }
 
 /// 控える色の数の上限。

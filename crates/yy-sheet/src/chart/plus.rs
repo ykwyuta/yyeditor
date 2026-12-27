@@ -128,14 +128,18 @@ pub(super) fn of_pie(c: &Chart, d: &Points, area: Box4, o: &mut Out<'_>) {
             continue;
         }
         let part = v / sum;
-        let mid = wedge(o, (cx, cy, r), at, at + part, slice_color(c, j));
+        let mid = wedge(o, (cx, cy, r), at, at + part, slice_color(o.m, c, j));
         at += part;
         if let Some(l) = label {
-            labels.push((label_text(&l, d, j, Some(part), o), mid, l));
+            labels.push((
+                label_text(&l, (d, c.series[0].label_code.as_deref()), j, Some(part), o),
+                mid,
+                l,
+            ));
         }
     }
     if rest > 0.0 {
-        let mid = wedge(o, (cx, cy, r), -half, half, slice_color(c, vals.len()));
+        let mid = wedge(o, (cx, cy, r), -half, half, slice_color(o.m, c, vals.len()));
         if let Some(l) = label {
             let mut other = Points {
                 cats: vec!["その他".into()],
@@ -145,7 +149,17 @@ pub(super) fn of_pie(c: &Chart, d: &Points, area: Box4, o: &mut Out<'_>) {
                 ..Points::default()
             };
             other.xs.clear();
-            labels.push((label_text(&l, &other, 0, Some(rest / sum), o), mid, l));
+            labels.push((
+                label_text(
+                    &l,
+                    (&other, c.series[0].label_code.as_deref()),
+                    0,
+                    Some(rest / sum),
+                    o,
+                ),
+                mid,
+                l,
+            ));
         }
         let (mut at, mut y) = (half, cy - r2);
         for (j, v) in vals.iter().enumerate().filter(|v| side[v.0]) {
@@ -156,16 +170,26 @@ pub(super) fn of_pie(c: &Chart, d: &Points, area: Box4, o: &mut Out<'_>) {
             let mid = if bar {
                 let b = (x2, y, x2 + r2, y + part as f32 * 2.0 * r2);
                 y = b.3;
-                o.shapes.push(Shape::Rect(b, slice_color(c, j)));
+                o.shapes.push(Shape::Rect(b, slice_color(o.m, c, j)));
                 let edge = vec![(b.0, b.1), (b.2, b.1)];
                 o.shapes.push(Shape::Line(edge, 1.5, 0xFF_FFFF));
                 ((b.0 + b.2) / 2.0, (b.1 + b.3) / 2.0)
             } else {
-                wedge(o, (x2 + r2, cy, r2), at, at + part, slice_color(c, j))
+                wedge(o, (x2 + r2, cy, r2), at, at + part, slice_color(o.m, c, j))
             };
             at += part;
             if let Some(l) = label {
-                labels.push((label_text(&l, d, j, Some(v / sum), o), mid, l));
+                labels.push((
+                    label_text(
+                        &l,
+                        (d, c.series[0].label_code.as_deref()),
+                        j,
+                        Some(v / sum),
+                        o,
+                    ),
+                    mid,
+                    l,
+                ));
             }
         }
     }
@@ -283,7 +307,7 @@ pub(super) fn surface(c: &Chart, data: &[Points], mut area: Box4, o: &mut Out<'_
     let format = data[0].format.as_deref();
     let marks = s.ticks();
     let bands: Vec<(f64, f64)> = marks.windows(2).map(|w| (w[0], w[1])).collect();
-    let paint = |k: usize| p.bands.get(k).copied().flatten().unwrap_or(color(k));
+    let paint = |k: usize| p.bands.get(k).copied().flatten().unwrap_or(color(o.m, k));
     let entries: Vec<Entry> = bands
         .iter()
         .enumerate()
