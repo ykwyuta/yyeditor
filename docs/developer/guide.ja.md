@@ -116,6 +116,7 @@ cargo check -p yy-win -p yyeditor -p yyterm -p yysftp -p yysheet -p yyfilemanage
 | `yy-proto`、`yy-remote`、`yy-ssh` | エージェントのプロトコル、リモート操作・転送、組み込み SSH |
 | `yy-term` | ターミナルの中核 |
 | `yy-3270`、`yy-3270-tls`、`yy-3270-macro`、`yy-3270-mock` | 3270、TLS、マクロ、試験用の模擬ホスト |
+| `yy-db` | yysheet の SQL Server・Oracle の読み取り |
 | `yy-sheet`、`yy-formula`、`yy-numfmt`、`yy-cobol` | 表の保管と編集、数式、表示形式、COBOL 固定長データ |
 | `yy-files` | フォルダ同期、目録、全文索引、ファイル検索、重複・版の判定、削除と復元 |
 | `yy-browser`、`yy-adblock` | ブラウザの入力・プロファイル・接続規則・ブックマーク、広告ブロック |

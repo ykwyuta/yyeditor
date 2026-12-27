@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-exclude = ["apps/yydbmanager", "apps/yymerge", "apps/yy3designer", "vendor/russh", "vendor/rustls-rustcrypto"]
+exclude = ["apps/yydbmanager", "apps/yymerge", "apps/yy3designer", "vendor/oracledb", "vendor/russh", "vendor/rustls-rustcrypto"]
 members = [
     "crates/yy-ui-win",
     "crates/yy-draw",
@@ -27,6 +27,7 @@ members = [
     "crates/yy-numfmt",
     "crates/yy-formula",
     "crates/yy-sheet",
+    "crates/yy-db",
     "crates/yy-cobol",
     "crates/yy-git",
     "crates/yy-files",
@@ -69,6 +70,7 @@ yy-io = { path = "crates/yy-io" }
 yy-numfmt = { path = "crates/yy-numfmt" }
 yy-formula = { path = "crates/yy-formula" }
 yy-sheet = { path = "crates/yy-sheet" }
+yy-db = { path = "crates/yy-db" }
 yy-cobol = { path = "crates/yy-cobol" }
 yy-git = { path = "crates/yy-git" }
 yy-files = { path = "crates/yy-files" }

@@ -1,4 +1,4 @@
-//! データベースのデータを、Windows の ADO（OLE DB の接続）か [`super::odbc`] で読む。
+//! SQL Server・Oracle は組み込みのドライバー（[`DbReadFn`]）で読む。ほかのデータベースのデータは、Windows の ADO（OLE DB の接続）か [`super::odbc`] で読む。
 
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, CLSIDFromProgID, COINIT_APARTMENTTHREADED, CoCreateInstance,
@@ -16,7 +16,7 @@ use windows::Win32::System::Variant::{
 };
 use windows::core::{BSTR, GUID, HSTRING, w};
 use yy_sheet::pivot::Key;
-use yy_sheet::pivot::data::Given;
+use yy_sheet::pivot::data::{Given, dated};
 use yy_sheet::pivot::db::Ready;
 
 /// 1 回に受け取る行の数。
@@ -96,15 +96,19 @@ fn number(v: &VARIANT) -> Option<f64> {
     }
 }
 
-/// 日付の番号（1899 年 12 月 30 日が 0）を、Excel の番号にする。番号にできない昔の日付は `None`。
-pub(super) fn dated(n: f64) -> Option<Key> {
-    // Excel の番号は、1900 年 2 月まで 1 日ずれている
-    let n = if n < 61.0 { n - 1.0 } else { n };
-    match n {
-        n if n >= 0.0 => Some(Key::Date(n)),
-        // 時刻だけの値は 1899 年 12 月 30 日になる
-        n if n >= -1.0 => Some(Key::Date(n + 1.0)),
-        _ => None,
+/// SQL Server・Oracle を、組み込みのドライバーで読む関数（つなぐ相手・SQL・利用者の名前と合い言葉・途中の知らせ）。
+pub type DbReadFn = fn(
+    &yy_sheet::pivot::db::Server,
+    &str,
+    &(String, String),
+    &dyn Fn(usize) -> bool,
+) -> Result<Vec<Given>, String>;
+
+static NATIVE: std::sync::OnceLock<DbReadFn> = std::sync::OnceLock::new();
+
+pub(super) fn set_native(f: Option<DbReadFn>) {
+    if let Some(f) = f {
+        let _ = NATIVE.set(f);
     }
 }
 
@@ -235,6 +239,9 @@ pub(super) fn read(
     login: &(String, String),
     go: &dyn Fn(usize) -> bool,
 ) -> Res<Vec<Given>> {
+    if let (Some(s), Some(f)) = (&r.native, NATIVE.get()) {
+        return f(s, &r.sql, login, go);
+    }
     if let Some(c) = r.odbc(&login.0, &login.1) {
         return super::odbc::read(&c, &r.sql, go);
     }
@@ -307,6 +314,7 @@ mod tests {
             sql: sql.into(),
             place: String::new(),
             login: None,
+            native: None,
         };
         let no = Default::default();
         let l = read(&r("SELECT * FROM [売上 表]"), &no, &|_| true).unwrap();
@@ -333,6 +341,7 @@ mod tests {
                 sql: p[1].into(),
                 place: String::new(),
                 login: None,
+                native: None,
             };
             println!("## {}", p[0]);
             match read(&r, &(p[2].into(), p[3].into()), &|_| true) {

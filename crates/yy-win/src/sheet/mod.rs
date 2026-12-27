@@ -380,9 +380,17 @@ fn set_status(text: &str) {
     }
 }
 
+pub use dbread::DbReadFn;
+
 /// yysheet を起動する。`initial` は開くファイル（`ssh://…` なら接続先のファイル）。`ssh` は接続先の
-/// ファイル・フォルダに使う SSH の実装（なければリモートの機能は使えない）。
-pub fn run_sheet(initial: Option<PathBuf>, ssh: Option<yy_remote::ConnectorFactory>) -> Result<()> {
+/// ファイル・フォルダに使う SSH の実装（なければリモートの機能は使えない）。`db` は SQL Server・Oracle を
+/// 読む実装（なければ Windows のドライバーで読む）。
+pub fn run_sheet(
+    initial: Option<PathBuf>,
+    ssh: Option<yy_remote::ConnectorFactory>,
+    db: Option<DbReadFn>,
+) -> Result<()> {
+    dbread::set_native(db);
     crate::util::set_app_name("yysheet");
     let previous_crash = crate::crash::install("yysheet");
     PREVIOUS_CRASH.with(|p| *p.borrow_mut() = previous_crash);

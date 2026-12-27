@@ -23,6 +23,45 @@ pub struct Ready {
     pub place: String,
     /// 利用者の名前と合い言葉を聞く必要があるか（あれば、書いてある名前）
     pub login: Option<String>,
+    /// 組み込みのドライバーで読めるなら、その相手（なければ Windows のドライバーで読む）
+    pub native: Option<Server>,
+}
+
+/// 組み込みのドライバーでつなぐ相手。
+#[derive(Clone, PartialEq)]
+pub struct Server {
+    pub kind: Native,
+    /// 接続の文字列に書いてあった、利用者の名前と合い言葉
+    pub user: String,
+    pub password: String,
+}
+
+impl std::fmt::Debug for Server {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}", self.kind)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Native {
+    SqlServer(SqlServer),
+    /// `サーバー:ポート/サービス名`・`(DESCRIPTION=…)`・tnsnames.ora の名前
+    Oracle(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SqlServer {
+    pub host: String,
+    pub instance: Option<String>,
+    pub port: Option<u16>,
+    pub database: String,
+    /// 暗号にできなければ、つながない
+    pub encrypt: bool,
+    /// 証明書を確かめない
+    pub trust: bool,
+    pub read_only: bool,
+    /// ビットを 1・0 にする（ODBC の接続。Excel と同じ）
+    pub bits: bool,
 }
 
 impl Ready {
@@ -105,7 +144,8 @@ fn get<'a>(p: &'a Pairs, names: &[&str]) -> Option<&'a str> {
 }
 
 /// つないでよい相手（OLE DB のプロバイダーの名前の頭）。
-const PROVIDERS: [&str; 7] = [
+const PROVIDERS: [&str; 8] = [
+    "msdaora",
     "sqloledb",
     "msoledbsql",
     "sqlncli",
@@ -248,7 +288,114 @@ fn table_name(t: &str) -> Option<String> {
     Some(format!("[{t}]"))
 }
 
+/// Windows の利用者でつなぐか。
+fn trusted(p: &Pairs) -> bool {
+    get(p, &["Integrated Security", "Trusted_Connection"])
+        .is_some_and(|v| v.eq_ignore_ascii_case("sspi") || yes(v))
+}
+
+/// 書いてあるとおりに「はい」か。
+fn yes(v: &str) -> bool {
+    let v = v.trim().to_lowercase();
+    ["true", "yes", "1", "mandatory", "strict"].contains(&&*v)
+}
+
+/// SQL Server の場所（`tcp:サーバー\\名前,ポート`）を分ける。TCP で届かない形は `None`。
+fn sql_server(place: &str) -> Option<(String, Option<String>, Option<u16>)> {
+    let mut t = place.trim();
+    if t.get(..4).is_some_and(|h| h.eq_ignore_ascii_case("tcp:")) {
+        t = t[4..].trim();
+    }
+    let (t, port) = match t.split_once(',') {
+        Some((t, p)) => (t.trim(), Some(p.trim().parse().ok().filter(|p| *p > 0)?)),
+        None => (t, None),
+    };
+    let (host, name) = match t.split_once('\\') {
+        Some((h, n)) => (h.trim(), Some(n.trim())),
+        None => (t, None),
+    };
+    let host = match &*host.to_lowercase() {
+        "." | "(local)" => "localhost",
+        // np:・lpc:・(localdb) と、名前でないもの
+        "" | "(localdb)" => return None,
+        h if h.contains([':', '/', '\\', '(', ' ']) && h.parse::<std::net::Ipv6Addr>().is_err() => {
+            return None;
+        }
+        _ => host,
+    };
+    let plain = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '#' | '-');
+    if name.is_some_and(|n| n.is_empty() || !n.chars().all(plain)) {
+        return None;
+    }
+    let host = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
+    let name = name.filter(|n| port.is_none() && !n.eq_ignore_ascii_case("mssqlserver"));
+    Some((host, name.map(str::to_owned), port))
+}
+
+/// 組み込みのドライバーでつなぐ相手（`p` は接続の文字列の全体）。
+fn native(p: &Pairs, provider: Option<&str>) -> Result<Option<Server>, String> {
+    let driver = get(p, &["Driver"]).unwrap_or("").to_lowercase();
+    let is = |heads: &[&str]| provider.is_some_and(|p| heads.iter().any(|h| p.starts_with(h)));
+    let odbc = |word: &str| (provider.is_none() || is(&["msdasql"])) && driver.contains(word);
+    let ms = odbc("sql server") || odbc("sql native client");
+    let kind = if is(&["sqloledb", "msoledbsql", "sqlncli"]) || ms {
+        let places = [
+            "Data Source",
+            "Server",
+            "Address",
+            "Addr",
+            "Network Address",
+        ];
+        let Some((host, instance, port)) = get(p, &places).and_then(sql_server) else {
+            return Ok(None);
+        };
+        // 新しいドライバーは、書いてなければ暗号と証明書の確かめをする
+        let new = is(&["msoledbsql19"]) || driver.contains("driver 18");
+        let encrypt = get(p, &["Encrypt", "Use Encryption for Data"]).map_or(new, yes);
+        let trust = get(p, &["TrustServerCertificate", "Trust Server Certificate"]);
+        Native::SqlServer(SqlServer {
+            host,
+            instance,
+            port,
+            database: get(p, &["Initial Catalog", "Database"])
+                .unwrap_or("")
+                .into(),
+            encrypt,
+            trust: trust.map_or(!encrypt, |t| yes(t) || !encrypt),
+            read_only: get(p, &["ApplicationIntent", "Application Intent"])
+                .is_some_and(|v| v.to_lowercase().replace(' ', "") == "readonly"),
+            bits: ms,
+        })
+    } else if is(&["oraoledb.oracle", "msdaora"]) || odbc("oracle") {
+        let place = get(p, &["Data Source", "DBQ", "Server"]).ok_or("つなぐ相手がありません")?;
+        // 証明書などのファイルの場所を、ブックに決めさせない
+        if place.to_lowercase().contains("wallet") {
+            return Err("ウォレットの場所を書いた接続には対応していません".into());
+        }
+        Native::Oracle(place.trim().to_owned())
+    } else {
+        return Ok(None);
+    };
+    // Windows の利用者でつなぐときは、書いてある名前を使わない
+    let user = get(p, &["User ID", "UID", "User"]).filter(|_| !trusted(p));
+    Ok(Some(Server {
+        kind,
+        user: user.unwrap_or("").into(),
+        password: get(p, &["Password", "PWD"]).unwrap_or("").into(),
+    }))
+}
+
 impl Db {
+    /// 試験用: 接続の文字列と命令から作る。
+    #[doc(hidden)]
+    pub fn of(connection: &str, command: &str, table: bool) -> Option<Db> {
+        Db::new("", connection, command, if table { "3" } else { "2" })
+    }
+
     /// `kind` は `dbPr` の `commandType`（2 が SQL、3 が表。なければ SQL）。
     pub(super) fn new(name: &str, connection: &str, command: &str, kind: &str) -> Option<Db> {
         let table = match kind {
@@ -299,8 +446,13 @@ impl Db {
             return Err(BAD.into());
         }
         let both: Pairs = all.iter().chain(&inner).cloned().collect();
+        let native = native(&both, provider.as_deref())?;
+        let oracle = matches!(&native, Some(s) if matches!(s.kind, Native::Oracle(_)));
         let sql = if self.table {
-            let t = table_name(&self.command).ok_or("表の名前を読めません")?;
+            let mut t = table_name(&self.command).ok_or("表の名前を読めません")?;
+            if oracle && t.starts_with('[') && !self.command.contains('[') {
+                t = format!("\"{}\"", self.command.trim());
+            }
             format!("SELECT * FROM {t}")
         } else {
             let t = self.command.trim();
@@ -309,7 +461,8 @@ impl Db {
                     "データを読むだけの命令（1 つの SELECT）ではないため、実行しません".into(),
                 );
             }
-            t.to_owned()
+            // Oracle は、終わりの「;」を受け付けない
+            t.trim_end_matches([';', ' ', '\r', '\n', '\t']).to_owned()
         };
         // 書き方を整えて組み直す（読み違いで、確かめたのと別の意味にならないように）
         let mut connection = String::new();
@@ -334,20 +487,16 @@ impl Db {
         .collect();
         let file = (provider.as_deref()).is_some_and(|p| p.starts_with("microsoft."))
             || get(&both, &["DBQ"]).is_some();
-        let trusted = get(&both, &["Integrated Security", "Trusted_Connection"]).is_some_and(|v| {
-            ["sspi", "yes", "true"]
-                .iter()
-                .any(|x| v.eq_ignore_ascii_case(x))
-        });
         let given = get(&both, &["Password", "PWD"]).is_some();
         let dsn = get(&both, &["DSN"]).is_some();
         let user = get(&both, &["User ID", "UID", "User"]).unwrap_or("");
-        let login = !file && !trusted && !given && (!dsn || !user.is_empty());
+        let login = !file && !trusted(&both) && !given && (!dsn || !user.is_empty());
         Ok(Ready {
             connection,
             sql,
             place: place.join(" の "),
             login: login.then(|| user.to_owned()),
+            native,
         })
     }
 }
@@ -409,6 +558,63 @@ mod tests {
             ("SELECT * FROM [売上 表]", "C:\\a;b.accdb")
         );
         assert!(r.connection.contains("Data Source=\"C:\\a;b.accdb\";"));
+    }
+
+    #[test]
+    fn finds_native_servers() {
+        let of = |c: &str| db(c, "select 1 ;", "2").unwrap();
+        let ms = |c: &str| match of(c).native.map(|s| s.kind) {
+            Some(Native::SqlServer(s)) => s,
+            x => panic!("{x:?}"),
+        };
+        let s =
+            ms("Provider=SQLOLEDB.1;Data Source=tcp:db.x , 11433;Initial Catalog=売上;User ID=u");
+        assert_eq!(
+            (&*s.host, s.port, &*s.database),
+            ("db.x", Some(11433), "売上")
+        );
+        assert!(!s.encrypt && s.trust && !s.bits);
+        let s = ms("Driver={ODBC Driver 18 for SQL Server};Server=.\\SQLEXPRESS;UID=u");
+        assert_eq!(
+            (&*s.host, s.instance.as_deref()),
+            ("localhost", Some("SQLEXPRESS"))
+        );
+        assert!(s.encrypt && !s.trust && s.bits);
+        let s =
+            ms("Provider=MSOLEDBSQL;Data Source=h;Encrypt=Mandatory;TrustServerCertificate=Yes");
+        assert!(s.encrypt && s.trust);
+        let s = ms("Provider=MSOLEDBSQL;Data Source=::1;Application Intent=READONLY");
+        assert!(s.host == "[::1]" && s.read_only);
+        let s = ms("Provider=MSDASQL.1;Extended Properties=\"DRIVER=SQL Server;SERVER=h\"");
+        assert_eq!(&*s.host, "h");
+        let r = of("Provider=SQLOLEDB;Data Source=h;Integrated Security=SSPI;User ID=u");
+        assert_eq!((r.login, &*r.native.unwrap().user), (None, ""));
+        // Windows のドライバーに任せるもの
+        for c in [
+            "Provider=SQLOLEDB;Data Source=np:\\\\h\\pipe\\sql",
+            "Provider=MSOLEDBSQL;Data Source=(localdb)\\MSSQLLocalDB",
+            "Provider=SQLOLEDB;Data Source=h,x",
+            "DSN=a;UID=u",
+            "Driver={MySQL ODBC 8.0 Unicode Driver};Server=h",
+            "Provider=Microsoft.ACE.OLEDB.12.0;Data Source=C:\\a.accdb",
+        ] {
+            assert_eq!(of(c).native, None, "{c}");
+        }
+        let r = of("Provider=OraOLEDB.Oracle.1;Data Source=h:1521/x;User ID=u;Password=p");
+        assert_eq!(r.sql, "select 1");
+        let s = r.native.unwrap();
+        assert_eq!(s.kind, Native::Oracle("h:1521/x".into()));
+        assert_eq!((&*s.user, &*s.password), ("u", "p"));
+        assert!(!format!("{s:?}").contains("\"p\""));
+        let r = db(
+            "Driver={Oracle in OraClient19Home1};DBQ=orcl;UID=u",
+            "売上 表",
+            "3",
+        )
+        .unwrap();
+        assert_eq!(r.sql, "SELECT * FROM \"売上 表\"");
+        let bad = "Provider=OraOLEDB.Oracle;Data Source=\"(DESCRIPTION=(SECURITY=(MY_WALLET_DIRECTORY=\\\\x\\y)))\"";
+        assert!(db(bad, "select 1", "2").is_err());
     }
 
     #[test]

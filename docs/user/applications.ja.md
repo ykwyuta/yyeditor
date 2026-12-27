@@ -176,6 +176,7 @@ yyfilemanager のジョブ・索引・操作記録は共通設定フォルダの
 | Mermaid・KaTeX | MIT。ライセンスとバージョンは [プレビューのアセット](../../crates/yy-preview/assets/) に収録 |
 | d3 | [ISC](../../crates/yy-preview/assets/LICENSE-d3.txt) |
 | EBCDIC の変換表 | Unicode License V3（ICU の対応表から生成） |
+| Oracle の接続（oracledb） | UPL-1.0 または Apache-2.0。[ライセンス](../../vendor/oracledb/LICENSE.txt) |
 | Microsoft Edge WebView2 Loader | Microsoft WebView2 SDK のライセンス。上記の追加の許可を参照 |
 
 広告ブロックには Brave の adblock クレート（MPL-2.0）を使用します。その他の依存ライブラリのライセンスは Cargo の依存情報を参照してください。

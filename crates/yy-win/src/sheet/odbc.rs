@@ -6,9 +6,9 @@ use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 
 use yy_sheet::pivot::Key;
-use yy_sheet::pivot::data::Given;
+use yy_sheet::pivot::data::{Given, dated};
 
-use super::dbread::{MAX_CELLS, MAX_COLS, MAX_ROWS, Res, STEP, dated};
+use super::dbread::{MAX_CELLS, MAX_COLS, MAX_ROWS, Res, STEP};
 
 type Handle = *mut c_void;
 

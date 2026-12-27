@@ -45,6 +45,18 @@ pub struct Given {
     pub keys: Vec<Key>,
 }
 
+/// 日付の番号（1899 年 12 月 30 日が 0）を、Excel の番号にする。番号にできない昔の日付は `None`。
+pub fn dated(n: f64) -> Option<Key> {
+    // Excel の番号は、1900 年 2 月まで 1 日ずれている
+    let n = if n < 61.0 { n - 1.0 } else { n };
+    match n {
+        n if n >= 0.0 => Some(Key::Date(n)),
+        // 時刻だけの値は 1899 年 12 月 30 日になる
+        n if n >= -1.0 => Some(Key::Date(n + 1.0)),
+        _ => None,
+    }
+}
+
 /// 読んだ列を、もとの表の列にする。空・同じ名前の見出しは、番号を付けて分ける。
 pub(crate) fn of_given(list: Vec<Given>, sys: DateSystem) -> io::Result<Vec<Col>> {
     let rows = list.first().map_or(0, |c| c.keys.len());

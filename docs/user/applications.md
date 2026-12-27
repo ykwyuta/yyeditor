@@ -176,6 +176,7 @@ Bundled third-party materials retain their own licenses. The country and state o
 | Mermaid / KaTeX | MIT; licenses and versions are included in the [preview assets](../../crates/yy-preview/assets/) |
 | d3 | [ISC](../../crates/yy-preview/assets/LICENSE-d3.txt) |
 | EBCDIC conversion tables | Unicode License V3; generated from ICU mappings |
+| Oracle connections (oracledb) | UPL-1.0 or Apache-2.0; see the [license](../../vendor/oracledb/LICENSE.txt) |
 | Microsoft Edge WebView2 Loader | Microsoft WebView2 SDK license; see the additional permission above |
 
 Ad blocking uses Brave's adblock crate (MPL-2.0). Refer to Cargo dependency metadata for the licenses of other dependencies.

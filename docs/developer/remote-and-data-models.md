@@ -85,6 +85,11 @@ Excelと同じく候補の中から選びます（10点を超えるデータは�
 [ruby](../../crates/yy-sheet/src/ruby.rs)は`.xlsx`のふりがなで、セルの文字が変わらない間だけ使い、`.xlsx`・`.yys`に保存します。
 出す・出さないと置き方は`Look`にあり、`.yys`では後から足した記録（`Ext15`）に分けて置きます。
 データ テーブル・シナリオは[whatif](../../crates/yy-sheet/src/whatif.rs)、データベースの表・接続は、利用者が更新を選んだときだけつなぎます。
+接続の文字列の確かめと読み替えは[db](../../crates/yy-sheet/src/pivot/db.rs)、SQL ServerとOracleの読み取りは[yy-db](../../crates/yy-db/src/lib.rs)です。
+yy-dbは独立yydbmanagerと同じ版のtiberius-ngとoracledbを使います。oracledbは、aws-lcを外してRustCryptoを使うように直した
+[写し](../../vendor/oracledb/YYEDITOR-PATCH.md)です。yysheetの実行ファイルだけが`db`機能で取り込み、`run_sheet`に関数として渡します。
+Access・DSN・ほかのODBCは、[dbread](../../crates/yy-win/src/sheet/dbread.rs)（ADO）と[odbc](../../crates/yy-win/src/sheet/odbc.rs)がWindowsのドライバーで読みます。
+実物のサーバーでの確認は、環境変数`YY_DB_LIVE`に「接続の文字列;;SQL;;利用者;;パスワード」を並べて`cargo test -p yy-db reads_live`で行います。
 [chart](../../crates/yy-sheet/src/chart/mod.rs)は参照だけを持つグラフのモデル、
 [chart/layout](../../crates/yy-sheet/src/chart/layout.rs)は描く図形を求める計算で、描画は`yy-ui-win`の`grid`が行います。
 読んだグラフは元のXMLも持ち、書き戻すときは参照だけを置き換えます。
