@@ -173,7 +173,7 @@ pub(super) fn places(vml: &str, out: &mut Notes) {
 }
 
 /// 位置の決まっていないメモの枠（Excel の標準の大きさ）。
-fn place(n: &Note, row: u64) -> NoteBox {
+pub(crate) fn place(n: &Note, row: u64) -> NoteBox {
     n.place.unwrap_or_else(|| {
         let up = if row == 0 { 0 } else { -1 };
         let lines = n.shown_text().lines().count().clamp(4, 20) as i32;

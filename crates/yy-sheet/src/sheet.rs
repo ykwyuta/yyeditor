@@ -1247,6 +1247,8 @@ pub struct Workbook {
     pub caches: Arc<Vec<crate::pivot::Cache>>,
     /// スライサーのもとなど、ブックの拡張の設定（`<ext>` の全体）
     pub exts: Arc<Vec<crate::extra::Frag>>,
+    /// 外部データの接続と、データ モデル（中身は変えずに残す。XML はブックの拡張の設定）
+    pub outside: Option<Arc<crate::extra::Frag>>,
     /// ブックの保護
     pub protect: Option<Arc<crate::extra::BookProtect>>,
     /// ファイルの場所（保存していなければ `None`。`CELL("filename")` 用）
@@ -1346,6 +1348,7 @@ impl Default for Workbook {
             table_looks: Arc::default(),
             caches: Arc::default(),
             exts: Arc::default(),
+            outside: None,
             protect: None,
             file: None,
         }

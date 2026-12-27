@@ -774,6 +774,11 @@ fn writes_every_chart_kind() {
     };
     let mut charts = Vec::new();
     for k in ChartKind::ALL {
+        if matches!(k, ChartKind::Stock | ChartKind::Surface) {
+            // 列が足りない（株価・等高線は stock_surface_and_split_pies で確かめる）
+            assert!(from_selection(&b, &ctx, 0, area, k).is_err());
+            continue;
+        }
         let mut c = from_selection(&b, &ctx, 0, area, k).unwrap();
         c.x_title = "横 <軸>".into();
         charts.push(c);
@@ -1543,4 +1548,35 @@ fn stock_surface_and_split_pies() {
             .filter(|c| c.kind == ChartKind::Map);
         assert!(maps.clone().count() > 0 && maps.clone().all(|c| c.geo.is_some()));
     }
+}
+
+/// ヘッダーの画像を足したブックを書く（`YY_HEAD` のフォルダーの `end.xlsx` から。Excel で確かめる）。
+#[test]
+fn adds_header_pictures() {
+    use super::headpic::{Spot, list, put};
+    let Ok(dir) = std::env::var("YY_HEAD") else {
+        return;
+    };
+    let dir = std::path::Path::new(&dir);
+    let ctx = Context::new(1 << 30, std::env::temp_dir());
+    let mut l = open(&ctx, &dir.join("end.xlsx"), &mut |_, _| true).unwrap();
+    let x = Arc::make_mut(&mut l.book.sheets[0].extra);
+    let old = list(x.head_images.as_ref());
+    assert_eq!(old.len(), 3);
+    let at = Spot {
+        page: 2,
+        footer: true,
+        side: 1,
+    };
+    let m = old[1].media.clone();
+    x.head_images = put(x.head_images.as_ref(), at, Some((m.clone(), (90.0, 30.0))));
+    x.head_images = put(x.head_images.as_ref(), old[0].at, None);
+    x.print.first = true;
+    x.print.heads[2].1 = "&Cfirst &G".into();
+    save(&ctx, &l.book, 0, &dir.join("one1.xlsx"), &mut |_, _| true).unwrap();
+    let mut b = l.book;
+    let x = Arc::make_mut(&mut b.sheets[0].extra);
+    x.head_images = put(None, Spot::default(), Some((m, (50.0, 50.0))));
+    x.print.heads[0].0 = "&L&G".into();
+    save(&ctx, &b, 0, &dir.join("one2.xlsx"), &mut |_, _| true).unwrap();
 }

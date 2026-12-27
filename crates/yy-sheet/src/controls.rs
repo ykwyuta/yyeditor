@@ -717,7 +717,7 @@ impl Draw {
         }
     }
 
-    fn body(&mut self, body: Option<Body>, b: Box4, anchor: u8) {
+    pub(crate) fn body(&mut self, body: Option<Body>, b: Box4, anchor: u8) {
         let Some(mut body) = body else { return };
         body.anchor = body.anchor.max(anchor);
         self.out.push(Item::Text {

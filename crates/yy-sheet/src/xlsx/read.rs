@@ -385,6 +385,7 @@ pub fn open(ctx: &Context, path: &Path, progress: Progress<'_>) -> io::Result<Lo
         caches,
         exts,
         ns,
+        model,
     } = workbook(&b, &mut lost)?;
     let mut font = None;
     let (look, theme_xml) = match part("theme").map(|p| zip.read(&p, MAX_PART)).transpose()? {
@@ -434,10 +435,10 @@ pub fn open(ctx: &Context, path: &Path, progress: Progress<'_>) -> io::Result<Lo
             }
         }
     }
+    let mut outside = false;
     for r in &links {
         match r.kind.as_str() {
-            "connections" => lost.add("外部データの接続"),
-            "customXml" | "powerPivotData" => {}
+            "connections" => outside = true,
             _ => {}
         }
     }
@@ -489,6 +490,7 @@ pub fn open(ctx: &Context, path: &Path, progress: Progress<'_>) -> io::Result<Lo
         table_looks: Arc::new(xfs.tables.clone()),
         caches: Arc::default(),
         exts: Arc::default(),
+        outside: None,
         protect: protect.map(Arc::new),
         file: None,
     };
@@ -619,6 +621,36 @@ pub fn open(ctx: &Context, path: &Path, progress: Progress<'_>) -> io::Result<Lo
             }
         }
     }
+    if outside {
+        // 接続の設定と、その使う部品（データ モデル・クエリー）
+        let mut f = crate::extra::Frag {
+            xml: "".into(),
+            links: Vec::new(),
+        };
+        let mut all = true;
+        for r in &links {
+            if !matches!(&*r.kind, "connections" | "powerPivotData" | "customXml") {
+                continue;
+            }
+            match media.target(&zip, r, 0)? {
+                Some(to) => f.links.push(crate::shape::Link {
+                    kind: r.full.clone(),
+                    to,
+                }),
+                None => all = false,
+            }
+        }
+        if let Some(e) = &model
+            && let Some(x) = media.frag(&zip, e, &ns, &links)?
+        {
+            f.xml = x.xml;
+        }
+        if all {
+            book.outside = Some(Arc::new(f));
+        } else {
+            lost.add("外部データの接続");
+        }
+    }
     let mut list = Vec::new();
     for e in exts {
         match media.frag(&zip, &e, &ns, &links)? {
@@ -698,6 +730,8 @@ struct BookInfo {
     /// スライサーなどの拡張と、囲む要素の名前空間の宣言
     exts: Vec<Elem>,
     ns: Vec<(String, String)>,
+    /// データ モデルの拡張
+    model: Option<Elem>,
 }
 
 /// シートの部品のほかの部品（メモ・コントロール・ピボットテーブルなど）を読む。
@@ -823,6 +857,7 @@ fn workbook(b: &[u8], lost: &mut Lost) -> io::Result<BookInfo> {
         caches,
         exts,
         ns,
+        model,
     } = &mut info;
     let mut x = Xml::new(b);
     let mut top = false;
@@ -849,6 +884,10 @@ fn workbook(b: &[u8], lost: &mut Lost) -> io::Result<BookInfo> {
                     if let (Some(id), Some(r)) = (t.num("cacheId"), t.rel("id")) {
                         caches.push((id, r.into_owned()));
                     }
+                }
+                "ext" if t.raw("uri") == Some("{FCE2AD5D-F65C-4FA6-A056-5C36A1767C68}") => {
+                    let head = Elem::of(&t);
+                    *model = Some(x.tree(head)?);
                 }
                 "ext" if t.raw("uri").is_some_and(slicer_ext) => {
                     let head = Elem::of(&t);

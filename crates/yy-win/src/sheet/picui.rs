@@ -147,6 +147,37 @@ fn picture(bytes: Vec<u8>, look: &shape::Look) -> Option<(Object, (f64, f64))> {
     Some((shape::picture(ext, bytes, size, look), size))
 }
 
+/// 画像の元の大きさ（ポイント）。
+pub(super) fn points(m: &shape::Media) -> Option<(f32, f32)> {
+    let (w, h) = natural(&m.ext, &m.bytes)?;
+    Some(((w / PT) as f32, (h / PT) as f32))
+}
+
+/// 画像のファイルを 1 つ選んで読む。
+pub(super) fn choose_media(owner: HWND) -> Option<(Arc<shape::Media>, (f32, f32))> {
+    let p = pick_images(owner)?.into_iter().next()?;
+    let read = || -> std::result::Result<_, String> {
+        let bytes = read_image(&p)?;
+        let (ext, bytes) = match shape::image_type(&bytes) {
+            Some(e) => (e, bytes),
+            None => ("png", to_png(&bytes).map_err(|_| "読めない形式です")?),
+        };
+        let m = shape::Media {
+            ext: ext.into(),
+            bytes,
+        };
+        let size = points(&m).ok_or("読めない形式です")?;
+        Ok((Arc::new(m), size))
+    };
+    match read() {
+        Ok(x) => Some(x),
+        Err(e) => {
+            error_box(owner, &format!("{}\n{e}", p.display()));
+            None
+        }
+    }
+}
+
 /// クリップボードの DIB を、BMP のファイルの形にする。
 fn dib_file(dib: Vec<u8>) -> Option<Vec<u8>> {
     let n = |i: usize, len: usize| -> Option<u64> {

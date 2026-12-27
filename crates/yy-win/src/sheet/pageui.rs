@@ -2,11 +2,13 @@
 
 use yy_sheet::extra::Print;
 use yy_sheet::page;
+use yy_sheet::shape::Link;
 use yy_sheet::style::Rect;
+use yy_sheet::xlsx::headpic::{self, Spot};
 
 use super::form::{Answers, Form};
 use super::ruleui::{parse_ranges, ranges_text};
-use super::{previewui, printui, *};
+use super::{picui, previewui, printui, *};
 
 pub(super) const ID_PAGE: u16 = 800;
 pub(super) const ID_MARGINS: u16 = 801;
@@ -57,8 +59,14 @@ const ERRORS: [(&str, &str); 4] = [
     ("NA", "#N/A"),
 ];
 
+const NOTES: [(&str, &str); 3] = [
+    ("", "印刷しない"),
+    (printui::AT_END, "シートの末尾にまとめて"),
+    (printui::DISPLAYED, "表示しているメモを、その場所に"),
+];
+
 /// 記号の説明。
-const CODES: &str = "&&P ページ番号　&&N ページ数　&&D 日付　&&T 時刻　&&F ファイル名　&&A シート名　&&Z フォルダー\n&&B 太字　&&I 斜体　&&U 下線　&&14 大きさ　&&\"游明朝,太字\" フォント　&&KFF0000 色　&&&& は「&&」";
+const CODES: &str = "&&P ページ番号　&&N ページ数　&&D 日付　&&T 時刻　&&F ファイル名　&&A シート名　&&Z フォルダー　&&G 画像\n&&B 太字　&&I 斜体　&&U 下線　&&14 大きさ　&&\"游明朝,太字\" フォント　&&KFF0000 色　&&&& は「&&」";
 
 /// ダイアログの持ち主と、今の設定。
 fn start() -> Option<(HWND, Print)> {
@@ -205,9 +213,12 @@ fn head_dialog() {
     // どのページのものを変えるか
     let mut which = 0;
     let mut now = p.clone();
+    let Some(mut images) = with(|a| a.sheet().extra.head_images.clone()) else {
+        return;
+    };
     loop {
         let mut f = Form::new("ヘッダーとフッター");
-        f.note(CODES, 2);
+        f.note(CODES, 4);
         let pair = &now.heads[which];
         let (top, bottom) = (page::head_parts(&pair.0), page::head_parts(&pair.1));
         let sides = ["左", "中央", "右"];
@@ -229,6 +240,7 @@ fn head_dialog() {
         let names = ["ふつうのページ", "偶数のページ", "先頭のページ"];
         let page = f.choice("編集するページ", &names, which);
         let other = f.button("このページに切り替え(&W)");
+        let picture = f.button("画像(&G)...");
         let Some(a) = f.show(owner, &|_| Ok(())) else {
             return;
         };
@@ -270,15 +282,97 @@ fn head_dialog() {
             }
             continue;
         }
-        put(|p| {
-            p.heads = now.heads;
-            p.first = now.first;
-            p.odd_even = now.odd_even;
-            p.no_scale = now.no_scale;
-            p.no_align = now.no_align;
+        if a.button == Some(picture) {
+            picture_dialog(owner, which, &mut now, &mut images);
+            continue;
+        }
+        with(|a| {
+            a.extra_edit(|x| {
+                x.head_images = images;
+                let p = &mut x.print;
+                p.heads = now.heads;
+                p.first = now.first;
+                p.odd_even = now.odd_even;
+                p.no_scale = now.no_scale;
+                p.no_align = now.no_align;
+            });
+            a.pages.preview.touch();
         });
         return;
     }
+}
+
+/// ヘッダー・フッターの画像を置く・消す・大きさを変える。
+fn picture_dialog(owner: HWND, page: usize, p: &mut Print, images: &mut Option<Link>) {
+    let list = headpic::list(images.as_ref());
+    let here = |i: usize| Spot {
+        page,
+        footer: i > 2,
+        side: i % 3,
+    };
+    let of = |i: usize| list.iter().find(|x| x.at == here(i));
+    let cm = |pt: f32| f64::from((pt / 72.0 * 254.0).round()) / 100.0;
+    let names: Vec<String> = (0..6)
+        .map(|i| {
+            let part = ["ヘッダー", "フッター"][i / 3];
+            let name = format!("{part}の{}", ["左", "中央", "右"][i % 3]);
+            match of(i) {
+                Some(x) => format!("{name}（{} × {} cm の画像）", cm(x.size.0), cm(x.size.1)),
+                None => name,
+            }
+        })
+        .collect();
+    let mut f = Form::new("ヘッダー・フッターの画像");
+    let first = (0..6).find(|i| of(*i).is_some()).unwrap_or(0);
+    let place = f.choice("場所", &names, first);
+    let high = f.text("高さ（cm。空なら元の大きさ）", "");
+    let size = f.button("高さだけを変える(&H)");
+    let drop = f.button("画像を消す(&D)");
+    f.ok("画像を選ぶ...");
+    let limits = |a: &Answers| match a.number(high, "高さ")? {
+        Some(n) if !(0.05..=100.0).contains(&n) => {
+            Err("高さは 0.05〜100 cm で入れてください。".to_owned())
+        }
+        n => Ok(n.map(|n| (n * CM * 72.0) as f32)),
+    };
+    let Some(a) = f.show(owner, &|a| limits(a).map(|_| ())) else {
+        return;
+    };
+    let high = match limits(&a) {
+        Ok(h) => h,
+        Err(e) => return info_box(owner, &e),
+    };
+    let i = a.pick(place);
+    let fit = |(w, h): (f32, f32)| match high {
+        Some(n) => (w * n / h.max(0.01), n),
+        None => (w, h),
+    };
+    let new = if a.button == Some(drop) || a.button == Some(size) {
+        let Some(x) = of(i) else {
+            return info_box(owner, "その場所には、画像がありません。");
+        };
+        let natural = picui::points(&x.media).unwrap_or(x.size);
+        let base = if high.is_none() { natural } else { x.size };
+        (a.button == Some(size)).then(|| (x.media.clone(), fit(base)))
+    } else {
+        match picui::choose_media(owner) {
+            Some((m, s)) => Some((m, fit(s))),
+            None => return,
+        }
+    };
+    // 文字列の「&G」も合わせる
+    let pair = &mut p.heads[page];
+    let text = if i > 2 { &mut pair.1 } else { &mut pair.0 };
+    let mut parts = page::head_parts(text);
+    let part = &mut parts[i % 3];
+    let has = part.contains("&G") || part.contains("&g");
+    if new.is_none() {
+        *part = part.replace("&G", "").replace("&g", "");
+    } else if !has {
+        part.push_str("&G");
+    }
+    *text = page::head_text(&parts);
+    *images = headpic::put(images.as_ref(), here(i), new);
 }
 
 fn title_dialog() {
@@ -306,6 +400,9 @@ fn title_dialog() {
     let names = ERRORS.map(|e| e.1);
     let at = ERRORS.iter().position(|e| e.0 == p.errors).unwrap_or(0);
     let errors = f.choice("エラーの値", &names, at);
+    let names = NOTES.map(|e| e.1);
+    let at = NOTES.iter().position(|e| e.0 == p.notes).unwrap_or(0);
+    let notes = f.choice("メモ・コメント", &names, at);
     ask(owner, &f, &p, |a, p| {
         p.area = match a.text(area).trim() {
             "" => Vec::new(),
@@ -335,6 +432,7 @@ fn title_dialog() {
         p.mono = a.on(mono);
         p.draft = a.on(draft);
         p.errors = ERRORS[a.pick(errors)].0.into();
+        p.notes = NOTES[a.pick(notes)].0.into();
         Ok(())
     });
 }

@@ -21,11 +21,16 @@ use windows::Win32::UI::Shell::SHCreateStreamOnFileEx;
 use yy_sheet::extra::Print;
 use yy_sheet::page::{self, Page, Plan, Sizes, Values};
 use yy_sheet::style::{LineStyle, Rect};
+use yy_sheet::xlsx::headpic;
 
 use super::form::Form;
-use super::paint::{Band, ChartBox, Heads, PageArt, PrintJob};
+use super::paint::{Band, ChartBox, HeadArt, Heads, NoteLine, PageArt, PrintJob};
 use super::*;
 use crate::term::printer::{PDF_PRINTER, default_printer};
+
+/// メモの印刷の仕方（`.xlsx` の値）。
+pub(super) const AT_END: &str = "atEnd";
+pub(super) const DISPLAYED: &str = "asDisplayed";
 
 /// 文字がはみ出す列を探す行の数。
 const SPILL_ROWS: u64 = 5000;
@@ -66,6 +71,14 @@ pub(super) struct SheetPages {
     first: i64,
     /// 印刷する範囲の右端
     right: u32,
+    /// 表のあとに出す、メモの一覧のページ
+    notes: Vec<Vec<NoteLine>>,
+}
+
+impl SheetPages {
+    fn len(&self) -> usize {
+        self.plan.pages.len() + self.notes.len()
+    }
 }
 
 /// 印刷するページの全体。
@@ -75,15 +88,15 @@ pub(super) struct Pages {
 
 impl Pages {
     pub(super) fn len(&self) -> usize {
-        self.sheets.iter().map(|s| s.plan.pages.len()).sum()
+        self.sheets.iter().map(SheetPages::len).sum()
     }
 
     fn at(&self, mut n: usize) -> Option<(&SheetPages, usize)> {
         for s in &self.sheets {
-            if n < s.plan.pages.len() {
+            if n < s.len() {
                 return Some((s, n));
             }
-            n -= s.plan.pages.len();
+            n -= s.len();
         }
         None
     }
@@ -145,6 +158,14 @@ impl App {
         for c in corners.chain(s.shapes.iter().map(|o| &o.to)) {
             rows = rows.max(c.row + 1);
             cols = cols.max(c.col + 1);
+        }
+        if s.extra.print.notes == DISPLAYED {
+            let shown = |n: &&Arc<yy_sheet::extra::Note>| n.shown && n.posts.is_empty();
+            for ((row, col), n) in s.extra.notes.iter().filter(|(_, n)| shown(n)) {
+                let f = n.frame(*row);
+                rows = rows.max(row.saturating_add_signed(i64::from(f[3].0)) + 1);
+                cols = cols.max(col.saturating_add_signed(f[2].0) + 1);
+            }
         }
         for m in s.merges.iter() {
             rows = rows.max(m.bottom + 1);
@@ -322,13 +343,18 @@ impl App {
         let mut out = Pages { sheets: Vec::new() };
         let mut next = 1i64;
         for sheet in list {
-            let made = self.with_page(sheet, |a| a.plan_sheet(only)).flatten();
-            let Some((print, plan, right)) = made else {
+            let made = self.with_page(sheet, |a| {
+                let (print, plan, right) = a.plan_sheet(only)?;
+                let notes = a.note_pages(&print, &plan);
+                Some((print, plan, right, notes))
+            });
+            let Some((print, plan, right, notes)) = made.flatten() else {
                 continue;
             };
             let first = print.first_page.map_or(next, i64::from);
-            next = first + plan.pages.len() as i64;
+            next = first + (plan.pages.len() + notes.len()) as i64;
             out.sheets.push(SheetPages {
+                notes,
                 sheet,
                 print,
                 plan,
@@ -416,6 +442,10 @@ impl App {
             ..PageArt::default()
         };
         self.page_edges(s, i, values, &mut art);
+        if let Some(n) = i.checked_sub(s.plan.pages.len()) {
+            art.notes.clone_from(&s.notes[n]);
+            return art;
+        }
         if art.only_pictures {
             art.scale = 1.0;
             self.size_px = (room.0 as i32, room.1 as i32);
@@ -523,6 +553,10 @@ impl App {
             self.place_charts();
             std::mem::take(&mut self.painter.charts)
         };
+        let mut charts = charts;
+        if p.notes == DISPLAYED {
+            self.paper_notes(&mut charts);
+        }
         Band {
             rows: std::mem::take(&mut self.rows),
             cols: std::mem::take(&mut self.cols),
@@ -532,22 +566,173 @@ impl App {
         }
     }
 
+    /// いつも表示しているメモの枠を、表の部分に足す。
+    fn paper_notes(&self, out: &mut Vec<ChartBox>) {
+        let s = self.sheet();
+        if s.view.rows.is_some() {
+            return;
+        }
+        let (dx, dy) = (
+            -self.cols_width(0, self.left),
+            -self.rows_height(0, self.top),
+        );
+        let (w, h) = (self.size_px.0 as f32, self.size_px.1 as f32);
+        let shown = |n: &&Arc<yy_sheet::extra::Note>| n.shown && n.posts.is_empty();
+        for ((row, col), n) in s.extra.notes.iter().filter(|(_, n)| shown(n)) {
+            let f = n.frame(*row);
+            let x = |i: usize| {
+                let c = col.saturating_add_signed(f[i].0);
+                dx + self.cols_width(0, c) + f[i].1 as f32
+            };
+            let y = |i: usize| {
+                let r = row.saturating_add_signed(i64::from(f[i].0));
+                dy + self.painter.row_h + self.rows_height(0, r) + f[i].1 as f32
+            };
+            let at = (x(0), y(1), x(2).max(x(0) + 20.0), y(3).max(y(1) + 12.0));
+            // セルの右上から、枠の角へ引く線
+            let from = (
+                dx + self.cols_width(0, col + 1),
+                dy + self.painter.row_h + self.rows_height(0, *row),
+            );
+            let all = (
+                at.0.min(from.0),
+                at.1.min(from.1),
+                at.2.max(from.0),
+                at.3.max(from.1),
+            );
+            if all.2 < 0.0 || all.3 < 0.0 || all.0 > w || all.1 > h {
+                continue;
+            }
+            let to = if from.0 < at.0 { at.0 } else { at.2 };
+            let mut items = vec![yy_sheet::shape::layout::Item::Line {
+                points: vec![(from.0 - at.0, from.1 - at.1), (to - at.0, 0.0)],
+                closed: false,
+                width: 0.75,
+                color: 0,
+                alpha: 1.0,
+                dash: Default::default(),
+            }];
+            items.extend(n.drawn((at.2 - at.0, at.3 - at.1)));
+            out.push(ChartBox {
+                at,
+                clip: None,
+                content: super::paint::Picture::Shape(Arc::new(items)),
+                marks: None,
+            });
+        }
+    }
+
+    /// 表のあとに出す、メモの一覧（「シートの末尾」のとき）。
+    fn note_pages(&self, p: &Print, plan: &Plan) -> Vec<Vec<NoteLine>> {
+        let s = self.sheet();
+        if p.notes != AT_END || self.chart_sheet() {
+            return Vec::new();
+        }
+        let seen = |row: u64, col: u32| {
+            plan.pages.iter().any(|p| {
+                let mut rows = p.rows.0..=p.rows.1;
+                (p.cols.0..=p.cols.1).contains(&col)
+                    && if s.view.rows.is_some() {
+                        rows.any(|r| s.source_row(r) == row)
+                    } else {
+                        rows.contains(&row)
+                    }
+            })
+        };
+        // （左の見出し, 文字）
+        let mut parts: Vec<(&str, String)> = Vec::new();
+        for ((row, col), n) in &s.extra.notes {
+            if !seen(*row, *col) {
+                continue;
+            }
+            if !parts.is_empty() {
+                parts.push(("", String::new()));
+            }
+            parts.push(("セル:", format!("{}{}", yy_sheet::col_name(*col), row + 1)));
+            if n.posts.is_empty() {
+                parts.push(("メモ:", n.text.replace('\r', "")));
+            }
+            for (i, c) in n.posts.iter().enumerate() {
+                let label = if i == 0 { "コメント:" } else { "返信:" };
+                let time = super::cellui::local_time(&c.time);
+                parts.push((label, format!("{}\n{}\n{time}", c.author, c.text)));
+            }
+        }
+        if parts.is_empty() {
+            return Vec::new();
+        }
+        let paper = page::paper_size(p);
+        let m = page::margins(p);
+        let font = self.sheet_font().map(|f| (f.0.to_owned(), f.1));
+        let font = font.as_ref();
+        let label = (parts.iter().map(|x| x.0).collect::<HashSet<_>>().iter())
+            .map(|t| self.painter.note_width(t, font))
+            .fold(0.0, f32::max);
+        let left = m[0] + label;
+        let x = left + 4.0;
+        let step = self.row_px(1.0).max(8.0);
+        let bottom = (paper.1 - m[3]).max(m[2] + step);
+        let mut out = vec![Vec::new()];
+        let mut y = m[2];
+        for (label, text) in parts {
+            let lines = self.painter.note_lines(&text, font, paper.0 - m[1] - x);
+            for (i, text) in lines.into_iter().enumerate() {
+                if y + step > bottom + 0.01 {
+                    if out.len() >= page::MAX_PAGES {
+                        return out;
+                    }
+                    out.push(Vec::new());
+                    y = m[2];
+                }
+                let Some(page) = out.last_mut() else { break };
+                let mut put = |at: f32, text: String, label: bool| {
+                    if !text.is_empty() {
+                        page.push(NoteLine {
+                            at: (at, y),
+                            text,
+                            label,
+                        });
+                    }
+                };
+                if i == 0 {
+                    put(left, label.to_owned(), true);
+                }
+                put(x, text, false);
+                y += step;
+            }
+        }
+        out
+    }
+
     /// ヘッダーとフッター。
     fn page_edges(&self, s: &SheetPages, i: usize, values: &Values, art: &mut PageArt) {
         let p = &s.print;
         let m = page::margins(p);
-        let pair = match () {
-            _ if p.first && i == 0 => &p.heads[2],
-            _ if p.odd_even && values.page % 2 == 0 => &p.heads[1],
-            _ => &p.heads[0],
+        let kind = match () {
+            _ if p.first && i == 0 => 2,
+            _ if p.odd_even && values.page % 2 == 0 => 1,
+            _ => 0,
         };
+        let pair = &p.heads[kind];
+        let images = headpic::list(self.sheet().extra.head_images.as_ref());
         let own = 0.7 * page::INCH as f32;
         let (l, r) = if p.no_align { (own, own) } else { (m[0], m[1]) };
         for (text, footer) in [(&pair.0, false), (&pair.1, true)] {
             if text.is_empty() {
                 continue;
             }
+            let mut pictures = [None, None, None];
+            for x in &images {
+                if x.at.page == kind && x.at.footer == footer {
+                    pictures[x.at.side] = Some(HeadArt {
+                        media: x.media.clone(),
+                        size: x.size,
+                        crop: x.crop,
+                    });
+                }
+            }
             art.heads.push(Heads {
+                pictures,
                 runs: page::head_runs(text, values),
                 sides: (l, art.paper.0 - r),
                 edge: if footer { art.paper.1 - m[5] } else { m[4] },

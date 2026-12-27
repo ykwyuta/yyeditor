@@ -2,6 +2,8 @@
 
 use std::io;
 
+use yy_sheet::links;
+use yy_sheet::pivot::outside::Origin;
 use yy_sheet::pivot::pick::{self, CAPTIONS, DATES, MEASURES, Spot, TOPS, Test};
 use yy_sheet::pivot::table::{FUNCS, NEXT, PREV, SHOWS};
 use yy_sheet::pivot::{self, By, Data, Func, Key, Show, Source, Table, VALUES};
@@ -1286,29 +1288,143 @@ fn details() {
     });
 }
 
+/// 説明の行の数。
+fn lines(t: &str) -> i16 {
+    let wide = |c: char| if c.is_ascii() { 1 } else { 2 };
+    (t.chars().map(wide).sum::<usize>().div_ceil(48) + 1).clamp(1, 7) as i16
+}
+
+/// ブックの外のデータを読み直す（読むファイルを、利用者が確かめてから）。
+fn refresh_outside(frame: HWND, id: u32, from: &Origin) -> bool {
+    let shown = |t: &str| with(|a| links::path_of(t, a.doc.path.as_deref())).flatten();
+    let (path, place, about) = match from {
+        Origin::File { target, place } => {
+            let p = shown(target);
+            let text = match &p {
+                // 長い場所は、区切りで折り返す
+                Some(p) => {
+                    let p = p.display().to_string().replace('/', "\\");
+                    format!("もとのデータ: {}", p.replace('\\', "\\\u{200B}"))
+                }
+                None => format!("もとのデータ: {target}（この場所は読めません）"),
+            };
+            (p, place.clone(), text)
+        }
+        Origin::Other(t) => (
+            None,
+            pivot::outside::Place::default(),
+            format!(
+                "もとのデータの接続: {t}。データベースなどには直接つなぎません。同じ見出しのデータを書き出したファイルを選んでください。"
+            ),
+        ),
+        _ => return false,
+    };
+    let names = with(|a| {
+        let b = &a.doc.book;
+        let d = pivot::data(b, id, false).ok()?;
+        let all = d.cols.iter().filter(|c| c.real);
+        Some(all.map(|c| c.name.to_string()).collect::<Vec<_>>())
+    });
+    let names = names.flatten().unwrap_or_default().join("、");
+    let mut f = Form::new("ブックの外のデータで更新");
+    f.note(&about, lines(&about));
+    let names = format!("使う列（1 行目の見出し）: {names}");
+    f.note(&names, lines(&names));
+    f.note(
+        "選んだファイルを今 1 回だけ読みます。もとの場所の設定は変わりません。",
+        1,
+    );
+    let other = path.is_some().then(|| f.button("ほかのファイル..."));
+    f.ok(if path.is_some() {
+        "読んで更新"
+    } else {
+        "ファイルを選ぶ..."
+    });
+    let Some(a) = f.show(frame, &|_| Ok(())) else {
+        return false;
+    };
+    let path = match path {
+        Some(p) if a.button.is_none() || a.button != other => p,
+        _ => match show_open(frame) {
+            Some(p) => p,
+            None => return false,
+        },
+    };
+    if !super::linkui::agreed(frame, &path) {
+        return false;
+    }
+    let from = match super::linkui::read_data(&path) {
+        Ok(b) => b,
+        Err(e) => {
+            info_box(frame, &format!("{}\n{e}。", path.display()));
+            return false;
+        }
+    };
+    with(|a| {
+        a.pivot_run(&|b, ctx, force| {
+            let at = pivot::outside::find(b, id, &from, ctx, &place)?;
+            pivot::outside::refresh_from(b, ctx, id, &from, at, force)
+        })
+    }) == Some(true)
+}
+
+fn origin(id: u32) -> Origin {
+    with(|a| pivot::outside::origin(&a.doc.book, id))
+        .and_then(io::Result::ok)
+        .unwrap_or(Origin::Inside)
+}
+
 fn refresh() {
     let Some(n) = now() else { return };
     let id = n.t.cache;
+    let from = origin(id);
+    if matches!(from, Origin::File { .. } | Origin::Other(_)) {
+        if refresh_outside(n.frame, id, &from) {
+            set_status("外のデータを読み直しました");
+        }
+        return;
+    }
     if with(|a| a.pivot_run(&|b, ctx, force| pivot::refresh(b, ctx, id, force))) == Some(true) {
         set_status("もとの表を読み直しました");
     }
 }
 
 fn refresh_all() {
-    with(|a| {
+    let Some((frame, ids)) = with(|a| {
         a.end_edit(true);
         let ids: Vec<u32> = a.doc.book.caches.iter().map(|c| c.id).collect();
-        if ids.is_empty() {
-            set_status("このブックには、ピボットテーブルがありません");
-            return;
+        (a.frame, ids)
+    }) else {
+        return;
+    };
+    if ids.is_empty() {
+        set_status("このブックには、ピボットテーブルがありません");
+        return;
+    }
+    let (mut inside, mut outside, mut models) = (Vec::new(), Vec::new(), 0);
+    for id in ids {
+        match origin(id) {
+            Origin::Inside => inside.push(id),
+            Origin::Model => models += 1,
+            o => outside.push((id, o)),
         }
-        let ok = a.pivot_run(&|b, ctx, force| {
-            ids.iter()
+    }
+    let ok = with(|a| {
+        a.pivot_run(&|b, ctx, force| {
+            inside
+                .iter()
                 .try_for_each(|id| pivot::refresh(b, ctx, *id, force))
-        });
-        if ok {
-            set_status("すべてのピボットテーブルを更新しました");
-        }
+        })
+    });
+    if ok != Some(true) {
+        return;
+    }
+    let done = (outside.iter())
+        .filter(|(id, o)| refresh_outside(frame, *id, o))
+        .count();
+    set_status(&match (outside.len() - done) + models {
+        0 => "すべてのピボットテーブルを更新しました".to_owned(),
+        n => format!("ピボットテーブルを更新しました（外のデータのもの {n} 個は、前のままです）"),
     });
 }
 

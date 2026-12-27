@@ -12,6 +12,7 @@ mod chartlook;
 pub(crate) mod cond;
 pub(crate) mod draw;
 pub(crate) mod extra;
+pub mod headpic;
 mod kept;
 mod notes;
 mod objects;
@@ -28,6 +29,7 @@ mod tests;
 
 pub(crate) use chartlook::reread;
 pub use chartlook::{change as change_chart, takes_trend};
+pub(crate) use notes::place as note_place;
 pub(crate) use objects::chart_frame;
 pub(crate) use parts::MAX_LINK_CELLS;
 pub use read::open;

@@ -253,7 +253,7 @@ pub struct Values {
 }
 
 /// 同じ書式の文字の続き。
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Run {
     pub text: String,
     /// フォント（なければシートの標準）
@@ -266,6 +266,8 @@ pub struct Run {
     /// 上付き（1）・下付き（-1）
     pub script: i8,
     pub color: u32,
+    /// 画像（`&G`）。`text` は 1 文字の目印
+    pub picture: bool,
 }
 
 const PLAIN: Run = Run {
@@ -278,6 +280,7 @@ const PLAIN: Run = Run {
     strike: false,
     script: 0,
     color: 0,
+    picture: false,
 };
 
 /// ヘッダー・フッターの文字列を、左・中央・右の文字にする。
@@ -371,7 +374,11 @@ pub fn head_runs(text: &str, v: &Values) -> [Vec<Run>; 3] {
                 }
                 now.size = Some((n as f32).clamp(1.0, 409.0));
             }
-            // 画像（`&G`）などは出さない
+            'G' => out[at].push(Run {
+                text: "\u{FFFC}".into(),
+                picture: true,
+                ..now.clone()
+            }),
             _ => {}
         }
     }

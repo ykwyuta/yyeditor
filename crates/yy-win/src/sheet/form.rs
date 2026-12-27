@@ -453,6 +453,13 @@ extern "system" fn form_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                     SendMessageW(h, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
                     return 0;
                 }
+                // 入れる所のないダイアログは、ほかのボタンではなく OK から始める
+                if (st.form.items.iter()).all(|(_, k)| matches!(k, Kind::Note(_)))
+                    && let Ok(h) = GetDlgItem(Some(hwnd), IDOK_ as i32)
+                {
+                    let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(h));
+                    return 0;
+                }
                 1
             }
             WM_COMMAND if GetWindowLongPtrW(hwnd, GWLP_USERDATA) != 0 => {

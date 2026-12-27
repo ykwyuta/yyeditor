@@ -536,3 +536,59 @@ fn formulas_in_pivots() {
         show(&book, &ctx)[5].starts_with("差|#NAME?") || show(&book, &ctx)[5].starts_with("差|")
     );
 }
+
+/// Excel が作った、外のデータをもとにしたブック（`YY_PIVOT_EXT`）を保存し、もとのファイルから計算し直す。
+#[test]
+fn outside_data() {
+    use crate::pivot::outside::{Origin, find, origin, refresh_from};
+    let Ok(dir) = std::env::var("YY_PIVOT_EXT") else {
+        return;
+    };
+    let dir = std::path::Path::new(&dir);
+    let ctx = Context::new(1 << 30, std::env::temp_dir());
+    let read = |n: &str| {
+        xlsx::open(&ctx, &dir.join(n), &mut |_, _| true)
+            .unwrap()
+            .book
+    };
+    let mut from = read("src.xlsx");
+    from.sheets[0].set(&ctx, 5, 0, Value::text("East")).unwrap();
+    from.sheets[0]
+        .set(&ctx, 5, 2, Value::Number(1000.0))
+        .unwrap();
+    let mut book = read("ext.xlsx");
+    let ids: Vec<u32> = book.caches.iter().map(|c| c.id).collect();
+    let mut files = 0;
+    for id in ids {
+        match origin(&book, id).unwrap() {
+            Origin::File { target, place } => {
+                assert!(
+                    target.ends_with("src.xlsx") && place.sheet == "Data",
+                    "{target}"
+                );
+                let at = find(&book, id, &from, &ctx, &place).unwrap();
+                refresh_from(&mut book, &ctx, id, &from, at, false).unwrap();
+                files += 1;
+            }
+            o => {
+                assert_eq!(o, Origin::Inside);
+                refresh(&mut book, &ctx, id, false).unwrap();
+            }
+        }
+    }
+    assert_eq!(files, 2);
+    let east = |name: &str| {
+        let s = book.sheets.iter().find(|s| *s.name == *name).unwrap();
+        s.get(&ctx, 3, 1).unwrap()
+    };
+    assert_eq!(east("Book"), Value::Number(1070.0));
+    assert_eq!(east("Ole"), Value::Number(1070.0));
+    let save = |b: &Workbook, n: &str| {
+        xlsx::save(&ctx, b, 0, &dir.join(n), &mut |_, _| true).unwrap();
+    };
+    save(&book, "one1.xlsx");
+    let model = read("model.xlsx");
+    let id = model.caches[0].id;
+    assert_eq!(origin(&model, id).unwrap(), Origin::Model);
+    save(&model, "one2.xlsx");
+}

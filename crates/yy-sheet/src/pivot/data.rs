@@ -208,6 +208,8 @@ pub struct Data {
     /// 計算アイテム
     pub made: Vec<Made>,
     root: Elem,
+    /// もとの場所の、ほかのブックへの関連（XML の順）
+    outs: Vec<Link>,
     /// 行ごとの値をまだ読んでいない
     pub empty: bool,
     /// 保存し直す必要がある
@@ -691,7 +693,7 @@ fn fmt_of(e: &Elem) -> Option<Arc<str>> {
 impl Data {
     /// 定義を読む（`rows` なら、行ごとの値も）。
     pub fn read(c: &Cache, sys: DateSystem, rows: bool) -> io::Result<Data> {
-        let root = Elem::parse(c.def.xml.as_bytes())?;
+        let mut root = Elem::parse(c.def.xml.as_bytes())?;
         let list = root.kid("cacheFields").map_or(&[][..], |f| &f.kids);
         if list.len() > MAX_FIELDS {
             return err("ピボットテーブルの列が多すぎます");
@@ -735,12 +737,21 @@ impl Data {
             cols.get(m.field)
                 .is_some_and(|c| c.group.is_none() && (m.x as usize) < c.keys().len())
         });
+        let mut outs = Vec::new();
+        for k in &mut root.kids {
+            source_links(k, &mut |id| {
+                let i: Option<usize> = id.strip_prefix(crate::shape::REL)?.parse().ok();
+                outs.push(c.def.links.get(i?)?.clone());
+                None
+            });
+        }
         let mut d = Data {
             cols,
             rows: 0,
             sys,
             made,
             recalc: false,
+            outs,
             root,
             empty: true,
             dirty: false,
@@ -828,6 +839,7 @@ impl Data {
             sys,
             made: Vec::new(),
             recalc: false,
+            outs: Vec::new(),
             root,
             empty: true,
             dirty: false,
@@ -840,6 +852,7 @@ impl Data {
     }
 
     pub(super) fn set_source(&mut self, e: Elem) {
+        self.outs.clear();
         match self.root.kids.iter_mut().find(|k| k.name == "cacheSource") {
             Some(s) => *s = e,
             None => self.root.kids.insert(0, e),
@@ -999,6 +1012,13 @@ impl Data {
                 })),
             });
         }
+        let mut outs = self.outs.iter();
+        for k in &mut root.kids {
+            source_links(k, &mut |_| {
+                links.push(outs.next()?.clone());
+                Some(format!("{}{}", crate::shape::REL, links.len() - 1))
+            });
+        }
         Cache {
             id,
             def: Frag {
@@ -1036,8 +1056,28 @@ impl Data {
         ctx: &Context,
         listed: &dyn Fn(usize) -> bool,
     ) -> io::Result<()> {
-        let (sheet, area) = place(self.source(), book)?;
-        let fresh = read_area(book, ctx, sheet, area, self.sys)?;
+        let sets = self.source().and_then(|s| s.kid("consolidation"));
+        let fresh = match sets {
+            Some(c) => consolidate(book, ctx, c, &self.cols, self.sys)?,
+            None => {
+                let (sheet, area) = place(self.source(), book)?;
+                read_area(book, ctx, sheet, area, self.sys)?
+            }
+        };
+        self.absorb(fresh, listed)
+    }
+
+    /// データ モデル・分析サービスのデータか。
+    pub(super) fn is_model(&self) -> bool {
+        self.root.kid("cacheHierarchies").is_some()
+    }
+
+    /// 読み直した列に入れ替える。
+    pub(super) fn absorb(
+        &mut self,
+        fresh: Vec<Col>,
+        listed: &dyn Fn(usize) -> bool,
+    ) -> io::Result<()> {
         let rows = fresh.first().map_or(0, |c| c.raw.len());
         let old = std::mem::take(&mut self.cols);
         let mut map = vec![None; old.len()];
@@ -1273,17 +1313,36 @@ impl Data {
     }
 }
 
+/// もとの場所の中の関連の番号を、順に渡して付け替える。
+fn source_links(e: &mut Elem, f: &mut dyn FnMut(&str) -> Option<String>) {
+    if !matches!(
+        &*e.name,
+        "cacheSource" | "worksheetSource" | "consolidation" | "rangeSets" | "rangeSet"
+    ) {
+        return;
+    }
+    let id = e.tag().rel("id").map(|v| v.into_owned());
+    if let Some(new) = id.and_then(|v| f(&v)) {
+        e.unset("r:id");
+        e.add_attrs(&format!(" r:id=\"{new}\""));
+    }
+    for k in &mut e.kids {
+        source_links(k, f);
+    }
+}
+
 fn source_ref(e: &Elem) -> Option<&Elem> {
     e.kid("worksheetSource")
 }
 
 /// もとの表の場所。
 pub(super) fn place(source: Option<&Elem>, book: &Workbook) -> io::Result<(usize, Rect)> {
+    const OUT: &str = "もとのデータがブックの外にあります。「更新」で、読むファイルを確かめてから読み直してください";
     let Some(w) = source.and_then(source_ref) else {
-        return err("もとのデータがブックの中の表ではないため、更新できません");
+        return err(OUT);
     };
     if w.tag().rel("id").is_some() {
-        return err("もとのデータがほかのブックにあるため、更新できません");
+        return err(OUT);
     }
     let (name, sheet, at) = (w.str("name"), w.str("sheet"), w.str("ref"));
     let find = |n: &str| {
@@ -1314,6 +1373,118 @@ pub(super) fn place(source: Option<&Elem>, book: &Workbook) -> io::Result<(usize
         (Some(i), Some(r)) => Ok((i, r)),
         _ => err(&format!("もとの表のシート「{sheet}」が見つかりません")),
     }
+}
+
+/// ほかのブックの表を読む（日付の数え方を、このブックに合わせる）。
+pub(super) fn read_other(
+    from: &Workbook,
+    ctx: &Context,
+    sheet: usize,
+    area: Rect,
+    sys: DateSystem,
+) -> io::Result<Vec<Col>> {
+    let mut cols = read_area(from, ctx, sheet, area, from.date_system)?;
+    if from.date_system != sys {
+        let shift = match sys {
+            DateSystem::D1900 => 1462.0,
+            _ => -1462.0,
+        };
+        for c in &mut cols {
+            for k in &mut c.raw {
+                if let Key::Date(n) = k {
+                    *n += shift;
+                }
+            }
+        }
+    }
+    Ok(cols)
+}
+
+/// 複数の範囲（統合）を、行・列・値・ページの列にする。列の名前は `old` のものを使う。
+fn consolidate(
+    book: &Workbook,
+    ctx: &Context,
+    c: &Elem,
+    old: &[Col],
+    sys: DateSystem,
+) -> io::Result<Vec<Col>> {
+    let pages: Vec<Vec<String>> = (c.kid("pages").into_iter().flat_map(|p| &p.kids))
+        .take(4)
+        .map(|p| p.kids.iter().map(|i| i.str("name")).collect())
+        .collect();
+    let names = ["行", "列", "値", "ページ1", "ページ2", "ページ3", "ページ4"];
+    let real: Vec<&Col> = old.iter().filter(|c| c.real).collect();
+    let mut out: Vec<Col> = (0..3 + pages.len())
+        .map(|i| {
+            Col::new(
+                real.get(i)
+                    .map_or_else(|| names[i].into(), |c| c.name.clone()),
+            )
+        })
+        .collect();
+    let key = |v: Value| match v {
+        Value::Empty => Key::Blank,
+        Value::Text(t) if t.is_empty() => Key::Blank,
+        Value::Text(t) => Key::Text(t),
+        Value::Bool(b) => Key::Bool(b),
+        Value::Error(_) => Key::Err(v.general_text().into()),
+        Value::Number(n) => Key::Num(n),
+    };
+    let e = Evaluator::new(book, ctx);
+    let mut total = 0u64;
+    for r in c.kid("rangeSets").into_iter().flat_map(|r| &r.kids) {
+        let mut w = r.clone();
+        w.name = "worksheetSource".into();
+        let mut src = Elem::named("cacheSource");
+        src.kids.push(w);
+        let (i, a) = place(Some(&src), book)?;
+        let s = &book.sheets[i];
+        let used = e.used(i);
+        let bottom = a.bottom.min(used.0.max(1) - 1);
+        let right = a.right.min(used.1.max(1) - 1);
+        if bottom <= a.top || right <= a.left {
+            continue;
+        }
+        total += (bottom - a.top) * u64::from(right - a.left);
+        if total * out.len() as u64 > MAX_CELLS {
+            return err("もとの表が大きすぎます");
+        }
+        let get = |r: u64, c: u32| -> io::Result<Key> {
+            let k = key(s.get_source(ctx, r, c)?);
+            let day = |f: &str| yy_numfmt::format::parsed(f).is_date();
+            Ok(match (k, s.format_source(r, c)) {
+                (Key::Num(n), Some(f)) if day(&f) && datetime_from_serial(sys, n).is_some() => {
+                    Key::Date(n)
+                }
+                (k, _) => k,
+            })
+        };
+        let heads: Vec<Key> = (a.left + 1..=right)
+            .map(|c| get(a.top, c))
+            .collect::<io::Result<_>>()?;
+        let tags: Vec<Key> = (pages.iter().enumerate())
+            .map(|(k, p)| {
+                let at = r.str(&format!("i{}", k + 1)).parse::<usize>().ok();
+                at.and_then(|i| p.get(i))
+                    .map_or(Key::Blank, |t| Key::Text(t.as_str().into()))
+            })
+            .collect();
+        for r in a.top + 1..=bottom {
+            let label = get(r, a.left)?;
+            for (c, h) in (a.left + 1..=right).zip(&heads) {
+                out[0].raw.push(label.clone());
+                out[1].raw.push(h.clone());
+                out[2].raw.push(get(r, c)?);
+                for (k, t) in tags.iter().enumerate() {
+                    out[3 + k].raw.push(t.clone());
+                }
+            }
+        }
+    }
+    if out[0].raw.is_empty() {
+        return err("もとの表にデータがありません");
+    }
+    Ok(out)
 }
 
 fn read_area(

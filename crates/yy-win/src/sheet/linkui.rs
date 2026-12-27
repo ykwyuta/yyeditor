@@ -15,7 +15,7 @@ fn far(p: &Path) -> bool {
 }
 
 /// 読む前に確かめる（ネットワークの場所は、つなぎに行くだけで相手に分かる）。
-fn agreed(frame: HWND, p: &Path) -> bool {
+pub(super) fn agreed(frame: HWND, p: &Path) -> bool {
     if !far(p) {
         return true;
     }
@@ -32,6 +32,36 @@ fn agreed(frame: HWND, p: &Path) -> bool {
         )
     };
     answer == IDYES
+}
+
+/// もとのデータのファイル（ブックか CSV など）を読む。
+pub(super) fn read_data(path: &Path) -> std::result::Result<Workbook, String> {
+    if !matches!(&*extension(path), "csv" | "tsv" | "txt") {
+        return read(path);
+    }
+    let ctx = with(|a| a.ctx.clone()).ok_or("")?;
+    let p = path.to_owned();
+    let r = crate::remote::wait(&set_status, move |w| {
+        let mut opts = yy_sheet::csv::preview(&p)?.options;
+        opts.header = true;
+        let sheet = yy_sheet::csv::import(&ctx, &p, &opts, &|done, total| {
+            w.report(format!(
+                "読んでいます… {}%（Esc で中止）",
+                done.min(total) * 100 / total.max(1)
+            ));
+            !w.cancelled()
+        })?;
+        Ok(Workbook {
+            sheets: vec![sheet],
+            ..Workbook::default()
+        })
+    });
+    set_status("");
+    r.map_err(|e: std::io::Error| match e.kind() {
+        std::io::ErrorKind::Interrupted => "読むのを中止しました".into(),
+        std::io::ErrorKind::NotFound => "ファイルがありません".into(),
+        _ => e.to_string(),
+    })
 }
 
 /// もとのブックを読む。

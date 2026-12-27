@@ -31,6 +31,7 @@ pub(crate) struct Ext14 {
     protect: String,
     caches: Vec<(u32, FragDir)>,
     exts: Vec<FragDir>,
+    outside: Option<FragDir>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -288,6 +289,7 @@ pub(crate) fn ext14(book: &Workbook) -> Ext14 {
     }
     p.out.caches = book.caches.iter().map(|c| (c.id, p.frag(&c.def))).collect();
     p.out.exts = book.exts.iter().map(|e| p.frag(e)).collect();
+    p.out.outside = book.outside.as_ref().map(|f| p.frag(f));
     p.out
 }
 
@@ -464,4 +466,5 @@ pub(crate) fn put14(book: &mut Workbook, ext: Ext14, look: &Look) {
     });
     book.caches = Arc::new(caches.collect());
     book.exts = Arc::new(ext.exts.into_iter().filter_map(|f| g.frag(f)).collect());
+    book.outside = ext.outside.and_then(|f| g.frag(f)).map(Arc::new);
 }

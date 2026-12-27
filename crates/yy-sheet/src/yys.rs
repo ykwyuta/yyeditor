@@ -1557,6 +1557,7 @@ pub fn open(ctx: Arc<Context>, path: &Path) -> io::Result<Document> {
         table_looks: Arc::default(),
         caches: Arc::default(),
         exts: Arc::default(),
+        outside: None,
         protect: None,
     };
     let mut book = book;

@@ -4,6 +4,7 @@ mod calc;
 pub mod data;
 pub mod formula;
 pub mod look;
+pub mod outside;
 pub mod pick;
 pub mod table;
 
@@ -552,6 +553,14 @@ fn read_table(book: &Workbook, sheet: usize, k: usize) -> io::Result<Table> {
         .map_or_else(|| err("ピボットテーブルの定義が読めません"), Ok)
 }
 
+/// 項目の一覧の要る列か。
+fn listed(tables: &[Table]) -> impl Fn(usize) -> bool + '_ {
+    |f| {
+        let mut all = tables.iter().filter_map(|t| t.fields.get(f));
+        all.any(|f| f.axis != Axis::None || !f.items.is_empty())
+    }
+}
+
 /// もとのデータを読み直し、使っているピボットテーブルをすべて計算し直す。
 pub fn refresh(book: &mut Workbook, ctx: &Context, id: u32, force: bool) -> io::Result<()> {
     let k = cache_at(book, id)?;
@@ -561,11 +570,10 @@ pub fn refresh(book: &mut Workbook, ctx: &Context, id: u32, force: bool) -> io::
     for &(s, p) in &list {
         tables.push(read_table(book, s, p)?);
     }
-    let listed = |f: usize| {
-        let mut all = tables.iter().filter_map(|t| t.fields.get(f));
-        all.any(|f| f.axis != Axis::None || !f.items.is_empty())
-    };
-    d.reload(book, ctx, &listed)?;
+    if d.is_model() {
+        return err(outside::MODEL);
+    }
+    d.reload(book, ctx, &listed(&tables))?;
     commit(
         book,
         ctx,
@@ -617,6 +625,9 @@ pub fn edit(
     let old = read_table(book, sheet, k)?;
     let at = cache_at(book, old.cache)?;
     let mut d = Data::read(&book.caches[at], book.date_system, true)?;
+    if d.is_model() {
+        return err(outside::MODEL);
+    }
     let mut others = Vec::new();
     for (s, p) in users(book, old.cache) {
         if (s, p) != (sheet, k) {

@@ -280,9 +280,49 @@ pub struct Note {
     pub done: bool,
 }
 
+/// `2026-12-27T02:53:00` を `2026/12/27 02:53` にする。
+pub fn short_time(t: &str) -> String {
+    let t = t.get(..16).unwrap_or(t);
+    t.replace('T', " ").replace('-', "/")
+}
+
 impl Note {
+    /// 枠の位置。
+    pub fn frame(&self, row: u64) -> NoteBox {
+        crate::xlsx::note_place(self, row)
+    }
+
+    /// 印刷するときの枠と文字（左上が原点の、`size` の大きさ）。
+    pub fn drawn(&self, (w, h): (f32, f32)) -> Vec<crate::shape::layout::Item> {
+        use crate::shape::{Body, Para, Run};
+        let mut d = crate::controls::Draw::new(1.0);
+        d.panel((0.0, 0.0, w, h), 0xFF_FFE1, 0);
+        let para = |t: &str| Para {
+            align: 0,
+            runs: vec![Run {
+                text: t.to_owned(),
+                size: 9.0,
+                font: "Yu Gothic UI".into(),
+                ..Run::default()
+            }],
+        };
+        let body = Body {
+            paras: self.shown_text().split('\n').map(para).collect(),
+            inset: (2.0, 1.0, 2.0, 1.0),
+            wrap: true,
+            ..Body::default()
+        };
+        d.body(Some(body), (0.0, 0.0, w, h), 0);
+        d.out
+    }
+
     /// 画面に出す文字。
     pub fn shown_text(&self) -> String {
+        self.shown_with(&short_time)
+    }
+
+    /// [`Self::shown_text`]。`when` は、書いた時刻（協定世界時）の表し方。
+    pub fn shown_with(&self, when: &dyn Fn(&str) -> String) -> String {
         if self.posts.is_empty() {
             return self.text.to_string();
         }
@@ -292,9 +332,9 @@ impl Note {
                 o.push_str("\n\n");
             }
             o.push_str(&p.author);
-            if let Some(d) = p.time.get(..16) {
+            if p.time.len() >= 16 {
                 o.push('（');
-                o.push_str(&d.replace('T', " ").replace('-', "/"));
+                o.push_str(&when(&p.time));
                 o.push('）');
             }
             o.push('\n');

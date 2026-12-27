@@ -19,7 +19,7 @@ use windows::core::{HSTRING, Result, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::util::Context;
-pub use print::{Band, Heads, PageArt, PrintJob};
+pub use print::{Band, HeadArt, Heads, NoteLine, PageArt, PrintJob};
 use yy_sheet::chart::layout::{Anchor, Shape};
 use yy_sheet::cond::{BarOut, Icon};
 use yy_sheet::shape::layout::Item;

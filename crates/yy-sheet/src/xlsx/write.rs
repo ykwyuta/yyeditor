@@ -621,6 +621,10 @@ fn save_to(
         .iter()
         .map(|e| links.frag(e, &mut out))
         .collect::<io::Result<String>>()?;
+    let exts = match &book.outside {
+        Some(f) => exts + &links.frag(f, &mut out)?,
+        None => exts,
+    };
     let xml = w.workbook(active, &externals, &caches, &exts);
     out.zip.add("xl/workbook.xml", xml.as_bytes())?;
     out.zip.add(

@@ -66,11 +66,44 @@ fn user() -> String {
 
 /// 今の日時（`2024-01-02T03:04:05.00`）。
 fn stamp() -> String {
-    let n = now();
+    let t = unsafe { windows::Win32::System::SystemInformation::GetSystemTime() };
     format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.00",
-        n.year, n.month, n.day, n.hour, n.minute, n.second
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:02}",
+        t.wYear,
+        t.wMonth,
+        t.wDay,
+        t.wHour,
+        t.wMinute,
+        t.wSecond,
+        t.wMilliseconds / 10
     )
+}
+
+/// コメントの時刻（協定世界時）を、この PC の時刻の表示にする。
+pub(super) fn local_time(t: &str) -> String {
+    use windows::Win32::Foundation::SYSTEMTIME;
+    use windows::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
+    let n = |a: usize, b: usize| t.get(a..b)?.parse::<u16>().ok();
+    let parts = || {
+        Some(SYSTEMTIME {
+            wYear: n(0, 4)?,
+            wMonth: n(5, 7)?,
+            wDay: n(8, 10)?,
+            wHour: n(11, 13)?,
+            wMinute: n(14, 16)?,
+            ..SYSTEMTIME::default()
+        })
+    };
+    let mut l = SYSTEMTIME::default();
+    match parts() {
+        Some(utc) if unsafe { SystemTimeToTzSpecificLocalTime(None, &utc, &mut l) }.is_ok() => {
+            format!(
+                "{}/{:02}/{:02} {}:{:02}",
+                l.wYear, l.wMonth, l.wDay, l.wHour, l.wMinute
+            )
+        }
+        _ => yy_sheet::extra::short_time(t),
+    }
 }
 
 impl App {
@@ -129,7 +162,7 @@ impl App {
             let mut tip = Tip {
                 at: (b.2 + 14.0, (b.1 - 8.0).max(0.0)),
                 from: Some((b.2, b.1)),
-                text: n.shown_text(),
+                text: n.shown_with(&local_time),
                 fill: if n.posts.is_empty() {
                     NOTE_BG
                 } else {
@@ -747,7 +780,7 @@ fn comment_dialog() {
         "コメント"
     });
     if let Some(n) = &now {
-        f.lines("", &n.shown_text(), 12);
+        f.lines("", &n.shown_with(&local_time), 12);
     }
     let text = f.lines("", "", 6);
     f.focus(text);
