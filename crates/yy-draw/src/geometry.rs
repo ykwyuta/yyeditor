@@ -195,7 +195,11 @@ pub fn nearest_on(points: &[Point], p: Point) -> Option<(f64, f64)> {
         }
         length += l;
     }
-    (length > 0.).then(|| (best.1 / length, length))
+    if length > 0. {
+        Some((best.1 / length, length))
+    } else {
+        None
+    }
 }
 /// 折れ線の長さの割合 `t` の位置から、線に垂直に `shift` 離れた点。
 pub fn along(points: &[Point], t: f64, shift: f64) -> Point {
