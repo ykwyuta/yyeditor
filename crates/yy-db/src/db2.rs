@@ -8,6 +8,14 @@ use yy_sheet::pivot::db::{Host, Tls};
 
 use super::{MAX_CELLS, MAX_ROWS, Out, Res, STEP, Told, aside, num, stamp, text};
 
+fn why(e: rust_db2_driver::Error) -> String {
+    let t = e.to_string();
+    match t.contains("SECCHKCD") {
+        true => format!("利用者の名前か合い言葉が違います（{t}）"),
+        false => t,
+    }
+}
+
 fn check(ca: &SqlCa) -> Res<()> {
     if ca.sqlcode >= 0 {
         return Ok(());
@@ -49,7 +57,6 @@ pub(super) fn read(
 }
 
 fn run(p: &Params, tls: bool, sql: &str, to: &Out) -> Res<()> {
-    let why = |e: rust_db2_driver::Error| e.to_string();
     let mut c = match tls {
         true => Connection::connect_tls(p),
         false => Connection::connect(p),
@@ -92,6 +99,8 @@ fn value(v: &Value, ty: u8) -> Key {
         Value::Null | Value::Bytes(_) => Key::Blank,
         Value::Int(n) => num(*n as f64),
         Value::Dec(t) => t.parse().map_or_else(|_| text(t), num),
+        // 0.1 のような REAL の数が、0.10000000149 にならないようにする
+        Value::Float(n) if ty & !1 == 0x0c => num((*n as f32).to_string().parse().unwrap_or(*n)),
         Value::Float(n) => num(*n),
         // 奇数は、空を許す列
         Value::Str(t) => match ty & !1 {
@@ -122,6 +131,7 @@ mod tests {
         assert_eq!(s("12.34.56", 0x22), Key::Text("12:34:56".into()));
         assert_eq!(s("2026-01-02-12.00.00.000000", 0x25), Key::Date(46_024.5));
         assert_eq!(s("2026-01-02", 0x32), Key::Text("2026-01-02".into()));
+        assert_eq!(value(&Value::Float(0.1f32.into()), 0x0d), Key::Num(0.1));
         assert_eq!(value(&Value::Bytes(vec![1]), 0x26), Key::Blank);
     }
 }

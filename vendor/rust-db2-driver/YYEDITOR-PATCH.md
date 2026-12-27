@@ -11,6 +11,9 @@ Local changes (2026-12-27):
   not included.
 - `src/client.rs` (`connect_tls`) and the example in `README.md`: use the RustCrypto
   provider.
+- `src/sql.rs`, `src/ddm.rs` and `README.md`: return column names (TYPSQLDA, SQLDARD); read
+  GRAPHIC, VARGRAPHIC, CLOB, DBCLOB, BLOB and XML columns (RTNEXTDTA, EXTDTA); decode each
+  query block once instead of from the first row again. Offer these to the driver itself.
 
 `Cargo.toml.orig` records the unmodified manifest. Once the driver itself lets the
 caller choose the TLS provider without `ring`, return to a dependency pinned by a full

@@ -167,6 +167,27 @@ fn validate(config: &Connection, directory: &std::path::Path) -> yy_db_core::Res
         .and_then(|r| r.first())
         .map(|v| v.display())
         .ok_or("サーバー版がありません")?;
+    if config.kind == DbKind::Db2 {
+        // 列の名前・漢字の型・大きな値
+        let sets = db.execute(
+            "SELECT VARGRAPHIC('東京') AS \"店 名\", CLOB('長い文') C, BLOB(X'00FF') B, CAST(NULL AS CLOB) N, XMLELEMENT(NAME \"a\", 1) X FROM sysibm.sysdummy1",
+            &cancel,
+        )?;
+        let set = sets.first().ok_or("SELECT結果がありません")?;
+        let names: Vec<_> = set.columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["店 名", "C", "B", "N", "X"]);
+        let row = &set.page(0, 1)?[0];
+        assert_eq!(
+            row[..4],
+            [
+                Value::Text("東京".into()),
+                Value::Text("長い文".into()),
+                Value::Binary(vec![0, 255]),
+                Value::Null
+            ]
+        );
+        assert!(row[4].display().ends_with("<a>1</a>"), "{:?}", row[4]);
+    }
     if config.kind == DbKind::Oracle {
         // どの時間帯のデータベースでも、同じ時点になる
         let shown = db

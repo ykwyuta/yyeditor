@@ -65,8 +65,8 @@ cargo run --example query -- 'SELECT CURRENT DATE FROM SYSIBM.SYSDUMMY1'
 
 I/O and protocol failures return `Err(Error)`. SQL failures return `Ok` with a
 negative `sqlcode`; always inspect the SQLCA, including after commit/rollback.
-Positive SQLCODEs are warnings. Column names can be empty because this query
-description path does not request names. No Zeus runtime or COBOL types are
+Positive SQLCODEs are warnings. Column names come from the description
+of the prepared statement and are empty when it is not understood. No Zeus runtime or COBOL types are
 required by the driver.
 
 ## TLS, parameters, and cancellation
@@ -201,8 +201,8 @@ Connections use DRDA user/password authentication (SECMEC 3). Use a TLS
 connection on untrusted networks. Additional authentication methods are not
 implemented. DRDA control strings use CCSID 500, including password punctuation.
 
-There is no async I/O, connection pool, configurable timeout, streaming cursor,
-or LOB/DECFLOAT support. Use parameter binding for untrusted values.
+There is no async I/O, connection pool, configurable timeout, streaming cursor
+or LOB parameter support. CLOB, DBCLOB, BLOB, XML and graphic columns can be read. Use parameter binding for untrusted values.
 Queries buffer their complete results;
 unsupported column types return an error. This is an initial standalone port,
 not a complete implementation of every Db2 type or DRDA feature.

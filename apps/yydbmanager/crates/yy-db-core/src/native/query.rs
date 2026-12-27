@@ -562,6 +562,8 @@ fn db2_query(
                     0x20 => "DATE".into(),
                     0x22 => "TIME".into(),
                     0x24 => "TIMESTAMP".into(),
+                    0xC8 => "BLOB".into(),
+                    0xCA | 0xCC | 0xCE => "CLOB".into(),
                     _ => "VARCHAR".into(),
                 },
             })

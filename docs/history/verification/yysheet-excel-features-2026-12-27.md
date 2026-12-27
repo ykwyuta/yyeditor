@@ -78,6 +78,11 @@
   - PostgreSQL 17（コンテナ）で 19 列の型を読み、`SSLMODE` の 5 通り（なし・prefer・require・verify-ca・verify-full）を確かめた。信頼できない証明書は、
     verify-ca・verify-full で断る。SQL Server・Oracle は、作り直したあとも前と同じ結果になった。
   - SQLite は、画面から表を更新した。Access と DSN の接続は、対応していないと知らせて今の値を残す。
-  - MySQL・Db2 は、値の読み替えと、話の通じない相手で終わることだけを試験で確かめた。本物のサーバーでは確かめていない。
+  - MySQL 8.4（コンテナ）で 21 列の型を読み、`SSLMODE` の指定なし・DISABLED・REQUIRED でつながり、VERIFY_CA は信頼できない証明書を断った。
+  - Db2 12.1（コンテナ）で 20 列の型を読んだ。ドライバーに、列の名前が返らない、漢字の型（GRAPHIC・VARGRAPHIC）と CLOB・DBCLOB・XML を
+    読めない、行が増えるほど受け取ったデータを最初から読み直す、の 3 つの問題があったため、写しを直した。直したあと、10 万行と、
+    長い CLOB を含む 3,000 行を読めた。
+  - MySQL・Db2 とも、画面から表を更新し、違うパスワードを断り、保存したブックを Excel で開けた。
+  - 確かめていないこと: MySQL・PostgreSQL の verify-full・VERIFY_IDENTITY での接続の成功、本物の Db2 への暗号の接続。
 - 確かめていないこと: Windows の利用者での SQL Server へのログイン、名前付きのインスタンス、`tnsnames.ora`、本物の Oracle への TLS の接続
   （TLS は手元の試験用のサーバーで確かめた）。Excel 2007 の方式で暗号化された本物のファイル（自作のデータで確かめた）。

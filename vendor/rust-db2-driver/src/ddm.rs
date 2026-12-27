@@ -60,6 +60,9 @@ pub mod cp {
     pub const QRYBLKSZ: u16 = 0x2114;
     pub const QRYINSID: u16 = 0x215B;
     pub const RTNSQLDA: u16 = 0x2116;
+    pub const TYPSQLDA: u16 = 0x2146;
+    pub const RTNEXTDTA: u16 = 0x2148;
+    pub const EXTDTA: u16 = 0x146C;
     pub const OPNQRYRM: u16 = 0x2205;
     pub const ENDQRYRM: u16 = 0x220B;
     pub const ENDUOWRM: u16 = 0x220C;
@@ -214,10 +217,19 @@ pub fn read_dss(r: &mut impl std::io::Read) -> std::io::Result<Dss> {
         r.read_exact(&mut seg)?;
         body.extend(seg);
     }
-    let object = parse_objects(&body)
-        .into_iter()
-        .next()
-        .ok_or_else(|| std::io::Error::other("empty DSS"))?;
+    // yyeditor patch: X'8004' is an object of unknown length (XML data): the
+    // rest of the DSS
+    let object = if body.starts_with(&[0x80, 0x04]) && body.len() >= 4 {
+        Object {
+            cp: u16::from_be_bytes([body[2], body[3]]),
+            data: body[4..].to_vec(),
+        }
+    } else {
+        parse_objects(&body)
+            .into_iter()
+            .next()
+            .ok_or_else(|| std::io::Error::other("empty DSS"))?
+    };
     Ok(Dss {
         format: h[3],
         correlator: u16::from_be_bytes([h[4], h[5]]),

@@ -187,7 +187,8 @@ impl Connection {
         let pkg = pkgnamcsn(self, self.section);
         let prp = Object::new(cp::PRPSQLSTT)
             .param(cp::PKGNAMCSN, &pkg)
-            .param(cp::RTNSQLDA, &[0xF1]);
+            .param(cp::RTNSQLDA, &[0xF1])
+            .param(cp::TYPSQLDA, &[0]);
         let r = self.exchange(&[(prp, vec![sqlstt(sql)])])?;
         crate::client::check_errors(&r)?;
         let ca = self.reply_sqlca(&r);
@@ -197,6 +198,11 @@ impl Connection {
                 ..Rows::default()
             });
         }
+        let described = r
+            .iter()
+            .find(|d| d.object.cp == cp::SQLDARD)
+            .map(|d| parse_sqldard(&d.object.data, self.little_endian()))
+            .unwrap_or_default();
         let opn = Object::new(cp::OPNQRY)
             .param(cp::PKGNAMCSN, &pkg)
             .param(cp::QRYBLKSZ, &QRYBLKSZ.to_be_bytes());
@@ -213,15 +219,35 @@ impl Connection {
                 return Err(Error("OPNQRY reply without QRYDSC".into()));
             };
             rows.columns = parse_qrydsc(&dsc.object.data)?;
+            if described.len() == rows.columns.len() {
+                for (c, name) in rows.columns.iter_mut().zip(described) {
+                    c.name = name;
+                }
+            }
             let mut data = Vec::new();
+            // large objects arrive after the rows that refer to them, in order
+            let mut large = Vec::new();
+            let mut next_large = 0;
             loop {
                 for d in &r {
                     if d.object.cp == cp::QRYDTA {
                         data.extend(&d.object.data);
                     }
                 }
+                let extdta: Vec<Vec<u8>> = r
+                    .iter_mut()
+                    .filter(|d| d.object.cp == cp::EXTDTA)
+                    .map(|d| std::mem::take(&mut d.object.data))
+                    .collect();
                 let warning = std::mem::take(&mut rows.sqlca);
-                let (done, ca) = self.decode_rows(&data, &mut rows)?;
+                let (done, ca) = self.decode_rows(&mut data, &mut rows, &mut large)?;
+                for bytes in extdta {
+                    let Some(&(row, col, unknown)) = large.get(next_large) else {
+                        return Err(Error("unexpected large object data".into()));
+                    };
+                    next_large += 1;
+                    rows.rows[row][col] = large_value(&rows.columns[col], unknown, &bytes)?;
+                }
                 if rows.sqlca.sqlcode == 0 && warning.sqlcode > 0 {
                     rows.sqlca = warning;
                 }
@@ -238,7 +264,8 @@ impl Connection {
                 // more rows: continue the query
                 let mut c = Object::new(cp::CNTQRY)
                     .param(cp::PKGNAMCSN, &pkg)
-                    .param(cp::QRYBLKSZ, &QRYBLKSZ.to_be_bytes());
+                    .param(cp::QRYBLKSZ, &QRYBLKSZ.to_be_bytes())
+                    .param(cp::RTNEXTDTA, &[RTNEXTALL]);
                 if let Some(id) = &insid {
                     c = c.param(cp::QRYINSID, id);
                 }
@@ -251,6 +278,9 @@ impl Connection {
             }
             if rows.sqlca.sqlcode == 100 {
                 rows.sqlca = SqlCa::ok();
+            }
+            if next_large != large.len() && rows.sqlca.sqlcode >= 0 {
+                return Err(Error("large object data is missing".into()));
             }
             Ok(rows)
         })();
@@ -276,70 +306,228 @@ impl Connection {
         result
     }
 
-    /// Decodes the complete rows in `data` (from the start, replacing what
-    /// was decoded before); true when the end of the data was reached.
-    fn decode_rows(&self, data: &[u8], rows: &mut Rows) -> Result<(bool, SqlCa)> {
-        let le = self.little_endian();
-        rows.rows.clear();
-        let mut i = 0;
-        while i < data.len() {
-            self.check_cancelled()?;
-            match data[i] {
-                // an SQLCA for the row: the end of the data, an error, or
-                // a warning on the row that follows
-                0x00 => {
-                    let (ca, n) = parse_sqlca_len(&data[i..], le);
-                    if ca.sqlcode == 100 || ca.sqlcode < 0 {
-                        return Ok((true, ca));
-                    }
-                    i += n;
-                    // a null SQLDIAGGRP
-                    if data.get(i) == Some(&0xFF) && data.get(i + 1) == Some(&0) {
-                        i += 1;
-                    }
-                    if rows.sqlca.sqlcode == 0 {
-                        rows.sqlca = ca;
-                    }
-                }
-                0xFF => i += 1,
-                b => return Err(Error(format!("unexpected row indicator {b:02X}"))),
-            }
-            // the row (group) is present
-            if data.get(i) != Some(&0) {
-                i += 1;
-                continue;
-            }
-            i += 1;
-            let mut row = Vec::with_capacity(rows.columns.len());
-            for c in &rows.columns {
-                if c.nullable {
-                    // a row continued in the next query block
-                    let Some(&ind) = data.get(i) else {
-                        return Ok((false, SqlCa::ok()));
-                    };
-                    i += 1;
-                    if ind != 0 {
-                        row.push(Value::Null);
-                        continue;
-                    }
-                }
-                match decode_value(c, data.get(i..).unwrap_or(&[]), le) {
-                    Ok((v, n)) => {
-                        row.push(v);
-                        i += n;
-                    }
-                    Err(e) if e.0 == TRUNCATED => return Ok((false, SqlCa::ok())),
-                    Err(e) => return Err(e),
-                }
-            }
-            rows.rows.push(row);
-        }
-        Ok((false, SqlCa::ok()))
+    /// Decodes the complete rows in `data`, adds them to `rows` and leaves an
+    /// incomplete row in `data`; true when the end of the data was reached.
+    /// `large` lists the values that follow as EXTDTA objects.
+    fn decode_rows(
+        &self,
+        data: &mut Vec<u8>,
+        rows: &mut Rows,
+        large: &mut Vec<Large>,
+    ) -> Result<(bool, SqlCa)> {
+        let mut used = 0;
+        let check = || self.check_cancelled();
+        let result = decode_block(data, self.little_endian(), &check, rows, large, &mut used);
+        data.drain(..used);
+        result
     }
+}
+
+/// `used` is set to the end of the last complete row.
+fn decode_block(
+    data: &[u8],
+    le: bool,
+    check: &dyn Fn() -> Result<()>,
+    rows: &mut Rows,
+    large: &mut Vec<Large>,
+    used: &mut usize,
+) -> Result<(bool, SqlCa)> {
+    let mut i = 0;
+    while i < data.len() {
+        check()?;
+        *used = i;
+        match data[i] {
+            // an SQLCA for the row: the end of the data, an error, or
+            // a warning on the row that follows
+            0x00 => {
+                let (ca, n) = parse_sqlca_len(&data[i..], le);
+                if ca.sqlcode == 100 || ca.sqlcode < 0 {
+                    return Ok((true, ca));
+                }
+                i += n;
+                // a null SQLDIAGGRP
+                if data.get(i) == Some(&0xFF) && data.get(i + 1) == Some(&0) {
+                    i += 1;
+                }
+                if rows.sqlca.sqlcode == 0 {
+                    rows.sqlca = ca;
+                }
+            }
+            0xFF => i += 1,
+            b => return Err(Error(format!("unexpected row indicator {b:02X}"))),
+        }
+        // the row (group) is present
+        let Some(&group) = data.get(i) else {
+            return Ok((false, SqlCa::ok()));
+        };
+        i += 1;
+        if group != 0 {
+            continue;
+        }
+        let mut row = Vec::with_capacity(rows.columns.len());
+        let mut pending = Vec::new();
+        for (col, c) in rows.columns.iter().enumerate() {
+            if c.nullable {
+                // a row continued in the next query block
+                let Some(&ind) = data.get(i) else {
+                    return Ok((false, SqlCa::ok()));
+                };
+                i += 1;
+                if ind != 0 {
+                    row.push(Value::Null);
+                    continue;
+                }
+            }
+            match decode_value(c, data.get(i..).unwrap_or(&[]), le) {
+                Ok((v, n)) => {
+                    // a length other than 0: the data is in an EXTDTA
+                    if is_large(c.drda_type) && data[i..i + n].iter().any(|&b| b != 0) {
+                        let unknown = data[i..i + n].iter().all(|&b| b == 0xFF);
+                        pending.push((rows.rows.len(), col, unknown));
+                    }
+                    row.push(v);
+                    i += n;
+                }
+                Err(e) if e.0 == TRUNCATED => return Ok((false, SqlCa::ok())),
+                Err(e) => return Err(e),
+            }
+        }
+        rows.rows.push(row);
+        large.append(&mut pending);
+    }
+    *used = i;
+    Ok((false, SqlCa::ok()))
 }
 
 /// The error of a row whose data continues in the next query block.
 const TRUNCATED: &str = "row data truncated";
+
+/// Return all large object data with the rows (RTNEXTDTA).
+const RTNEXTALL: u8 = 2;
+
+/// The row and column of a large object, and whether its length is unknown.
+type Large = (usize, usize, bool);
+
+/// Large object: binary, single-byte, double-byte and mixed characters.
+fn is_large(drda_type: u8) -> bool {
+    matches!(drda_type, 0xC8 | 0xCA | 0xCC | 0xCE)
+}
+
+/// The value in an EXTDTA (with its null indicator when nullable). XML is
+/// described as a BLOB: only its unknown length and XML declaration differ.
+fn large_value(c: &Column, unknown: bool, d: &[u8]) -> Result<Value> {
+    let d = match (c.nullable, d) {
+        (true, [0, rest @ ..]) => rest,
+        (true, [_, ..]) => return Ok(Value::Null),
+        (true, []) => return Err(Error("empty large object data".into())),
+        (false, d) => d,
+    };
+    Ok(match c.drda_type {
+        0xCC => Value::Str(utf16(d)),
+        0xC8 if !unknown || !d.starts_with(b"<?xml ") => Value::Bytes(d.to_vec()),
+        _ => Value::Str(String::from_utf8_lossy(d).into_owned()),
+    })
+}
+
+/// Graphic data: UTF-16, big-endian (CCSID 1200).
+fn utf16(d: &[u8]) -> String {
+    let units = d.as_chunks().0.iter().map(|b| u16::from_be_bytes(*b));
+    char::decode_utf16(units)
+        .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .collect()
+}
+
+/// The name of each column described by an SQLDARD. Empty when
+/// the description is not understood: the names are only informative.
+fn parse_sqldard(d: &[u8], le: bool) -> Vec<String> {
+    let (_, n) = parse_sqlca_len(d, le);
+    // after the SQLERRMSG fields: SQLDIAGGRP (always null here)
+    let n = if d.first() == Some(&0) { n + 1 } else { n };
+    let mut r = Reader { d, i: n, le };
+    r.sqlda().unwrap_or_default()
+}
+
+struct Reader<'a> {
+    d: &'a [u8],
+    i: usize,
+    le: bool,
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let v = self.d.get(self.i..self.i.checked_add(n)?)?;
+        self.i += n;
+        Some(v)
+    }
+
+    fn short(&mut self) -> Option<u16> {
+        let b = self.take(2)?.try_into().ok()?;
+        Some(if self.le {
+            u16::from_le_bytes(b)
+        } else {
+            u16::from_be_bytes(b)
+        })
+    }
+
+    /// A string: 2-byte big-endian length and data.
+    fn text(&mut self) -> Option<&'a [u8]> {
+        let n = u16::from_be_bytes(self.take(2)?.try_into().ok()?);
+        self.take(n.into())
+    }
+
+    /// A string sent as mixed or as single-byte characters.
+    fn either(&mut self) -> Option<&'a [u8]> {
+        let (m, s) = (self.text()?, self.text()?);
+        Some(if m.is_empty() { s } else { m })
+    }
+
+    /// Whether the nullable group is present.
+    fn group(&mut self) -> Option<bool> {
+        Some(self.take(1)? == [0])
+    }
+
+    /// SQLDHGRP, SQLNUMROW and each SQLDAGRP.
+    fn sqlda(&mut self) -> Option<Vec<String>> {
+        if self.group()? {
+            // hold, return, scroll, sensitive, function code, key type
+            self.take(12)?;
+            self.text()?;
+            self.either()?;
+        }
+        let n = self.short()?;
+        let mut out = Vec::new();
+        for _ in 0..n {
+            // precision, scale, length
+            self.take(2 + 2 + 8)?;
+            let _type_and_ccsid = self.take(2 + 2)?;
+            let mut name = String::new();
+            if self.group()? {
+                let _unnamed = self.short()?;
+                name = String::from_utf8_lossy(self.either()?).into_owned();
+                let _label = self.either()?;
+                let _comments = self.either()?;
+                if self.group()? {
+                    // SQLUDTGRP: type, database, schema, name
+                    self.take(4)?;
+                    self.text()?;
+                    self.either()?;
+                    self.either()?;
+                }
+            }
+            if self.group()? {
+                // SQLDXGRP: member of key, updatable, generated, mode, then
+                // database, correlation, base table, schema and column names
+                self.take(8)?;
+                self.text()?;
+                for _ in 0..4 {
+                    self.either()?;
+                }
+            }
+            out.push(name);
+        }
+        Some(out)
+    }
+}
 
 /// Query block size requested (bytes).
 const QRYBLKSZ: u32 = 32767;
@@ -517,6 +705,28 @@ fn decode_value(c: &Column, d: &[u8], le: bool) -> Result<(Value, usize)> {
             };
             (v, 2 + n)
         }
+        // graphic: the length counts 2-byte characters
+        0x36 => {
+            let n = c.len as usize * 2;
+            need(n)?;
+            (Value::Str(utf16(&d[..n])), n)
+        }
+        0x38 | 0x3A => {
+            need(2)?;
+            let n = u16::from_be_bytes([d[0], d[1]]) as usize * 2;
+            need(2 + n)?;
+            (Value::Str(utf16(&d[2..2 + n])), 2 + n)
+        }
+        // large objects: the length; the data follows in an EXTDTA
+        t if is_large(t) => {
+            let n = (c.len & 0x7FFF) as usize;
+            need(n)?;
+            let v = match t {
+                0xC8 => Value::Bytes(Vec::new()),
+                _ => Value::Str(String::new()),
+            };
+            (v, n)
+        }
         t => {
             return Err(Error(format!(
                 "column type X'{t:02X}' (length {}) is not supported yet",
@@ -535,6 +745,93 @@ mod tests {
         assert_eq!(packed_text(&[0x00, 0x00, 0x01, 0x23, 0x4C], 2), "12.34");
         assert_eq!(packed_text(&[0x00, 0x00, 0x00, 0x50, 0x0D], 2), "-5.00");
         assert_eq!(packed_text(&[0x0C], 0), "0");
+    }
+
+    /// The reply of Db2 12.1 to `SELECT id 番号, 店 ... FROM "売上"`, shortened.
+    #[test]
+    fn column_names() {
+        let hex = "0000000000303030303053514C3132303135000000000000000000040000000700000000000000000000002020202020202020202020001259595445535420202020202020202020202000000000FF000100000000000000550000000000000000000200000000000400000000000000F10100000000000006E795AAE58FB700000000000000000000FF00000000000000000000065959544553540006E5A3B2E4B88A00000006E5A3B2E4B88A00000008444232494E5354310000000249440000000000003C00000000000000C10104B80000000003E5BA9700000000000000000000FF00000000000000000000065959544553540006E5A3B2E4B88A00000006E5A3B2E4B88A00000008444232494E53543100000003E5BA970000";
+        let d: Vec<u8> = (0..hex.len() / 2)
+            .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap())
+            .collect();
+        let names = parse_sqldard(&d, true);
+        assert_eq!(names, ["番号", "店"]);
+        // cut anywhere: no names, no panic
+        for n in 0..d.len() {
+            assert!(parse_sqldard(&d[..n], true).is_empty(), "{n}");
+        }
+    }
+
+    /// Query blocks may end anywhere in a row.
+    #[test]
+    fn rows_continue_in_the_next_block() {
+        let column = |drda_type, len| Column {
+            drda_type,
+            nullable: true,
+            len,
+            name: String::new(),
+        };
+        let columns = vec![column(0x02, 4), column(0x32, 9), column(0xCE, 0x8004)];
+        let mut data = Vec::new();
+        for n in 1u8..4 {
+            data.extend([0xFF, 0, 0, n, 0, 0, 0]);
+            data.extend([0, 0, n]);
+            data.extend(vec![b'a'; n.into()]);
+            data.extend([0, 0, 0, 0, n - 1]);
+        }
+        data.extend([0xFF, 0xFF]);
+        let read = |parts: &[&[u8]]| {
+            let mut rows = Rows {
+                columns: columns.clone(),
+                ..Rows::default()
+            };
+            let (mut large, mut rest) = (Vec::new(), Vec::new());
+            for p in parts {
+                rest.extend(*p);
+                let mut used = 0;
+                let r = decode_block(&rest, true, &|| Ok(()), &mut rows, &mut large, &mut used);
+                assert_eq!(r.unwrap(), (false, SqlCa::ok()));
+                rest.drain(..used);
+            }
+            assert!(rest.is_empty());
+            (rows.rows, large)
+        };
+        let (rows, large) = read(&[&data]);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[2][..2], [Value::Int(3), Value::Str("aaa".into())]);
+        assert_eq!(large, [(1, 2, false), (2, 2, false)]);
+        for i in 0..=data.len() {
+            let (a, b) = data.split_at(i);
+            assert_eq!(read(&[a, b]), (rows.clone(), large.clone()), "{i}");
+        }
+        let bytes: Vec<&[u8]> = data.chunks(1).collect();
+        assert_eq!(read(&bytes), (rows, large));
+    }
+
+    #[test]
+    fn graphic_and_large_values() {
+        let mut c = Column {
+            drda_type: 0x38,
+            nullable: true,
+            len: 20,
+            name: String::new(),
+        };
+        let d = [0, 2, 0x67, 0x71, 0x4E, 0xAC, 9];
+        assert_eq!(
+            decode_value(&c, &d, true).unwrap(),
+            (Value::Str("東京".into()), 6)
+        );
+        assert!(decode_value(&c, &d[..5], true).is_err());
+        c.drda_type = 0xCC;
+        let v = large_value(&c, false, &[0, 0x67, 0x71]).unwrap();
+        assert_eq!(v, Value::Str("東".into()));
+        c.drda_type = 0xC8;
+        let v = |unknown, d: &[u8]| large_value(&c, unknown, d).unwrap();
+        assert_eq!(v(false, b"\0a"), Value::Bytes(b"a".to_vec()));
+        assert_eq!(v(true, b"\0a"), Value::Bytes(b"a".to_vec()));
+        assert_eq!(v(true, b"\0<?xml ?>"), Value::Str("<?xml ?>".into()));
+        assert_eq!(v(true, &[0xFF]), Value::Null);
+        assert!(large_value(&c, true, &[]).is_err());
     }
 
     #[test]
