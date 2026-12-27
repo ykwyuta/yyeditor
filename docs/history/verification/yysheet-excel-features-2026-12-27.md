@@ -73,5 +73,11 @@
   - Oracle の `TIMESTAMP WITH TIME ZONE` で、協定世界時の時刻に時差だけを付けて返すドライバーの誤りを直した。
     `TIMESTAMP WITH LOCAL TIME ZONE` は、データベースの時間帯を変えても今の時間帯の日時になる。
   - 相手が黙る・途中で切る・話が通じない場合に、理由を返して終わる。
+- さらに、対応する相手を yydbmanager が対応するものだけにした。Windows の ODBC・OLE DB の読み取りをなくし、PostgreSQL・MySQL・Db2・SQLite を
+  組み込みのドライバーで読むようにした。
+  - PostgreSQL 17（コンテナ）で 19 列の型を読み、`SSLMODE` の 5 通り（なし・prefer・require・verify-ca・verify-full）を確かめた。信頼できない証明書は、
+    verify-ca・verify-full で断る。SQL Server・Oracle は、作り直したあとも前と同じ結果になった。
+  - SQLite は、画面から表を更新した。Access と DSN の接続は、対応していないと知らせて今の値を残す。
+  - MySQL・Db2 は、値の読み替えと、話の通じない相手で終わることだけを試験で確かめた。本物のサーバーでは確かめていない。
 - 確かめていないこと: Windows の利用者での SQL Server へのログイン、名前付きのインスタンス、`tnsnames.ora`、本物の Oracle への TLS の接続
   （TLS は手元の試験用のサーバーで確かめた）。Excel 2007 の方式で暗号化された本物のファイル（自作のデータで確かめた）。

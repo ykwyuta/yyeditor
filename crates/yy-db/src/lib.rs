@@ -1,17 +1,24 @@
-//! SQL Server・Oracle のデータを、yydbmanager と同じ Rust のドライバーで読む（yysheet 用）。
+//! データベースのデータを、yydbmanager と同じ組み込みのドライバーで読む（yysheet 用）。
 //!
 //! PC にデータベースのドライバーを入れなくてよい。つなぐ相手と命令の確かめは `yy_sheet::pivot::db` がする。
 #![cfg(windows)]
 
+use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::time::Duration;
+use std::sync::mpsc::{RecvTimeoutError, SyncSender, sync_channel};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use yy_sheet::pivot::Key;
 use yy_sheet::pivot::data::{Given, dated};
-use yy_sheet::pivot::db::{Native, Server};
+use yy_sheet::pivot::db::{Kind, Server};
 
+mod db2;
+mod mysql;
 mod oracle;
+mod postgres;
+mod sqlite;
 mod sqlserver;
 
 /// 行・列・値の数の上限。
@@ -43,8 +50,12 @@ pub fn read(
     };
     // ドライバーが壊れた答えで止まっても、画面を待たせたままにしない
     let r = catch_unwind(AssertUnwindSafe(|| match &s.kind {
-        Native::SqlServer(k) => sqlserver::read(k, user, word, sql, go),
-        Native::Oracle(k) => oracle::read(k, user, word, sql, go),
+        Kind::SqlServer(k) => sqlserver::read(k, user, word, sql, go),
+        Kind::Oracle(k) => oracle::read(k, user, word, sql, go),
+        Kind::PostgreSql(k) => postgres::read(k, user, word, sql, go),
+        Kind::MySql(k) => mysql::read(k, user, word, sql, go),
+        Kind::Db2(k) => db2::read(k, user, word, sql, go),
+        Kind::Sqlite(k) => sqlite::read(k, sql, go),
     }))
     .unwrap_or_else(|_| Err("データベースの答えを読めません".into()));
     // 相手の知らせに合い言葉が入っていても、画面に出さない
@@ -52,6 +63,113 @@ pub fn read(
         true => e,
         false => e.replace(word.as_str(), "***"),
     })
+}
+
+/// 待つ間も、中止と時間切れを見る。
+async fn watch<T>(
+    until: Instant,
+    rows: usize,
+    go: &dyn Fn(usize) -> bool,
+    f: impl Future<Output = Res<T>>,
+) -> Res<T> {
+    let mut f = std::pin::pin!(f);
+    loop {
+        if let Ok(r) = tokio::time::timeout(Duration::from_millis(100), f.as_mut()).await {
+            return r;
+        }
+        if !go(rows) {
+            return Err(STOPPED.into());
+        }
+        if Instant::now() >= until {
+            return Err("時間内に答えがありませんでした".into());
+        }
+    }
+}
+
+fn runtime() -> Res<tokio::runtime::Runtime> {
+    let mut b = tokio::runtime::Builder::new_current_thread();
+    b.enable_all().build().map_err(|e| e.to_string())
+}
+
+/// 別のスレッドで読む側からの知らせ。
+enum Told {
+    Connected,
+    Names(Vec<String>),
+    Rows(Vec<Vec<Key>>),
+    End(Res<()>),
+}
+
+type Stop = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
+/// 別のスレッドで読む側の、知らせる先。
+struct Out(SyncSender<Told>, Stop);
+
+impl Out {
+    fn send(&self, t: Told) -> Res<()> {
+        self.0.send(t).map_err(|_| STOPPED.to_owned())
+    }
+
+    /// やめるときに、相手の側の仕事を止める手続き。
+    fn on_stop(&self, f: impl FnOnce() + Send + 'static) {
+        *self.1.lock().unwrap_or_else(PoisonError::into_inner) = Some(Box::new(f));
+    }
+}
+
+/// 待つ間に止められないドライバーを、別のスレッドで動かす。中止と時間切れはこちらで見る。
+fn aside(
+    go: &dyn Fn(usize) -> bool,
+    f: impl FnOnce(&Out) -> Res<()> + Send + 'static,
+) -> Res<Vec<Given>> {
+    let (tx, rx) = sync_channel(4);
+    let stop = Stop::default();
+    let to = Out(tx, stop.clone());
+    std::thread::spawn(move || {
+        let r = f(&to);
+        // 受け取る側がやめていれば、送れなくてよい
+        let _ = to.send(Told::End(r));
+    });
+    let mut until = Instant::now() + CONNECT;
+    let mut out: Option<Rows> = None;
+    let mut step = || -> Res<bool> {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(Told::Connected) => until = Instant::now() + QUERY,
+            Ok(Told::Names(n)) => out = Some(Rows::new(n)?),
+            Ok(Told::Rows(l)) => {
+                let out = out.as_mut().ok_or("データベースの答えを読めません")?;
+                for r in l {
+                    out.push(r, go)?;
+                }
+            }
+            Ok(Told::End(r)) => return r.map(|()| true),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err("データベースの答えを読めません".into());
+            }
+        }
+        if !go(out.as_ref().map_or(0, |r| r.1)) {
+            return Err(STOPPED.into());
+        }
+        if Instant::now() >= until {
+            return Err("時間内に答えがありませんでした".into());
+        }
+        Ok(false)
+    };
+    let end = loop {
+        match step() {
+            Ok(false) => {}
+            Ok(true) => break Ok(()),
+            Err(e) => break Err(e),
+        }
+    };
+    if let Err(e) = end {
+        let f = stop.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(f) = f {
+            f();
+        }
+        return Err(e);
+    }
+    out.map(|r| r.0)
+        .ok_or_else(|| "データベースの答えに表がありません".into())
 }
 
 /// 読んだ行をためる。
@@ -157,7 +275,7 @@ mod tests {
         let db = Db::of(connection, "select 1", false).unwrap();
         let r = db.ready().unwrap();
         let login = (login.0.into(), login.1.into());
-        read(&r.native.unwrap(), &r.sql, &login, go).unwrap_err()
+        read(&r.server, &r.sql, &login, go).unwrap_err()
     }
 
     /// 話の通じない相手・途中で切る相手・黙っている相手でも、理由を返して終わる。
@@ -170,11 +288,11 @@ mod tests {
             let mut keep = Vec::new();
             for (i, s) in listen.incoming().flatten().enumerate() {
                 let mut s = s;
-                match i % 4 {
-                    0 | 1 => {
+                match i % 8 {
+                    0..=4 => {
                         let _ = s.write_all(&[4, 1, 0, 12, 0, 0, 1, 0, 0xff, 0xff, 0xff, 0xff]);
                     }
-                    _ if i < 4 => {}
+                    _ if i < 8 => {}
                     _ => keep.push(s),
                 }
             }
@@ -183,6 +301,9 @@ mod tests {
             for c in [
                 format!("Provider=SQLOLEDB;Data Source=127.0.0.1,{port};User ID=u"),
                 format!("Provider=OraOLEDB.Oracle;Data Source=127.0.0.1:{port}/x;User ID=u"),
+                format!("Driver=PostgreSQL;Server=127.0.0.1;Port={port};UID=u"),
+                format!("Driver=MySQL ODBC;Server=127.0.0.1;Port={port};UID=u"),
+                format!("Driver=IBM DB2;Hostname=127.0.0.1;Port={port};Database=d;UID=u"),
             ] {
                 let begin = std::time::Instant::now();
                 // 黙っている相手は、利用者が止める
@@ -204,8 +325,7 @@ mod tests {
             let p: Vec<&str> = l.split(";;").collect();
             println!("## {}", p[0]);
             let r = Db::of(p[0], p[1], false).unwrap().ready().unwrap();
-            let native = r.native.as_ref().unwrap();
-            match read(native, &r.sql, &(p[2].into(), p[3].into()), &|_| true) {
+            match read(&r.server, &r.sql, &(p[2].into(), p[3].into()), &|_| true) {
                 Ok(l) => l.iter().for_each(|g| println!("{}: {:?}", g.name, g.keys)),
                 Err(e) => {
                     bad += 1;

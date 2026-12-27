@@ -1,27 +1,15 @@
 //! Oracle（Thin）。
 
-use std::sync::mpsc::{RecvTimeoutError, SyncSender, sync_channel};
-use std::time::{Duration, Instant};
-
 use chrono::{Local, NaiveDateTime, TimeDelta, TimeZone};
 use yy_sheet::pivot::Key;
 use yy_sheet::pivot::data::Given;
 
-use super::{CONNECT, QUERY, Res, Rows, STEP, STOPPED, num, stamp, text};
-
-/// 読むスレッドからの知らせ。
-enum Told {
-    Connected,
-    Names(Vec<String>),
-    Rows(Vec<Vec<Key>>),
-    End(Res<()>),
-}
+use super::{Out, QUERY, Res, STEP, Told, aside, num, stamp, text};
 
 fn why(e: oracledb::Error) -> String {
     e.to_string()
 }
 
-/// ドライバーは待つ間に止められないので、別のスレッドで動かし、中止と時間切れはこちらで見る。
 pub(super) fn read(
     connect: &str,
     user: &str,
@@ -41,48 +29,13 @@ pub(super) fn read(
                 why(e)
             )
         })?;
-    let (tx, rx) = sync_channel(4);
     let sql = sql.to_owned();
-    std::thread::spawn(move || {
-        let r = run(c, &sql, &tx);
-        // 受け取る側がやめていれば、送れなくてよい
-        let _ = tx.send(Told::End(r));
-    });
-    let mut until = Instant::now() + CONNECT;
-    let mut out: Option<Rows> = None;
-    loop {
-        match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(Told::Connected) => until = Instant::now() + QUERY,
-            Ok(Told::Names(n)) => out = Some(Rows::new(n)?),
-            Ok(Told::Rows(l)) => {
-                let out = out.as_mut().ok_or("データベースの答えを読めません")?;
-                for r in l {
-                    out.push(r, go)?;
-                }
-            }
-            Ok(Told::End(r)) => {
-                r?;
-                let out = out.ok_or("データベースの答えに表がありません")?;
-                return Ok(out.0);
-            }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => {
-                return Err("データベースの答えを読めません".into());
-            }
-        }
-        if !go(out.as_ref().map_or(0, |r| r.1)) {
-            return Err(STOPPED.into());
-        }
-        if Instant::now() >= until {
-            return Err("時間内に答えがありませんでした".into());
-        }
-    }
+    aside(go, move |to| run(c, &sql, to))
 }
 
-fn run(c: oracledb::Config, sql: &str, tx: &SyncSender<Told>) -> Res<()> {
-    let send = |t| tx.send(t).map_err(|_| STOPPED.to_owned());
+fn run(c: oracledb::Config, sql: &str, to: &Out) -> Res<()> {
     let c = oracledb::connect(c).map_err(why)?;
-    send(Told::Connected)?;
+    to.send(Told::Connected)?;
     c.set_call_timeout(Some(QUERY)).map_err(why)?;
     // 読むだけにする
     c.execute("SET TRANSACTION READ ONLY", &[]).map_err(why)?;
@@ -92,7 +45,7 @@ fn run(c: oracledb::Config, sql: &str, tx: &SyncSender<Told>) -> Res<()> {
     }
     let cursor = s.query(&[]).map_err(why)?;
     let meta = cursor.columns().to_vec();
-    send(Told::Names(
+    to.send(Told::Names(
         meta.iter().map(|m| m.name().to_owned()).collect(),
     ))?;
     let local = |m: &oracledb::Metadata| m.db_type() == oracledb::DB_TYPE_TIMESTAMP_LTZ;
@@ -107,10 +60,10 @@ fn run(c: oracledb::Config, sql: &str, tx: &SyncSender<Told>) -> Res<()> {
         let one = |(i, m): (usize, &oracledb::Metadata)| value(&row, i, m.db_type(), zone);
         l.push(meta.iter().enumerate().map(one).collect::<Res<Vec<_>>>()?);
         if l.len() == STEP {
-            send(Told::Rows(std::mem::take(&mut l)))?;
+            to.send(Told::Rows(std::mem::take(&mut l)))?;
         }
     }
-    send(Told::Rows(l))
+    to.send(Told::Rows(l))
 }
 
 /// データベースの時間帯の、協定世界時との差（分）。`TIMESTAMP WITH LOCAL TIME ZONE` は、この時間帯で届く。

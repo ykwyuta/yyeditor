@@ -22,7 +22,7 @@ fn ssh() -> Option<yy_win::ConnectorFactory> {
     None
 }
 
-/// SQL Server・Oracle を読む実装（yydbmanager と同じドライバー）。
+/// データベースを読む実装（yydbmanager と同じドライバー）。
 #[cfg(all(windows, feature = "db"))]
 fn db() -> Option<yy_win::DbReadFn> {
     Some(yy_db::read)

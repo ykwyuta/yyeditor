@@ -10,7 +10,7 @@
 - AES-GCMの1鍵あたりの暗号化回数上限はrustls/ringと同じ`2^24`レコード。短い暗号レコード、認証タグ・連番の改変、TLS 1.2の16 KiB超の平文を拒否する。
 - QUICとFIPS認証は、この部品の現在の範囲に含めない。
 
-通常の3270/yyterm依存からring/AWS-LCを外している。ringは暗号文・署名・接続の比較対象として開発依存に残る。`yydbmanager`とyysheetのOracle、`yydbmanager`のDb2もこのバックエンドを使う。`yydbmanager`のPostgreSQL・MySQL・SQL Serverはnative-tls（WindowsはSchannel、LinuxはOpenSSL）のままで、LinuxのOpenSSLからの移行は未実施。WebView2自体のTLSやOSの証明書ストアをRustへ置き換えたものではない。
+通常の3270/yyterm依存からring/AWS-LCを外している。ringは暗号文・署名・接続の比較対象として開発依存に残る。`yydbmanager`とyysheetのOracle・Db2もこのバックエンドを使う。`yydbmanager`のPostgreSQL・MySQL・SQL Serverはnative-tls（WindowsはSchannel、LinuxはOpenSSL）のままで、LinuxのOpenSSLからの移行は未実施。WebView2自体のTLSやOSの証明書ストアをRustへ置き換えたものではない。
 
 ## 実装元と保守
 

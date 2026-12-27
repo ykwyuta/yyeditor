@@ -1,7 +1,6 @@
 //! SQL Server（TDS）。
 
-use std::future::Future;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime};
 use futures_util::TryStreamExt;
@@ -12,28 +11,7 @@ use yy_sheet::pivot::Key;
 use yy_sheet::pivot::data::Given;
 use yy_sheet::pivot::db::SqlServer;
 
-use super::{CONNECT, QUERY, Res, Rows, STOPPED, num, stamp, text};
-
-/// 待つ間も、中止と時間切れを見る。
-async fn watch<T>(
-    until: Instant,
-    rows: usize,
-    go: &dyn Fn(usize) -> bool,
-    f: impl Future<Output = Res<T>>,
-) -> Res<T> {
-    let mut f = std::pin::pin!(f);
-    loop {
-        if let Ok(r) = tokio::time::timeout(Duration::from_millis(100), f.as_mut()).await {
-            return r;
-        }
-        if !go(rows) {
-            return Err(STOPPED.into());
-        }
-        if Instant::now() >= until {
-            return Err("時間内に答えがありませんでした".into());
-        }
-    }
-}
+use super::{CONNECT, QUERY, Res, Rows, num, runtime, stamp, text, watch};
 
 fn why(e: tiberius::error::Error) -> String {
     match e {
@@ -76,11 +54,7 @@ pub(super) fn read(
     if s.trust {
         c.trust_cert();
     }
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| e.to_string())?
-        .block_on(run(c, sql, s.bits, go))
+    runtime()?.block_on(run(c, sql, s.bits, go))
 }
 
 async fn run(c: Config, sql: &str, bits: bool, go: &dyn Fn(usize) -> bool) -> Res<Vec<Given>> {

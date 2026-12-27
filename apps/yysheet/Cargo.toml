@@ -16,7 +16,7 @@ path = "src/main.rs"
 default = ["ssh", "db"]
 # 接続先（SSH）のファイル・フォルダを開く組み込みの SSH クライアント（OpenSSH を使わない）
 ssh = ["dep:yy-ssh"]
-# SQL Server・Oracle を読む組み込みのドライバー（PC のドライバーを使わない）
+# データベースを読む組み込みのドライバー（PC のドライバーを使わない）
 db = ["dep:yy-db"]
 
 [target.'cfg(windows)'.dependencies]

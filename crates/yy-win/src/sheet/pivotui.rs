@@ -1345,8 +1345,7 @@ fn refresh_db(
     let login = r.login.as_ref().map(|u| {
         let k = (f.text("利用者の名前(&U):", u), f.secret("合い言葉(&P):"));
         f.note("名前と合い言葉は、今 1 回だけ使います。保存しません。", 1);
-        let ms = |s: &pivot::db::Server| matches!(s.kind, pivot::db::Native::SqlServer(_));
-        if r.native.as_ref().is_some_and(ms) {
+        if matches!(r.server.kind, pivot::db::Kind::SqlServer(_)) {
             f.note("名前を空にすると、今の Windows の利用者でつなぎます。", 1);
         }
         k
