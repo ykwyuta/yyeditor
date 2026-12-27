@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use crate::cfb;
-use crate::extra::Control;
-use crate::shape::{Blob, Target};
+use crate::extra::{Control, Extra};
+use crate::shape::{Blob, Media, Target};
 
 const NATIVE: &str = "\u{1}Ole10Native";
 
@@ -207,6 +207,30 @@ pub fn set_content(c: &mut Control, bytes: Vec<u8>) -> bool {
     true
 }
 
+/// シートに見せている絵。アイコンで見せているものは `None`（中身を替えても変わらない）。
+pub fn picture(c: &Control) -> Option<&Arc<Media>> {
+    if !c.ole || c.frag.xml.contains("DVASPECT_ICON") {
+        return None;
+    }
+    c.frag.links.iter().find_map(|l| match &l.to {
+        Target::Media(m) => Some(m),
+        _ => None,
+    })
+}
+
+/// 番号が `id` のオブジェクトの絵を替える（前の版向けの図形の絵も）。
+pub fn set_picture(x: &mut Extra, id: u32, new: &Arc<Media>) {
+    let own = (x.controls.iter_mut())
+        .filter(|c| c.id == id)
+        .map(|c| &mut c.frag);
+    let old = x.vml.iter_mut().filter(|v| v.0 == id).map(|v| &mut v.1);
+    for l in own.chain(old).flat_map(|f| &mut f.links) {
+        if let Target::Media(m) = &mut l.to {
+            *m = new.clone();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -279,6 +303,39 @@ mod tests {
         let mut c = control("bin", pdf);
         assert!(set_content(&mut c, b"%PDF-1.7 b".to_vec()));
         assert_eq!(content(&c).unwrap().bytes, b"%PDF-1.7 b");
+    }
+
+    #[test]
+    fn changes_both_pictures() {
+        let image = |b: u8| {
+            Arc::new(Media {
+                ext: "emf".into(),
+                bytes: vec![b],
+            })
+        };
+        let link = || Link {
+            kind: "image".into(),
+            to: Target::Media(image(1)),
+        };
+        let mut c = control("docx", b"PK".to_vec());
+        c.frag.links.push(link());
+        let mut x = Extra::default();
+        let frag = Frag {
+            xml: "".into(),
+            links: vec![link()],
+        };
+        x.vml = vec![(1025, frag.clone()), (1026, frag)];
+        x.controls = vec![c];
+        set_picture(&mut x, 1025, &image(2));
+        let shown = |f: &Frag| match &f.links.last().unwrap().to {
+            Target::Media(m) => m.bytes[0],
+            _ => 0,
+        };
+        assert_eq!(picture(&x.controls[0]).unwrap().bytes, [2]);
+        assert_eq!((shown(&x.vml[0].1), shown(&x.vml[1].1)), (2, 1));
+        assert_eq!(content(&x.controls[0]).unwrap().bytes, b"PK");
+        x.controls[0].frag.xml = "<oleObject dvAspect=\"DVASPECT_ICON\"/>".into();
+        assert!(picture(&x.controls[0]).is_none());
     }
 
     #[test]

@@ -222,8 +222,8 @@ fn embedded(id: u32) {
         );
     }
     f.note(
-        "中身を替えても、シートに見えている絵は変わりません（Excel でオブジェクトを開くと、作り直されます）。",
-        2,
+        "中身を替えると、シートに見える絵を、その種類のアプリ（Word・Excel など）に描き直してもらいます。アプリがないときと、アイコンで見せているときは、絵は変わりません。",
+        3,
     );
     let Some(a) = f.show(frame, &|_| Ok(())) else {
         return;
@@ -326,17 +326,63 @@ fn take(frame: HWND, id: u32, old: &Content, path: &Path) {
         set_status("中身は変わっていません");
         return;
     }
+    // 見えている絵
+    let shown = with(|a| {
+        let c = a.sheet().extra.controls.iter().find(|c| c.id == id)?;
+        ole::picture(c).cloned()
+    })
+    .flatten();
+    let new = match &shown {
+        Some(_) if super::olepic::can(&old.ext) => {
+            set_status("アプリに絵を描き直してもらっています...");
+            let was = unsafe { SetCursor(LoadCursorW(None, IDC_WAIT).ok()) };
+            let r = super::olepic::render(path);
+            unsafe { SetCursor(Some(was)) };
+            r.ok().map(Arc::new)
+        }
+        _ => None,
+    };
+    let redrawn = new.is_some();
     let mut done = false;
     with(|a| {
+        let shapes = &a.sheet().shapes;
+        let i = shapes.iter().position(|o| o.sort() == Sort::Control(id));
+        // 新しい絵の形に合わせて、枠の大きさを変える（倍率はそのまま）
+        let frame = (|| {
+            let (i, old, new) = (i?, shown.as_ref()?, new.as_ref()?);
+            let (a0, b0) = super::picui::points(old)?;
+            let (a1, b1) = super::picui::points(new)?;
+            let mut f = a.frame_of(Pick::Shape(i));
+            let (l, t) = (f.c.0 - f.w / 2.0, f.c.1 - f.h / 2.0);
+            (f.w, f.h) = (f.w * a1 / a0, f.h * b1 / b0);
+            f.c = (l + f.w / 2.0, t + f.h / 2.0);
+            Some((i, a.corners(&f)))
+        })();
         a.objects_edit("オブジェクトの中身を変えられ", |s| {
             let x = Arc::make_mut(&mut s.extra);
-            if let Some(c) = x.controls.iter_mut().find(|c| c.id == id) {
-                done = ole::set_content(c, bytes);
+            let Some(c) = x.controls.iter_mut().find(|c| c.id == id) else {
+                return;
+            };
+            done = ole::set_content(c, bytes);
+            if !done {
+                return;
+            }
+            if let Some(m) = &new {
+                ole::set_picture(x, id, m);
+            }
+            if let Some((i, (from, to))) = frame {
+                let o = &mut Arc::make_mut(&mut s.shapes)[i];
+                (o.from, o.to) = (from, to);
             }
         });
+        a.charts.forget();
+        a.invalidate();
     });
     if done {
-        set_status("オブジェクトの中身を変えました");
+        set_status(match (redrawn, shown) {
+            (false, Some(_)) => "オブジェクトの中身を変えました（絵は描き直せませんでした）",
+            _ => "オブジェクトの中身を変えました",
+        });
     } else {
         error_box(
             frame,

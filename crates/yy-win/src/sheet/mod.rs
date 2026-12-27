@@ -30,6 +30,7 @@ mod linkui;
 mod look;
 mod multiui;
 mod nav;
+mod olepic;
 mod pageui;
 mod paint;
 mod palette;
