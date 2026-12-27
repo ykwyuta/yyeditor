@@ -1475,6 +1475,10 @@ pub(super) fn context_menu(hwnd: HWND, x: i32, y: i32) -> bool {
                 item(ID_RANGE, "選んでいるセルをデータにする(&D)")?;
                 AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
             }
+            if with(|a| a.picked_content().is_some()) == Some(true) {
+                item(super::contentui::ID_CONTENT, "中身を編集(&E)...\tF2")?;
+                AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
+            }
             if with(|a| a.picked_part().is_some()) == Some(true) {
                 item(super::ctlui::ID_SETUP, "部品の設定(&P)...")?;
                 AppendMenuW(menu, MF_SEPARATOR, 0, None)?;

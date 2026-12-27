@@ -15,6 +15,7 @@ mod cellui;
 mod chartui;
 mod clipui;
 mod condui;
+mod contentui;
 mod ctlui;
 mod delimui;
 mod entry;

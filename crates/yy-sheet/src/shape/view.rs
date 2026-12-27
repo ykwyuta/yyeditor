@@ -1,5 +1,7 @@
 //! 図形の XML から、画面に出す中身を読み取る。
 
+use std::borrow::Cow;
+
 use super::geometry::eccentric;
 use super::node::Node;
 use super::{
@@ -383,16 +385,21 @@ impl Reader<'_> {
             ..Turn::default()
         };
         let is_drawing = |l: &&Link| l.kind.ends_with("/diagramDrawing");
-        if let Some(Target::Part(b)) = self.links.iter().find(is_drawing).map(|l| &l.to)
-            && let Ok(xml) = std::str::from_utf8(&b.bytes)
-            && let Ok(root) = Node::parse(xml)
+        let size = n.at(&["xfrm", "ext"]);
+        let size = size.and_then(|e| Some((e.num("cx")?, e.num("cy")?)));
+        let size = size.filter(|s| s.0 > 0.0 && s.1 > 0.0);
+        let shown = match self.links.iter().find(is_drawing).map(|l| &l.to) {
+            Some(Target::Part(b)) => std::str::from_utf8(&b.bytes).ok().map(Cow::Borrowed),
+            // 中身を変えたものなど。種類に合わせて並べる
+            _ => size
+                .and_then(|s| super::smart::drawing(self.links, s))
+                .map(Cow::Owned),
+        };
+        if let Some(xml) = shown
+            && let Ok(root) = Node::parse(&xml)
             && let Some(tree) = root.at(&["drawing", "spTree"])
         {
-            let size = n.at(&["xfrm", "ext"]);
-            let size = size.and_then(|e| Some((e.num("cx")?, e.num("cy")?)));
-            let (w, h) = size
-                .filter(|s| s.0 > 0.0 && s.1 > 0.0)
-                .unwrap_or((1.0, 1.0));
+            let (w, h) = size.unwrap_or((1.0, 1.0));
             let space = Space {
                 child: (0.0, 0.0, w, h),
                 at: whole.at,
@@ -401,7 +408,8 @@ impl Reader<'_> {
             self.parts.push(blank(whole, &[]));
             for k in &tree.kids {
                 if matches!(k.name.as_str(), "sp" | "cxnSp" | "pic" | "grpSp") {
-                    self.object(k, Some(space), &[], None);
+                    // 横倒しの形があっても、全体の枠は回っていない
+                    self.object(k, Some(space), &[whole], None);
                 }
             }
             return;
@@ -616,6 +624,20 @@ impl Reader<'_> {
                     font: fonts[usize::from(wide)].clone(),
                 });
                 para.runs.extend(runs);
+            }
+            // 行頭の記号
+            let mark = n.at(&["pPr", "buChar"]).and_then(|b| b.attr("char"));
+            if let Some(c) = mark.and_then(|m| m.chars().next())
+                && let Some(r) = para.runs.first_mut()
+                && !r.text.is_empty()
+            {
+                // 記号の書体の文字は、丸にする
+                let c = if ('\u{E000}'..='\u{F8FF}').contains(&c) {
+                    '•'
+                } else {
+                    c
+                };
+                r.text.insert_str(0, &format!("{c} "));
             }
             paras.push(para);
         }

@@ -10,6 +10,7 @@ mod handles;
 pub mod layout;
 mod node;
 mod sites;
+pub mod smart;
 mod view;
 
 use std::sync::Arc;

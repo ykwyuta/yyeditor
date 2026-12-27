@@ -377,6 +377,12 @@ fn smart_art(
     let Some(k) = used.iter().position(|l| l.kind.ends_with("/diagramData")) else {
         return Ok(());
     };
+    // 形の位置のもとになる、枠の大きさを残す
+    let zero = "<a:ext cx=\"0\" cy=\"0\"/>";
+    if let Some(i) = xml.find(zero) {
+        let ext = format!("<a:ext cx=\"{:.0}\" cy=\"{:.0}\"/>", size.2, size.3);
+        xml.replace_range(i..i + zero.len(), &ext);
+    }
     let Target::Part(data) = &used[k].to else {
         return Ok(());
     };
@@ -404,12 +410,6 @@ fn smart_art(
         kind: r.full.clone(),
         to: Target::Part(shown),
     });
-    // 形の位置のもとになる、枠の大きさを残す
-    let zero = "<a:ext cx=\"0\" cy=\"0\"/>";
-    if let Some(i) = xml.find(zero) {
-        let ext = format!("<a:ext cx=\"{:.0}\" cy=\"{:.0}\"/>", size.2, size.3);
-        xml.replace_range(i..i + zero.len(), &ext);
-    }
     Ok(())
 }
 

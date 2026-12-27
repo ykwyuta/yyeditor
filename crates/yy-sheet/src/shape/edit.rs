@@ -411,7 +411,7 @@ impl El {
         self.kid_mut(name)
     }
 
-    fn text(&self) -> String {
+    pub(super) fn text(&self) -> String {
         self.kids
             .iter()
             .map(|k| match k {

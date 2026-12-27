@@ -248,7 +248,7 @@ fn need(id: u16) -> Need {
         cellui::ID_BY_VALUE..=cellui::ID_BY_ICON => Name("autoFilter"),
         cellui::ID_CHECK | cellui::ID_CHECK_CLEAR | cellui::ID_AUTOFILTER => Name(""),
         _ if chartui::edits(id) => Name("objects"),
-        ctlui::ID_NEW..=ctlui::ID_SETUP => Name("objects"),
+        ctlui::ID_NEW..=contentui::ID_CONTENT => Name("objects"),
         pivotui::ID_NEW => Name(""),
         821..=pivotui::ID_LAST | slicerui::ID_SLICER..=slicerui::ID_LAST => Name("pivotTables"),
         ID_MERGE

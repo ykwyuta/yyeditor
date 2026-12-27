@@ -1717,3 +1717,55 @@ fn makes_form_controls() {
         }
     }
 }
+
+/// Excel の作った SmartArt（`YY_SMART` のフォルダーの `sa.xlsx`）の項目を変えて書く（Excel で確かめる）。
+#[test]
+fn edits_smart_art() {
+    use crate::shape::smart::{Item, items, set_items};
+    let Ok(dir) = std::env::var("YY_SMART") else {
+        return;
+    };
+    let dir = std::path::Path::new(&dir);
+    let ctx = Context::new(1 << 30, std::env::temp_dir());
+    let l = open(&ctx, &dir.join("sa.xlsx"), &mut |_, _| true).unwrap();
+    let look = crate::shape::look(&l.book);
+    for (n, whole) in [(1, true), (2, false)] {
+        let mut b = l.book.clone();
+        let mut want = Vec::new();
+        for o in Arc::make_mut(&mut b.sheets[0].shapes) {
+            let mut list = items(o).unwrap();
+            let last = list.len() - 1;
+            list[last].text = "変えた文字".into();
+            if whole {
+                list.insert(
+                    1,
+                    Item {
+                        level: 1,
+                        text: "足した項目".into(),
+                    },
+                );
+                list.push(Item {
+                    level: 0,
+                    text: "最後".into(),
+                });
+            }
+            assert!(set_items(o, &list, &look), "{}", o.name);
+            want.push(items(o).unwrap());
+        }
+        let path = dir.join(format!("one{n}.xlsx"));
+        save(&ctx, &b, 0, &path, &mut |_, _| true).unwrap();
+        let again = open(&ctx, &path, &mut |_, _| true).unwrap();
+        let now: Vec<_> = again.book.sheets[0]
+            .shapes
+            .iter()
+            .map(|o| items(o).unwrap())
+            .collect();
+        assert_eq!(now, want);
+        assert!(
+            again.book.sheets[0]
+                .shapes
+                .iter()
+                .all(|o| o.view.parts.len() > 2)
+        );
+    }
+}

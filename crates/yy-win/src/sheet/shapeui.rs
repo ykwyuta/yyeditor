@@ -562,6 +562,12 @@ impl App {
         let Some(o) = self.sheet().shapes.get(i) else {
             return;
         };
+        if self.picked_content().is_some() {
+            // 画面で中身を編集する図
+            let id = WPARAM(usize::from(super::contentui::ID_CONTENT));
+            let _ = unsafe { PostMessageW(Some(self.frame), WM_COMMAND, id, LPARAM(0)) };
+            return;
+        }
         let Some(old) = shape::text(o) else {
             set_status("この図には文字を入れられません");
             return;
@@ -994,6 +1000,9 @@ pub(super) fn command(id: u16) -> bool {
         return with(|a| a.objects_paste()) == Some(true) || super::picui::paste();
     }
     if super::picui::command(id) {
+        return true;
+    }
+    if super::contentui::command(id) {
         return true;
     }
     if id == super::ctlui::ID_SETUP {
