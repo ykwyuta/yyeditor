@@ -12,6 +12,7 @@ use yy_formula::{Expr, eq_text};
 
 use crate::formula::{Formula, Name, Spot, each_formula};
 use crate::xlsx::MAX_LINK_CELLS;
+use crate::xlsx::xml::Elem;
 use crate::{Context, Value, Workbook};
 
 /// ほかのブック。
@@ -21,6 +22,8 @@ pub struct Link {
     pub name: Arc<str>,
     /// ファイルの場所（`.xlsx` にあったまま）
     pub target: Arc<str>,
+    /// ほかのアプリの値（DDE・OLE）へのリンクの、もとの XML。つながず、前の値だけを使う
+    pub raw: Option<Arc<str>>,
     pub sheets: Vec<LinkSheet>,
     /// 定義された名前（`[Book2.xlsx]!名前` の形）
     pub names: Vec<Name>,
@@ -103,6 +106,81 @@ pub(crate) fn name_of(target: &str, links: &[Link]) -> Arc<str> {
         k += 1;
     }
     name.into()
+}
+
+/// リンクの項目（新しい書き方と古い書き方が並ぶときは、値のある古いほう）。
+fn app_items<'a>(e: &'a Elem, out: &mut Vec<&'a Elem>) {
+    for k in &e.kids {
+        match &*k.name {
+            "ddeItem" | "oleItem" => out.push(k),
+            "Choice" => {}
+            _ => app_items(k, out),
+        }
+    }
+}
+
+/// ほかのアプリへのリンク（DDE・OLE）を読む。項目を、前の値を持つ名前にする。
+pub(crate) fn of_app(e: &Elem, raw: &str, target: &str, links: &[Link], left: &mut usize) -> Link {
+    let topic = match &*e.name {
+        "ddeLink" => format!("{}|{}", e.str("ddeService"), e.str("ddeTopic")),
+        _ => format!("{}|{}", e.str("progId"), percent(target)),
+    };
+    // 区切りも `_` になるので、場所の全体が名前になる
+    let name = name_of(&topic.replace(['/', '\\', '?'], "_"), links);
+    let mut out = Link {
+        target: target.into(),
+        raw: Some(raw.into()),
+        ..Link::default()
+    };
+    let mut items = Vec::new();
+    app_items(e, &mut items);
+    for i in items.into_iter().take(65_536) {
+        let values = i.kid("values");
+        let num = |n: &str| {
+            values
+                .and_then(|v| v.tag().num::<usize>(n))
+                .unwrap_or(1)
+                .max(1)
+        };
+        let mut list: Vec<Expr> = Vec::new();
+        for v in values.into_iter().flat_map(|v| v.all("value")) {
+            if *left == 0 {
+                break;
+            }
+            *left -= 1;
+            let text = v.kid("val").map_or("", |t| &*t.text);
+            list.push(match &*v.str("t") {
+                "str" => Expr::Text(text.into()),
+                "b" => Expr::Bool(matches!(text.trim(), "1" | "true")),
+                "e" => Expr::Err(
+                    yy_formula::Error::parse(text.trim()).unwrap_or(yy_formula::Error::Ref),
+                ),
+                "nil" => Expr::Text("".into()),
+                _ => Expr::Num(
+                    text.trim()
+                        .parse()
+                        .ok()
+                        .filter(|n: &f64| n.is_finite())
+                        .unwrap_or(0.0),
+                ),
+            });
+        }
+        let (rows, cols) = (num("rows"), num("cols"));
+        let e = if rows.checked_mul(cols) != Some(list.len()) || list.is_empty() {
+            Expr::Err(yy_formula::Error::Ref)
+        } else if list.len() == 1 {
+            list.remove(0)
+        } else {
+            Expr::Array(list.chunks(cols).map(<[Expr]>::to_vec).collect())
+        };
+        out.names.push(Name {
+            name: format!("[{name}]!{}", i.str("name")).into(),
+            formula: Formula::from_expr(e),
+            hidden: false,
+        });
+    }
+    out.name = name;
+    out
 }
 
 /// `%20` などを戻す。
@@ -483,6 +561,7 @@ mod tests {
             ..one.clone()
         };
         b.links = Arc::new(vec![Link {
+            raw: None,
             name: "B.xlsx".into(),
             target: "B.xlsx".into(),
             sheets: vec![one, gone],

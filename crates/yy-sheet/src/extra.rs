@@ -703,6 +703,8 @@ pub struct Control {
 /// シートの設定。
 #[derive(Clone, Debug, Default)]
 pub struct Extra {
+    /// データベースから読んだ範囲の設定（`queryTable` の部品。範囲は同じ名前の定義が持つ）
+    pub queries: Vec<Arc<str>>,
     /// ファイルの中のシートの番号（スライサーがシートを指すのに使う。0 は未定）
     pub id: u32,
     pub state: State,

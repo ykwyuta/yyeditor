@@ -99,7 +99,7 @@ fn command(text: &str) -> Option<Place> {
     })
 }
 
-fn connection(book: &Workbook, id: &str) -> Option<Elem> {
+pub(crate) fn connection(book: &Workbook, id: &str) -> Option<Elem> {
     let all = book.outside.as_ref()?.links.iter();
     let b = all
         .filter(|l| l.kind.ends_with("/connections"))
@@ -138,7 +138,12 @@ fn origin_of(book: &Workbook, d: &Data, links: &[crate::shape::Link]) -> Origin 
     if s.str("type") == "consolidation" {
         return Origin::Inside;
     }
-    let Some(c) = connection(book, &s.str("connectionId")) else {
+    by_connection(book, &s.str("connectionId"))
+}
+
+/// 接続の番号の指す場所。
+pub(crate) fn by_connection(book: &Workbook, id: &str) -> Origin {
+    let Some(c) = connection(book, id) else {
         return Origin::Other(String::new());
     };
     let name = c.str("name");

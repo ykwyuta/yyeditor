@@ -21,6 +21,7 @@ use crate::formula::Iterate;
 use crate::formula::{Formula, Name};
 use crate::geom::BaseFont;
 use crate::links::Link;
+use crate::qtable;
 use crate::rich::{MAX_RUNS, Rich};
 use crate::ruby::{Kind, Ruby};
 use crate::shape::Look;
@@ -529,6 +530,12 @@ pub fn open(ctx: &Context, path: &Path, progress: Progress<'_>) -> io::Result<Lo
                     if on {
                         filtered[i].push((d.table.r0, d.table.r1));
                     }
+                    let own = self::rels(&zip, &r.target)?;
+                    if let Some(q) = own.iter().find(|r| r.kind == "queryTable" && !r.external) {
+                        d.query = zip
+                            .read(&q.target, MAX_PART)?
+                            .and_then(|b| qtable::read(&b));
+                    }
                     Arc::make_mut(&mut book.sheets[i].tables).push(d);
                 }
                 _ => lost.add("テーブルの一部（値と書式は残ります）"),
@@ -585,6 +592,13 @@ pub fn open(ctx: &Context, path: &Path, progress: Progress<'_>) -> io::Result<Lo
             old.print.title_rows,
             old.print.title_cols,
         );
+        for r in rels
+            .iter()
+            .filter(|r| r.kind == "queryTable" && !r.external)
+        {
+            let q = zip.read(&r.target, MAX_PART)?;
+            new.queries.extend(q.and_then(|b| qtable::read(&b)));
+        }
         let mut input = SheetParts {
             zip: &zip,
             cache: &mut media,

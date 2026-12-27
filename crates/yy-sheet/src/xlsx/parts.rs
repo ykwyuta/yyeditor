@@ -8,12 +8,12 @@ use super::read::{MAX_PART, rels};
 use super::sheet::area_ref;
 use super::styles::Xfs;
 use super::write::{HEAD, MAIN, REL, cell_name};
-use super::xml::{Elem, Event, Xml, decode_x, esc};
+use super::xml::{Elem, Event, Xml, decode_x, esc, unescape};
 use super::zip::Zip;
 use super::{Lost, MAX_COLS, MAX_ROWS};
 use crate::extra::FilterTest;
 use crate::formula::Formula;
-use crate::links::{Link, LinkSheet, link_name, name_of};
+use crate::links::{Link, LinkSheet, link_name, name_of, of_app};
 use crate::style::Rect;
 use crate::tables::{ColumnInfo, TableDef, TableStyle};
 use crate::{CellError, Value};
@@ -74,6 +74,7 @@ pub(super) fn table(b: &[u8], xfs: &Xfs) -> io::Result<Option<(TableDef, bool)>>
                         tests: Vec::new(),
                         sort: Vec::new(),
                         id: t.num("id").unwrap_or(0),
+                        query: None,
                     });
                 }
                 ("autoFilter", Some(d)) => {
@@ -133,6 +134,23 @@ pub(super) fn table(b: &[u8], xfs: &Xfs) -> io::Result<Option<(TableDef, bool)>>
     }))
 }
 
+/// 列の番号（ないもの・重なるものには、空いている番号を付ける）。
+pub(super) fn column_ids(d: &TableDef) -> Vec<u32> {
+    let old: Vec<u32> = d.info.iter().map(|c| c.id).collect();
+    let mut used = std::collections::HashSet::new();
+    let mut next = 1;
+    let mut one = |mut id: u32| {
+        if id == 0 || !used.insert(id) {
+            while old.contains(&next) || !used.insert(next) {
+                next += 1;
+            }
+            id = next;
+        }
+        id
+    };
+    old.iter().map(|id| one(*id)).collect()
+}
+
 /// 書くときに分かっている、列ごとの集計行の中身（文字列か、式）。
 pub(super) enum Total {
     None,
@@ -145,6 +163,8 @@ pub(super) enum Total {
 pub(super) fn table_xml(
     d: &TableDef,
     id: u32,
+    ids: &[u32],
+    fields: Option<&[u32]>,
     totals: &[Total],
     formulas: &[Option<String>],
     dxf: &mut dyn FnMut(&crate::style::Style) -> Option<usize>,
@@ -157,6 +177,9 @@ pub(super) fn table_xml(
         "{HEAD}<table xmlns=\"{MAIN}\" id=\"{id}\" name=\"{name}\" displayName=\"{name}\" ref=\"{}\"",
         area(last)
     );
+    if fields.is_some() {
+        o.push_str(" tableType=\"queryTable\"");
+    }
     if !t.header {
         o.push_str(" headerRowCount=\"0\"");
     }
@@ -178,17 +201,16 @@ pub(super) fn table_xml(
         ));
     }
     let _ = write!(o, "<tableColumns count=\"{}\">", t.columns.len());
-    let old: Vec<u32> = d.info.iter().map(|c| c.id).collect();
-    let mut used = std::collections::HashSet::new();
     for (i, c) in t.columns.iter().enumerate() {
-        let mut id = old[i];
-        if id == 0 || !used.insert(id) {
-            id = 1;
-            while old.contains(&id) || !used.insert(id) {
-                id += 1;
-            }
+        let id = ids[i];
+        let _ = write!(o, "<tableColumn id=\"{id}\"");
+        if fields.is_some() {
+            let _ = write!(o, " uniqueName=\"{id}\"");
         }
-        let _ = write!(o, "<tableColumn id=\"{id}\" name=\"{}\"", attr_text(c));
+        let _ = write!(o, " name=\"{}\"", attr_text(c));
+        if let Some(f) = fields.and_then(|f| f.get(i)) {
+            let _ = write!(o, " queryTableFieldId=\"{f}\"");
+        }
         let mut inner = String::new();
         if let Some(Some(f)) = formulas.get(i) {
             let _ = write!(
@@ -233,8 +255,7 @@ pub(super) fn table_xml(
     o
 }
 
-/// ほかのブックへのリンクを読む。ブックでないもの（DDE・OLE）は名前のないリンクにする。`left` は
-/// 読める値の残りの数。
+/// ほかのブック・アプリへのリンクを読む。`left` は読める値の残りの数。
 pub(super) fn link(
     zip: &Zip,
     part: &str,
@@ -248,12 +269,20 @@ pub(super) fn link(
     let rels = rels(zip, part)?;
     let mut out = Link::default();
     let mut x = Xml::new(&b[..]);
+    let mut ns: Vec<(String, String)> = Vec::new();
     let mut sheet: Option<usize> = None;
     let mut cell: Option<(u64, u32)> = None;
     let mut kind = String::new();
     loop {
         match x.next()? {
             Event::Start(t) => match t.name {
+                "externalLink" => {
+                    let all = t.attrs().filter_map(|(n, v)| {
+                        let p = n.strip_prefix("xmlns:")?;
+                        Some((p.to_owned(), unescape(v).into_owned()))
+                    });
+                    ns.extend(all.take(100));
+                }
                 "externalBook" => {
                     let id = t.rel("id").unwrap_or_default();
                     if let Some(r) = rels.iter().find(|r| r.id == id) {
@@ -262,8 +291,14 @@ pub(super) fn link(
                     }
                 }
                 "ddeLink" | "oleLink" => {
-                    lost.add("DDE・OLE のリンク");
-                    return Ok(Link::default());
+                    let head = Elem::of(&t);
+                    let id = t.rel("id").unwrap_or_default().into_owned();
+                    let e = x.tree(head)?;
+                    let mut raw = String::new();
+                    e.write(&mut raw, &ns, &|_| None);
+                    let to = rels.iter().find(|r| r.id == id);
+                    let to = to.map_or("", |r| &*r.target);
+                    return Ok(of_app(&e, &raw, to, links, left));
                 }
                 "sheetName" if out.sheets.len() < MAX_LINK_ITEMS => out.sheets.push(LinkSheet {
                     name: Arc::from(&*t.attr("val").unwrap_or_default()),
@@ -322,6 +357,17 @@ pub(super) const LINK_CELLS: usize = MAX_LINK_CELLS;
 
 /// ほかのブックへのリンクを書く。
 pub(super) fn link_xml(l: &Link) -> String {
+    if let Some(x) = &l.raw {
+        let mut e = Elem::parse(x.as_bytes()).unwrap_or_default();
+        if e.name == "oleLink" {
+            e.unset("xmlns:r");
+            e.add_attrs(&format!(" xmlns:r=\"{REL}\" r:id=\"rId1\""));
+        }
+        return format!(
+            "{HEAD}<externalLink xmlns=\"{MAIN}\">{}</externalLink>",
+            e.text()
+        );
+    }
     let mut o = format!(
         "{HEAD}<externalLink xmlns=\"{MAIN}\"><externalBook xmlns:r=\"{REL}\" r:id=\"rId1\">"
     );

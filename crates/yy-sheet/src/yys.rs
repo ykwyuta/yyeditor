@@ -620,6 +620,7 @@ impl TableDir {
             tests: Vec::new(),
             sort: Vec::new(),
             id: 0,
+            query: None,
         })
     }
 }
@@ -641,6 +642,7 @@ impl LinkDir {
         Link {
             name: self.name.into(),
             target: self.target.into(),
+            raw: None,
             sheets: self
                 .sheets
                 .into_iter()

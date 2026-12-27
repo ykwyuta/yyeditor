@@ -75,7 +75,7 @@ pub fn valid_name(name: &str) -> Result<(), String> {
 
 impl Sheet {
     /// 範囲に新しいテーブルを置けるか。
-    fn table_fits(&self, area: &Rect, own: Option<usize>) -> io::Result<()> {
+    pub(crate) fn table_fits(&self, area: &Rect, own: Option<usize>) -> io::Result<()> {
         let mut others = self.tables.iter().enumerate();
         if others.any(|(i, d)| Some(i) != own && area_of(&d.table).intersects(area)) {
             return err("ほかのテーブルと重なります");
@@ -98,7 +98,7 @@ impl Sheet {
         Ok(())
     }
 
-    fn empty_cells(&self, ctx: &Context, r: &Rect) -> io::Result<bool> {
+    pub(crate) fn empty_cells(&self, ctx: &Context, r: &Rect) -> io::Result<bool> {
         for row in r.top..=r.bottom {
             for col in r.left..=r.right {
                 if !self.get_source(ctx, row, col)?.is_empty()
@@ -190,6 +190,7 @@ pub fn create_table(
         tests: Vec::new(),
         sort: Vec::new(),
         id: 0,
+        query: None,
     });
     touch(book);
     Ok(())
@@ -322,7 +323,7 @@ pub fn add_row(
 }
 
 /// 足した行に、上の行の書式と、列の式を入れる。
-fn fill_rows(
+pub(crate) fn fill_rows(
     book: &mut Workbook,
     ctx: &Context,
     sheet: usize,

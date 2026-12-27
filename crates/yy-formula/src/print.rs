@@ -99,7 +99,12 @@ impl fmt::Display for Expr {
             Expr::At(e) => write!(f, "@{e}"),
             Expr::Name(n) => match n.strip_prefix('[').and_then(|x| x.split_once("]!")) {
                 Some((book, name)) => {
-                    write!(f, "{}{name}", crate::sheet_prefix(&format!("[{book}]")))
+                    f.write_str(&crate::sheet_prefix(&format!("[{book}]")))?;
+                    if plain_item(name) {
+                        f.write_str(name)
+                    } else {
+                        write!(f, "'{}'", name.replace('\'', "''"))
+                    }
                 }
                 None => f.write_str(n),
             },
@@ -107,6 +112,21 @@ impl fmt::Display for Expr {
             Expr::Opaque(t) => f.write_str(t),
         }
     }
+}
+
+/// ほかのブックの名前のうち、囲まずに書けるもの（セルの番地に見えるもの・記号を含むものは囲む）。
+fn plain_item(name: &str) -> bool {
+    let rest = name.trim_start_matches(|c: char| c.is_ascii_alphabetic());
+    let head = name.len() - rest.len();
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let a1 = (1..=3).contains(&head) && digits(rest);
+    let r1c1 = name.strip_prefix(['R', 'r']).is_some_and(|r| {
+        r.split_once(['C', 'c']).is_some_and(|(a, b)| {
+            let n = |s: &str| s.is_empty() || digits(s);
+            n(a) && n(b)
+        })
+    });
+    !a1 && !r1c1 && name.chars().all(|c| crate::is_name_char(c) || c == '\\')
 }
 
 impl fmt::Display for Ref {

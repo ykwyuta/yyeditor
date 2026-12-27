@@ -365,3 +365,173 @@ fn exercise(ctx: &Arc<Context>, book: &mut Workbook) {
         let _ = crate::yys::open(ctx.clone(), &path);
     }
 }
+
+fn given(name: &str, keys: Vec<crate::pivot::Key>) -> crate::pivot::data::Given {
+    crate::pivot::data::Given {
+        name: name.into(),
+        keys,
+    }
+}
+
+/// データベースから読んだ表の設定が残り、読んだ行で置き換えられる。
+#[test]
+fn database_tables_survive_and_refill() {
+    use crate::pivot::Key::{Date, Num, Text};
+    use crate::qtable::{self, At};
+    let mut b = Book::new(
+        "<row r=\"1\"><c r=\"A1\" t=\"str\"><v>店</v></c><c r=\"B1\" t=\"str\"><v>額</v></c><c r=\"C1\" t=\"str\"><v>倍</v></c><c r=\"F1\" t=\"str\"><v>数</v></c><c r=\"G1\" t=\"str\"><v>日</v></c></row>\
+         <row r=\"2\"><c r=\"A2\" t=\"str\"><v>x</v></c><c r=\"B2\"><v>1</v></c><c r=\"C2\"><f>B2*2</f><v>2</v></c><c r=\"F2\"><v>1</v></c><c r=\"G2\"><v>1</v></c></row>\
+         <row r=\"3\"><c r=\"A3\" t=\"str\"><v>y</v></c><c r=\"B3\"><v>2</v></c><c r=\"C3\"><f>B3*2</f><v>4</v></c></row>\
+         <row r=\"4\"><c r=\"A4\" t=\"str\"><v>集計</v></c><c r=\"B4\"><f>SUBTOTAL(109,表1[額])</f><v>3</v></c></row>\
+         <row r=\"6\"><c r=\"A6\" t=\"str\"><v>下</v></c></row>",
+    );
+    b.parts[0].1 = b.parts[0].1.replace(
+        "</worksheet>",
+        "<tableParts count=\"1\"><tablePart r:id=\"rId1\"/></tableParts></worksheet>",
+    );
+    let link = |id: &str, kind: &str, to: &str| {
+        format!(
+            "<Relationship Id=\"{id}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/{kind}\" Target=\"{to}\"/>"
+        )
+    };
+    let rels = |s: String| {
+        format!(
+            "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">{s}</Relationships>"
+        )
+    };
+    b.part(
+        "xl/worksheets/_rels/sheet1.xml.rels",
+        &rels(
+            link("rId1", "table", "../tables/table1.xml")
+                + &link("rId2", "queryTable", "../queryTables/queryTable2.xml"),
+        ),
+    );
+    b.part(
+        "xl/tables/_rels/table1.xml.rels",
+        &rels(link("rId1", "queryTable", "../queryTables/queryTable1.xml")),
+    );
+    b.part(
+        "xl/tables/table1.xml",
+        &format!("<table {NS} id=\"1\" name=\"表1\" displayName=\"表1\" ref=\"A1:C4\" tableType=\"queryTable\" totalsRowCount=\"1\"><tableColumns count=\"3\"><tableColumn id=\"4\" uniqueName=\"4\" name=\"店\" queryTableFieldId=\"1\" totalsRowLabel=\"集計\"/><tableColumn id=\"5\" uniqueName=\"5\" name=\"額\" queryTableFieldId=\"2\" totalsRowFunction=\"sum\"/><tableColumn id=\"6\" uniqueName=\"6\" name=\"倍\" queryTableFieldId=\"3\"><calculatedColumnFormula>B2*2</calculatedColumnFormula></tableColumn></tableColumns></table>"),
+    );
+    b.part(
+        "xl/queryTables/queryTable1.xml",
+        &format!("<queryTable {NS} name=\"ExternalData_1\" connectionId=\"1\"><queryTableRefresh nextId=\"9\"><queryTableFields count=\"4\"><queryTableField id=\"1\" name=\"店\" tableColumnId=\"4\"/><queryTableField id=\"2\" name=\"額\" tableColumnId=\"5\"/><queryTableField id=\"3\" dataBound=\"0\" tableColumnId=\"6\"/><queryTableField id=\"4\" name=\"消\" tableColumnId=\"7\"/></queryTableFields></queryTableRefresh></queryTable>"),
+    );
+    b.part(
+        "xl/queryTables/queryTable2.xml",
+        &format!("<queryTable {NS} name=\"範囲 Q\" connectionId=\"1\"><queryTableRefresh nextId=\"3\"><queryTableFields count=\"2\"><queryTableField id=\"1\" name=\"数\"/><queryTableField id=\"2\" name=\"日\"/></queryTableFields></queryTableRefresh></queryTable>"),
+    );
+    b.after = "<definedNames><definedName name=\"範囲_Q\" localSheetId=\"0\">Sheet1!$F$1:$G$2</definedName></definedNames>".into();
+    b.linked(
+        "connections",
+        "connections.xml",
+        &format!("<connections {NS}><connection id=\"1\" name=\"接\" type=\"5\"><dbPr connection=\"Provider=Microsoft.ACE.OLEDB.12.0;Data Source=C:\\a.accdb\" command=\"SELECT 1\"/></connection></connections>"),
+    );
+    let (ctx, l) = b.open();
+    assert!(l.lost.is_empty(), "{:?}", l.lost);
+    let all = vec![At::Table(0, 0), At::Range(0, 0)];
+    assert_eq!(qtable::all(&l.book), all);
+    let (l, lost) = round(&ctx, &l.book);
+    assert!(lost.is_empty(), "{lost:?}");
+    assert_eq!(qtable::all(&l.book), all);
+    let q = l.book.sheets[0].tables[0].query.clone().unwrap();
+    assert!(
+        q.contains("deletedField name=\"消\"") && !q.contains("tableColumnId=\"7\""),
+        "{q}"
+    );
+    assert!(matches!(
+        qtable::origin(&l.book, all[0]),
+        crate::pivot::outside::Origin::Db(_)
+    ));
+    let mut book = l.book;
+    let t = |s: &str| Text(s.into());
+    let rows = |n: usize| {
+        vec![
+            given("額", (0..n).map(|i| Num(i as f64 + 10.0)).collect()),
+            given("店", (0..n).map(|i| t(&format!("店{i}"))).collect()),
+        ]
+    };
+    let at = |b: &Workbook, r, c| b.sheets[0].get(&ctx, r, c).unwrap();
+    // 伸ばすと、下のセルは行ごとずれる
+    qtable::fill(&mut book, &ctx, all[0], &rows(5)).unwrap();
+    crate::formula::recalc(&mut book, &ctx);
+    assert_eq!(at(&book, 5, 0), Value::text("店4"));
+    assert_eq!(at(&book, 5, 2), 28.0.into());
+    assert_eq!(at(&book, 6, 0), Value::text("集計"));
+    assert_eq!(at(&book, 6, 1), 60.0.into());
+    assert_eq!(at(&book, 6, 2), Value::Empty);
+    let below = (7..20).find(|r| at(&book, *r, 0) == Value::text("下"));
+    assert!(below.is_some());
+    // 縮める
+    qtable::fill(&mut book, &ctx, all[0], &rows(1)).unwrap();
+    crate::formula::recalc(&mut book, &ctx);
+    let d = &book.sheets[0].tables[0];
+    assert_eq!((d.table.r1, d.info[1].total.as_deref()), (2, Some("sum")));
+    assert_eq!(at(&book, 2, 1), 10.0.into());
+    assert_eq!(at(&book, 3, 0), Value::Empty);
+    let two = [
+        given("数", vec![Num(7.0), Num(8.0), Num(9.0)]),
+        given("日", vec![Date(45000.0); 3]),
+    ];
+    qtable::fill(&mut book, &ctx, all[1], &two).unwrap();
+    assert_eq!(qtable::place(&book, all[1]).unwrap().2.bottom, 3);
+    assert_eq!(at(&book, 3, 5), 9.0.into());
+    let look = book.sheets[0].styles.at(3, 6).num_fmt;
+    assert_eq!(look.as_deref(), Some("yyyy/m/d"));
+    // 列が足りなければ、何も変えない
+    let before = at(&book, 1, 1);
+    assert!(qtable::fill(&mut book, &ctx, all[0], &two).is_err());
+    assert_eq!(at(&book, 1, 1), before);
+    let (l, lost) = round(&ctx, &book);
+    assert!(lost.is_empty(), "{lost:?}");
+    assert_eq!(qtable::all(&l.book), all);
+    let n = &l.book.sheets[0].names;
+    let n = n.iter().find(|n| &*n.name == "ExternalData_1").unwrap();
+    assert_eq!(&*n.formula.text, "=Sheet1!$A$1:$B$2");
+}
+
+/// ほかのアプリへのリンク（DDE・OLE）は、つながずに前の値と設定を残す。
+#[test]
+fn application_links_survive() {
+    let mut b = Book::new(
+        "<row r=\"1\"><c r=\"A1\"><f>[1]!'R1C1'</f><v>5</v></c><c r=\"B1\"><f>SUM([1]!many)</f><v>6</v></c><c r=\"C1\" t=\"str\"><f>[2]!'!S!R1'</f><v>え</v></c></row>",
+    );
+    b.linked(
+        "externalLink",
+        "externalLinks/externalLink1.xml",
+        &format!("<externalLink {NS}><ddeLink ddeService=\"Excel\" ddeTopic=\"[b.xlsx]Q\"><ddeItems><ddeItem name=\"R1C1\" advise=\"1\"><values><value><val>5</val></value></values></ddeItem><ddeItem name=\"many\"><values rows=\"2\" cols=\"2\"><value><val>1</val></value><value><val>2</val></value><value><val>3</val></value><value t=\"nil\"><val/></value></values></ddeItem></ddeItems></ddeLink></externalLink>"),
+    );
+    b.linked(
+        "externalLink",
+        "externalLinks/externalLink2.xml",
+        &format!("<externalLink {NS} xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\" xmlns:x14=\"http://schemas.microsoft.com/office/spreadsheetml/2009/9/main\"><oleLink r:id=\"rId1\" progId=\"Word.Document.12\"><oleItems><mc:AlternateContent><mc:Choice Requires=\"x14\"><x14:oleItem name=\"!S!R1\"/></mc:Choice><mc:Fallback><oleItem name=\"!S!R1\"><values><value t=\"str\"><val>え</val></value></values></oleItem></mc:Fallback></mc:AlternateContent></oleItems></oleLink></externalLink>"),
+    );
+    b.part(
+        "xl/externalLinks/_rels/externalLink2.xml.rels",
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/oleObject\" Target=\"file:///C:\\a\\d.docx\" TargetMode=\"External\"/></Relationships>",
+    );
+    b.after = "<externalReferences><externalReference r:id=\"rId2\"/><externalReference r:id=\"rId3\"/></externalReferences>".into();
+    let (ctx, l) = b.open();
+    assert!(l.lost.is_empty(), "{:?}", l.lost);
+    let look = |mut b: Workbook| {
+        b.sheets.iter_mut().for_each(|s| s.formulas.touch_all());
+        crate::formula::recalc(&mut b, &ctx);
+        let at = |c| b.sheets[0].get(&ctx, 0, c).unwrap();
+        assert_eq!(
+            (at(0), at(1), at(2)),
+            (5.0.into(), 6.0.into(), Value::text("え"))
+        );
+        assert_eq!(&*b.links[1].target, "file:///C:\\a\\d.docx");
+        assert_eq!(
+            &*b.sheets[0].formulas.cells[&(0, 0)].text,
+            "='[Excel|_b.xlsx_Q]'!'R1C1'"
+        );
+        b
+    };
+    let (l, lost) = round(&ctx, &look(l.book));
+    assert!(lost.is_empty(), "{lost:?}");
+    assert!(l.lost.is_empty(), "{:?}", l.lost);
+    let b = look(l.book);
+    assert!(b.links[1].raw.as_ref().unwrap().contains("x14:oleItem"));
+}

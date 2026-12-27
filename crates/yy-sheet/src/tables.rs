@@ -44,6 +44,8 @@ pub struct TableDef {
     pub sort: Vec<crate::extra::SortMark>,
     /// ファイルの中の番号（スライサーが指す。0 は未定）
     pub id: u32,
+    /// データベースから読んだ表の設定（`queryTable` の部品。[`crate::qtable`]）
+    pub query: Option<Arc<str>>,
 }
 
 /// 名前のテーブル（シートの番号も）。

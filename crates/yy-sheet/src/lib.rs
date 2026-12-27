@@ -42,6 +42,7 @@ pub mod ole;
 pub mod page;
 pub mod paste;
 pub mod pivot;
+pub mod qtable;
 pub mod query;
 pub mod ranges;
 pub mod rich;

@@ -93,7 +93,7 @@ fn read(path: &Path) -> std::result::Result<Workbook, String> {
     })
 }
 
-fn after(frame: HWND, r: std::io::Result<()>) -> bool {
+pub(super) fn after(frame: HWND, r: std::io::Result<()>) -> bool {
     with(|a| {
         a.charts.forget();
         a.after_edit();
@@ -114,6 +114,9 @@ fn refresh(frame: HWND, list: &[usize]) {
     for &k in list {
         let Some((name, path)) = with(|a| {
             let l = a.doc.book.links.get(k)?;
+            if l.raw.is_some() {
+                return None;
+            }
             let p = links::path_of(&l.target, a.doc.path.as_deref());
             Some((l.name.to_string(), p))
         })
@@ -168,6 +171,13 @@ fn refresh(frame: HWND, list: &[usize]) {
 }
 
 fn change(frame: HWND, k: usize) {
+    if with(|a| a.doc.book.links[k].raw.is_some()) == Some(true) {
+        info_box(
+            frame,
+            "ほかのアプリの値へのリンク（DDE・OLE）は、もとを変えられません。前に読んだ値を使います。",
+        );
+        return;
+    }
     let Some(p) = show_open(frame) else { return };
     let r = with(|a| {
         a.doc.edit(|b, _| {
@@ -223,6 +233,8 @@ fn dialog() {
             let one = |(k, l): (usize, &links::Link)| {
                 let place = links::path_of(&l.target, base)
                     .map_or_else(|| l.target.to_string(), |p| p.display().to_string());
+                let app = "ほかのアプリの値（更新はできません）";
+                let place = if l.raw.is_some() { app } else { &place };
                 (k, format!("{} — {place}", l.name))
             };
             let all = a.doc.book.links.iter().enumerate();

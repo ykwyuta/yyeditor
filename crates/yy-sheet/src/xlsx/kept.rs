@@ -352,6 +352,15 @@ impl Out {
     }
 
     /// 部品を書き、内容の種類を登録する。`part` は `xl/` から。
+    /// データベースから読んだ表の設定。
+    pub(super) fn query(&mut self, k: usize, xml: &str) -> io::Result<()> {
+        self.part(
+            &format!("xl/queryTables/queryTable{k}.xml"),
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.queryTable+xml",
+            format!("{}{xml}", super::write::HEAD).as_bytes(),
+        )
+    }
+
     pub(super) fn part(&mut self, part: &str, ctype: &str, body: &[u8]) -> io::Result<()> {
         self.zip.add(part, body)?;
         let _ = write!(

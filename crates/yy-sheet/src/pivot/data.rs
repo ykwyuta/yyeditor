@@ -46,7 +46,7 @@ pub struct Given {
 }
 
 /// 読んだ列を、もとの表の列にする。空・同じ名前の見出しは、番号を付けて分ける。
-pub(super) fn of_given(list: Vec<Given>, sys: DateSystem) -> io::Result<Vec<Col>> {
+pub(crate) fn of_given(list: Vec<Given>, sys: DateSystem) -> io::Result<Vec<Col>> {
     let rows = list.first().map_or(0, |c| c.keys.len());
     if rows == 0 {
         return err("読んだデータに行がありません");
@@ -121,7 +121,7 @@ impl Key {
         }
     }
 
-    pub(super) fn value(&self) -> Value {
+    pub(crate) fn value(&self) -> Value {
         match self {
             Key::Blank => Value::Empty,
             Key::Num(n) | Key::Date(n) => Value::Number(*n),

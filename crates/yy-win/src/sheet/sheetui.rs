@@ -250,7 +250,7 @@ fn need(id: u16) -> Need {
         cellui::ID_CHECK | cellui::ID_CHECK_CLEAR | cellui::ID_AUTOFILTER => Name(""),
         _ if chartui::edits(id) => Name("objects"),
         ctlui::ID_NEW..=inkui::ID_LAST => Name("objects"),
-        pivotui::ID_NEW => Name(""),
+        pivotui::ID_NEW | pivotui::ID_TABLE => Name(""),
         821..=pivotui::ID_LAST | slicerui::ID_SLICER..=slicerui::ID_LAST => Name("pivotTables"),
         ID_MERGE
         | ID_MERGE_CENTER

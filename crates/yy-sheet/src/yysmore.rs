@@ -345,6 +345,10 @@ pub(crate) struct Ext15 {
     tables: Vec<(u32, Vec<crate::whatif::DataTable>)>,
     /// 反復計算をするブックの、式の結果（続きから計算するため。シート・列・行・値）
     results: Vec<(u32, u32, u64, crate::value::Value)>,
+    /// データベースから読んだ表の設定（シート・テーブルの番号。`None` は範囲だけのもの）
+    queries: Vec<(u32, Option<u32>, String)>,
+    /// ほかのアプリへのリンク（リンクの番号・もとの XML）
+    apps: Vec<(u32, String)>,
 }
 
 /// 書く結果の数の上限。
@@ -368,6 +372,24 @@ pub(crate) fn ext15(book: &Workbook) -> Ext15 {
             })
             .take(RESULTS_MAX)
             .collect(),
+        queries: (book.sheets.iter().enumerate())
+            .flat_map(|(i, s)| {
+                let i = i as u32;
+                let t = s.tables.iter().enumerate();
+                let t = t.filter_map(move |(k, t)| {
+                    Some((i, Some(k as u32), t.query.as_ref()?.to_string()))
+                });
+                t.chain(
+                    s.extra
+                        .queries
+                        .iter()
+                        .map(move |q| (i, None, q.to_string())),
+                )
+            })
+            .collect(),
+        apps: (book.links.iter().enumerate())
+            .filter_map(|(i, l)| Some((i as u32, l.raw.as_ref()?.to_string())))
+            .collect(),
     }
 }
 
@@ -377,6 +399,29 @@ pub(crate) fn put15(book: &mut Workbook, ext: Ext15) {
         if let Some(s) = book.sheets.get_mut(i as usize) {
             list.retain(crate::whatif::DataTable::sound);
             Arc::make_mut(&mut s.extra).tables = list;
+        }
+    }
+    for (i, k, q) in ext.queries {
+        let (Some(s), Some(q)) = (
+            book.sheets.get_mut(i as usize),
+            crate::qtable::read(q.as_bytes()),
+        ) else {
+            continue;
+        };
+        match k {
+            None => Arc::make_mut(&mut s.extra).queries.push(q),
+            Some(k) => {
+                if let Some(t) = Arc::make_mut(&mut s.tables).get_mut(k as usize) {
+                    t.query = Some(q);
+                }
+            }
+        }
+    }
+    for (i, x) in ext.apps {
+        if let Some(l) = Arc::make_mut(&mut book.links).get_mut(i as usize)
+            && crate::xlsx::xml::Elem::parse(x.as_bytes()).is_ok()
+        {
+            l.raw = Some(x.into());
         }
     }
     for (i, c, r, v) in ext.results {

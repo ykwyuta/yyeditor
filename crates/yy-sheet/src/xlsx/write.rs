@@ -289,6 +289,8 @@ fn save_to(
             ));
         }
     }
+    let synced = crate::qtable::synced(book);
+    let book = synced.as_ref().unwrap_or(book);
     let names = sheet_names(book);
     let renamed = names.iter().zip(&book.sheets).any(|(n, s)| **n != *s.name);
     let extents: Vec<u64> = book.sheets.iter().map(last_row).collect();
@@ -328,6 +330,7 @@ fn save_to(
     let mut people = notes::People::default();
     let mut drawings = 0;
     let mut charts = 0;
+    let mut queries = 0;
     let mut tables = TableIds::new(book);
     let mut blocks = notes::Blocks::new(book);
     let mut pivots = 0;
@@ -345,7 +348,29 @@ fn save_to(
         for d in s.tables.iter() {
             let id = tables.next(d.id);
             let k = tables.count;
-            let xml = w.table(i, d, id)?;
+            let query = d.query.as_ref();
+            let query = query.filter(|q| crate::qtable::alive(book, i, q, true));
+            if query.is_none() && d.query.is_some() {
+                w.lost
+                    .add("データベースから読んだ表の設定（接続がありません）");
+            }
+            let ids = parts::column_ids(d);
+            let query = query.map(|q| crate::qtable::for_table(q, d, &ids));
+            let xml = w.table(i, d, id, &ids, query.as_ref().map(|q| &*q.1))?;
+            if let Some((q, _)) = query {
+                queries += 1;
+                out.query(queries, &q)?;
+                let mut own = Rels::default();
+                own.add(
+                    "queryTable",
+                    &format!("../queryTables/queryTable{queries}.xml"),
+                    false,
+                );
+                out.zip.add(
+                    &format!("xl/tables/_rels/table{k}.xml.rels"),
+                    relations_to(&own.0).as_bytes(),
+                )?;
+            }
             out.part(
                 &format!("xl/tables/table{k}.xml"),
                 "application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml",
@@ -355,6 +380,17 @@ fn save_to(
                 .rels
                 .add("table", &format!("../tables/table{k}.xml"), false);
             w.slots.tables.push(id);
+        }
+        for q in &x.queries {
+            if !crate::qtable::alive(book, i, q, false) {
+                w.lost
+                    .add("データベースから読んだ表の設定（接続がありません）");
+                continue;
+            }
+            queries += 1;
+            out.query(queries, q)?;
+            let to = format!("../queryTables/queryTable{queries}.xml");
+            w.rels.add("queryTable", &to, false);
         }
         let live = live_controls(s);
         if !x.notes.is_empty() {
@@ -584,7 +620,12 @@ fn save_to(
             parts::link_xml(l).as_bytes(),
         )?;
         let mut own = Rels::default();
-        own.add("externalLinkPath", &l.target, true);
+        let kind = match &l.raw {
+            Some(_) if l.target.is_empty() => continue,
+            Some(_) => "oleObject",
+            None => "externalLinkPath",
+        };
+        own.add(kind, &l.target, true);
         out.zip.add(
             &format!("xl/externalLinks/_rels/externalLink{k}.xml.rels"),
             relations_to(&own.0).as_bytes(),
@@ -1070,7 +1111,14 @@ impl Saver<'_> {
     }
 
     /// テーブルの部品。
-    fn table(&mut self, si: usize, d: &TableDef, id: u32) -> io::Result<String> {
+    fn table(
+        &mut self,
+        si: usize,
+        d: &TableDef,
+        id: u32,
+        ids: &[u32],
+        fields: Option<&[u32]>,
+    ) -> io::Result<String> {
         let s = &self.book.sheets[si];
         let t = &d.table;
         let mut totals = Vec::new();
@@ -1094,7 +1142,9 @@ impl Saver<'_> {
             .collect();
         let looks = &mut self.styles;
         let mut dxf = |s: &Style| Some(looks.dxf(s, &[None; 2]));
-        Ok(parts::table_xml(d, id, &totals, &formulas, &mut dxf))
+        Ok(parts::table_xml(
+            d, id, ids, fields, &totals, &formulas, &mut dxf,
+        ))
     }
 
     /// 式を、シートの名前を直してファイルの書き方にする。

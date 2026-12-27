@@ -1144,6 +1144,28 @@ impl Parser<'_> {
         }
         let name = j + 1;
         j = name;
+        // ほかのアプリの項目（`'R1C1:R2C2'`）は囲んである
+        if self.s.get(j) == Some(&'\'') {
+            let mut out: String = self.s[from..end].iter().collect();
+            out.push('!');
+            let empty = out.len();
+            loop {
+                j += 1;
+                match self.s.get(j)? {
+                    '\'' if self.s.get(j + 1) == Some(&'\'') => {
+                        out.push('\'');
+                        j += 1;
+                    }
+                    '\'' => break,
+                    c => out.push(*c),
+                }
+            }
+            if out.len() == empty {
+                return None;
+            }
+            self.i = j + 1;
+            return Some(Arc::from(out));
+        }
         while matches!(self.s.get(j), Some(c) if is_name_char(*c) || *c == '\\') {
             j += 1;
         }

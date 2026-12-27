@@ -3,12 +3,13 @@
 use std::io;
 
 use yy_sheet::links;
+use yy_sheet::pivot::data::Given;
 use yy_sheet::pivot::outside::Origin;
 use yy_sheet::pivot::pick::{self, CAPTIONS, DATES, MEASURES, Spot, TOPS, Test};
 use yy_sheet::pivot::table::{FUNCS, NEXT, PREV, SHOWS};
 use yy_sheet::pivot::{self, By, Data, Func, Key, Show, Source, Table, VALUES};
 use yy_sheet::style::{Rect, Style};
-use yy_sheet::{Context, Workbook};
+use yy_sheet::{Context, Workbook, qtable};
 
 use super::form::Form;
 use super::*;
@@ -23,6 +24,8 @@ const ID_GROUP: u16 = 826;
 const ID_UNGROUP: u16 = 827;
 const ID_REFRESH: u16 = 828;
 const ID_REFRESH_ALL: u16 = 829;
+/// データベースから読んだ表の更新
+pub(super) const ID_TABLE: u16 = 879;
 const ID_SOURCE: u16 = 830;
 const ID_OPTIONS: u16 = 831;
 const ID_DETAILS: u16 = 832;
@@ -1294,16 +1297,27 @@ fn lines(t: &str) -> i16 {
     (t.chars().map(wide).sum::<usize>().div_ceil(48) + 1).clamp(1, 7) as i16
 }
 
-/// データベースにつないで読み直す（相手と命令を、利用者が確かめてから）。`None` は、ファイルを選ぶ。
-fn refresh_db(frame: HWND, id: u32, db: &pivot::db::Db) -> Option<bool> {
+/// データベースにつないで読み直す（相手と命令を、利用者が確かめてから）。`None` は、ファイルを選ぶ
+/// （`file` のとき）。読んだ行は `put` に渡す。
+fn refresh_db(
+    frame: HWND,
+    db: &pivot::db::Db,
+    file: bool,
+    put: &dyn Fn(&[Given]) -> bool,
+) -> Option<bool> {
     let r = match db.ready() {
         Ok(r) => r,
         Err(e) => {
             info_box(
                 frame,
                 &format!(
-                    "接続「{}」は使えません。\n{e}。\n\nデータを書き出したファイルを選んで更新できます。",
-                    db.name
+                    "接続「{}」は使えません。\n{e}。{}",
+                    db.name,
+                    if file {
+                        "\n\nデータを書き出したファイルを選んで更新できます。"
+                    } else {
+                        ""
+                    }
                 ),
             );
             return None;
@@ -1333,12 +1347,12 @@ fn refresh_db(frame: HWND, id: u32, db: &pivot::db::Db) -> Option<bool> {
         f.note("名前と合い言葉は、今 1 回だけ使います。保存しません。", 1);
         k
     });
-    let other = f.button("ファイルを選ぶ...");
+    let other = file.then(|| f.button("ファイルを選ぶ..."));
     f.ok("つないで更新");
     let Some(a) = f.show(frame, &|_| Ok(())) else {
         return Some(false);
     };
-    if a.button == Some(other) {
+    if a.button.is_some() && a.button == other {
         return None;
     }
     let login = login.map_or(Default::default(), |(u, p)| {
@@ -1359,16 +1373,87 @@ fn refresh_db(frame: HWND, id: u32, db: &pivot::db::Db) -> Option<bool> {
             return Some(false);
         }
     };
-    let ok = with(|a| {
-        a.pivot_run(&|b, ctx, force| pivot::outside::refresh_with(b, ctx, id, &rows, force))
+    Some(put(&rows))
+}
+
+/// データベースから読んだ表を、読み直す。
+fn refresh_table(frame: HWND, at: qtable::At) -> bool {
+    let Some((from, name)) = with(|a| {
+        let b = &a.doc.book;
+        (
+            qtable::origin(b, at),
+            qtable::place(b, at).map_or_else(String::new, |p| p.0),
+        )
+    }) else {
+        return false;
+    };
+    let Origin::Db(db) = from else {
+        let about = match from {
+            Origin::File { target, .. } => target,
+            Origin::Other(t) => t,
+            _ => String::new(),
+        };
+        info_box(
+            frame,
+            &format!(
+                "表「{name}」のもとの接続「{about}」は、ここから直接は読めません。今の値と設定は、そのまま残します。"
+            ),
+        );
+        return false;
+    };
+    let locked = with(|a| {
+        let b = &a.doc.book;
+        let s = qtable::place(b, at).map(|p| &b.sheets[p.1].extra);
+        s.is_some_and(|x| x.protect.as_ref().is_some_and(|p| p.on))
     });
-    Some(ok == Some(true))
+    if locked == Some(true) {
+        info_box(
+            frame,
+            &format!("表「{name}」のシートは保護されています。保護を外してから更新してください。"),
+        );
+        return false;
+    }
+    let put = |rows: &[Given]| {
+        let r = with(|a| a.doc.edit(|b, ctx| qtable::fill(b, ctx, at, rows)));
+        super::linkui::after(frame, r.unwrap_or(Ok(())))
+    };
+    refresh_db(frame, &db, false, &put) == Some(true)
+}
+
+/// セルのあるデータベースの表を更新する。
+fn refresh_here() {
+    let Some((frame, at)) = with(|a| {
+        a.end_edit(true);
+        let (r, c, ..) = a.selection();
+        let r = a.sheet().source_row(r);
+        let b = &a.doc.book;
+        let mut all = qtable::all(b);
+        let here = qtable::at(b, a.sheet, r, c);
+        // 1 つしかなければ、それにする
+        (a.frame, here.or((all.len() == 1).then(|| all.remove(0))))
+    }) else {
+        return;
+    };
+    let Some(at) = at else {
+        info_box(
+            frame,
+            "データベースから読んだ表のセルを選んでください。（.xlsx に入っている、データベースにつないだ表を更新します）",
+        );
+        return;
+    };
+    if refresh_table(frame, at) {
+        set_status("データベースの表を読み直しました（Ctrl+Z で戻せます）");
+    }
 }
 
 /// ブックの外のデータを読み直す（読むファイルを、利用者が確かめてから）。
 fn refresh_outside(frame: HWND, id: u32, from: &Origin) -> bool {
     if let Origin::Db(db) = from
-        && let Some(done) = refresh_db(frame, id, db)
+        && let Some(done) = refresh_db(frame, db, true, &|rows| {
+            with(|a| {
+                a.pivot_run(&|b, ctx, force| pivot::outside::refresh_with(b, ctx, id, rows, force))
+            }) == Some(true)
+        })
     {
         return done;
     }
@@ -1473,15 +1558,29 @@ fn refresh() {
 }
 
 fn refresh_all() {
-    let Some((frame, ids)) = with(|a| {
+    let Some((frame, ids, tables)) = with(|a| {
         a.end_edit(true);
         let ids: Vec<u32> = a.doc.book.caches.iter().map(|c| c.id).collect();
-        (a.frame, ids)
+        (a.frame, ids, qtable::all(&a.doc.book))
     }) else {
         return;
     };
+    if ids.is_empty() && tables.is_empty() {
+        set_status("このブックには、ピボットテーブルも、データベースから読んだ表もありません");
+        return;
+    }
+    // ピボットテーブルのもとになることがあるので、表を先にする
+    let total = tables.len();
+    let left = total
+        - tables
+            .into_iter()
+            .filter(|t| refresh_table(frame, *t))
+            .count();
     if ids.is_empty() {
-        set_status("このブックには、ピボットテーブルがありません");
+        set_status(&match left {
+            0 => "データベースの表を読み直しました".to_owned(),
+            n => format!("データベースの表のうち {n} 個は、前のままです"),
+        });
         return;
     }
     let (mut inside, mut outside, mut models) = (Vec::new(), Vec::new(), 0);
@@ -1671,6 +1770,7 @@ pub(super) fn command(id: u16) -> bool {
         }
         ID_REFRESH => refresh(),
         ID_REFRESH_ALL => refresh_all(),
+        ID_TABLE => refresh_here(),
         ID_SOURCE => source(),
         ID_OPTIONS => options(),
         ID_DETAILS => details(),

@@ -772,6 +772,7 @@ fn create_menu() -> Result<HMENU> {
             &HSTRING::from("What-If 分析(&I)"),
         )?;
         add(data, linkui::ID_LINKS, "ほかのブックへのリンク(&K)...");
+        add(data, pivotui::ID_TABLE, "データベースの表を更新(&Q)...");
         add(data, ID_DEDUP, "重複の削除(&U)...");
         add(data, ID_FIXED_LAYOUT, "固定長のレイアウト(&Y)...");
         add(data, ID_MULTI_LAYOUT, "マルチレイアウトの設定(&M)...");
