@@ -1,4 +1,4 @@
-//! データベースのデータを、Windows の ADO で読む。
+//! データベースのデータを、Windows の ADO（OLE DB の接続）か [`super::odbc`] で読む。
 
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, CLSIDFromProgID, COINIT_APARTMENTTHREADED, CoCreateInstance,
@@ -20,13 +20,13 @@ use yy_sheet::pivot::data::Given;
 use yy_sheet::pivot::db::Ready;
 
 /// 1 回に受け取る行の数。
-const STEP: i32 = 5_000;
+pub(super) const STEP: i32 = 5_000;
 /// 行・列・値の数の上限。
-const MAX_ROWS: usize = 5_000_000;
-const MAX_CELLS: usize = 60_000_000;
-const MAX_COLS: i32 = 16_384;
+pub(super) const MAX_ROWS: usize = 5_000_000;
+pub(super) const MAX_CELLS: usize = 60_000_000;
+pub(super) const MAX_COLS: i32 = 16_384;
 
-type Res<T> = Result<T, String>;
+pub(super) type Res<T> = Result<T, String>;
 
 fn call(o: &IDispatch, name: &str, how: DISPATCH_FLAGS, args: &[VARIANT]) -> Res<VARIANT> {
     let fail = |e: windows::core::Error| format!("{name}: {}", crate::util::describe_error(&e));
@@ -96,6 +96,18 @@ fn number(v: &VARIANT) -> Option<f64> {
     }
 }
 
+/// 日付の番号（1899 年 12 月 30 日が 0）を、Excel の番号にする。番号にできない昔の日付は `None`。
+pub(super) fn dated(n: f64) -> Option<Key> {
+    // Excel の番号は、1900 年 2 月まで 1 日ずれている
+    let n = if n < 61.0 { n - 1.0 } else { n };
+    match n {
+        n if n >= 0.0 => Some(Key::Date(n)),
+        // 時刻だけの値は 1899 年 12 月 30 日になる
+        n if n >= -1.0 => Some(Key::Date(n + 1.0)),
+        _ => None,
+    }
+}
+
 /// 1 つの値。
 fn key(v: &VARIANT) -> Key {
     unsafe {
@@ -110,20 +122,10 @@ fn key(v: &VARIANT) -> Key {
                 }
             }
             VT_BOOL => Key::Bool(x.Anonymous.boolVal.as_bool()),
-            VT_DATE => {
-                let n = x.Anonymous.date;
-                // Excel の番号は、1900 年 2 月まで 1 日ずれている
-                let n = if n < 61.0 { n - 1.0 } else { n };
-                // それより前の日付は番号にできない（時刻だけの値は 1899 年 12 月 30 日になる）
-                match n {
-                    n if n >= 1.0 => Key::Date(n),
-                    n if (-1.0..0.0).contains(&n) => Key::Date(n + 1.0),
-                    _ => match BSTR::try_from(v) {
-                        Ok(t) => Key::Text(t.to_string().into()),
-                        Err(_) => Key::Blank,
-                    },
-                }
-            }
+            VT_DATE => dated(x.Anonymous.date).unwrap_or_else(|| match BSTR::try_from(v) {
+                Ok(t) => Key::Text(t.to_string().into()),
+                Err(_) => Key::Blank,
+            }),
             VT_I1 | VT_I2 | VT_I4 | VT_I8 | VT_INT | VT_UI1 | VT_UI2 | VT_UI4 | VT_UI8
             | VT_UINT | VT_R4 | VT_R8 | VT_CY | VT_DECIMAL => match number(v) {
                 Some(n) if n.is_finite() => Key::Num(n),
@@ -185,6 +187,10 @@ fn fetch(
         return Err("中止しました".into());
     }
     let set = make(w!("ADODB.Recordset"))?;
+    if r.connection.to_lowercase().contains("msdasql") {
+        // ODBC への橋渡しは、手元に写してからでないと長い文字列を読めない
+        put(&set, "CursorLocation", 3i32)?;
+    }
     let args = [
         text(&r.sql),
         VARIANT::from(con.clone()),
@@ -229,6 +235,9 @@ pub(super) fn read(
     login: &(String, String),
     go: &dyn Fn(usize) -> bool,
 ) -> Res<Vec<Given>> {
+    if let Some(c) = r.odbc(&login.0, &login.1) {
+        return super::odbc::read(&c, &r.sql, go);
+    }
     struct Com;
     impl Drop for Com {
         fn drop(&mut self) {
@@ -308,5 +317,32 @@ mod tests {
         let e = read(&r("SELECT * FROM ない"), &no, &|_| true).unwrap_err();
         println!("{e}");
         assert!(read(&r("SELECT 1"), &no, &|_| false).is_err());
+    }
+
+    /// `YY_DB_LIVE` に「つなぐ文字列;;SQL;;利用者;;パスワード」を改行で並べて、本物のサーバーから読む。
+    #[test]
+    fn reads_live_servers() {
+        let Ok(all) = std::env::var("YY_DB_LIVE") else {
+            return;
+        };
+        let mut bad = 0;
+        for l in all.lines().filter(|l| !l.trim().is_empty()) {
+            let p: Vec<&str> = l.split(";;").collect();
+            let r = Ready {
+                connection: p[0].into(),
+                sql: p[1].into(),
+                place: String::new(),
+                login: None,
+            };
+            println!("## {}", p[0]);
+            match read(&r, &(p[2].into(), p[3].into()), &|_| true) {
+                Ok(l) => l.iter().for_each(|g| println!("{}: {:?}", g.name, g.keys)),
+                Err(e) => {
+                    bad += 1;
+                    println!("!! {e}");
+                }
+            }
+        }
+        assert_eq!(bad, 0);
     }
 }

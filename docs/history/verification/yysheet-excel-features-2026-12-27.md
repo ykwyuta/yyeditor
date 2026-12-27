@@ -61,4 +61,8 @@
   既定の書式が Excel と違っていた。
 - 地図: 都道府県・州の形（Natural Earth 5.1.1 の admin 1、217 組・4,613 か所）を同梱した。日本・米国・ドイツ・フランスの地域圏・九州だけ・
   3 か国の混在・ロシアの 7 つを画面で作り、保存したブックを Excel で開けた。Excel は形を Bing から取るため、Excel での塗り分けの見え方は比べていない。
-- 確かめていないこと: SQL Server・Oracle への接続とログインの画面、Excel 2007 の方式で暗号化された本物のファイル（自作のデータで確かめた）。
+- SQL Server 2022（コンテナ）: 型の違う 18 列の表を、OLE DB（SQLOLEDB・MSOLEDBSQL）と ODBC（SQL Server・ODBC Driver 17）の 4 通りで
+  読み取りの試験（`YY_DB_LIVE`）から読んだ。ADO 経由の ODBC で、長い文字列の化け・その後ろの列の抜け・時刻の抜けが見つかったため、
+  ODBC の接続は ODBC を直接呼ぶ形に変え、直ることを確かめた。SQLOLEDB と ODBC の 2 つは Excel が読んだ値と比べた（MSOLEDBSQL は
+  Excel がつなげなかった）。
+- 確かめていないこと: SQL Server の、画面からの更新とログインの画面。Oracle への接続。Excel 2007 の方式で暗号化された本物のファイル（自作のデータで確かめた）。

@@ -25,6 +25,32 @@ pub struct Ready {
     pub login: Option<String>,
 }
 
+impl Ready {
+    /// ODBC の接続なら、利用者の名前と合い言葉を足した文字列。
+    pub fn odbc(&self, user: &str, word: &str) -> Option<String> {
+        let mut all = pairs(&self.connection)?;
+        if get(&all, &["Provider"]).is_some() {
+            return None;
+        }
+        if !user.is_empty() {
+            let old = ["uid", "user id", "user", "pwd", "password"];
+            all.retain(|x| !old.contains(&&*x.0.to_lowercase()));
+            all.push(("UID".into(), user.into()));
+            all.push(("PWD".into(), word.into()));
+        }
+        let mut out = String::new();
+        for (k, v) in &all {
+            let v = if v.contains([';', '{', '}', '=', '"', '\'']) || k == "PWD" {
+                format!("{{{}}}", v.replace('}', "}}"))
+            } else {
+                v.clone()
+            };
+            out.push_str(&format!("{k}={v};"));
+        }
+        Some(out)
+    }
+}
+
 type Pairs = Vec<(String, String)>;
 
 /// 接続の文字列を、名前と値に分ける。書き方の崩れたものは `None`。
@@ -363,6 +389,9 @@ mod tests {
         .unwrap();
         assert_eq!(r.login, None);
         assert_eq!(r.connection, "DRIVER=SQL Server;SERVER=s;UID=u;PWD={a}}b};");
+        assert_eq!(r.odbc("", "").unwrap(), r.connection);
+        let own = r.odbc("x", "p;}").unwrap();
+        assert_eq!(own, "DRIVER=SQL Server;SERVER=s;UID=x;PWD={p;}}};");
         let r = db(
             "Provider=Microsoft.ACE.OLEDB.12.0;Data Source=C:\\a;b.accdb;",
             "売上 表",
