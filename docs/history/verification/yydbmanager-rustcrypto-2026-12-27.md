@@ -13,6 +13,9 @@
   CA を渡さなければ、名前と合い言葉を送る前に止まること（`tests/db2_transport.rs`）。
 - コンテナの SQL Server 2022 と Oracle Database Free で、`docker_live` の試験（型・取り込み・書き出し・実行計画）。どちらも TLS なしの接続。
 
+- Oracle の `TIMESTAMP WITH LOCAL TIME ZONE`: データベースの時間帯の時刻を、協定世界時として表示していたのを直した。データベースの時間帯を
+  `+05:00` にしたコンテナで、正しい時点（PC の時間帯の時刻と時差）になることを `docker_live` の試験に足して確かめた。
+
 ## 確かめていないこと
 
 - 本物の Db2 と、本物の Oracle への TLS の接続。Linux での試験。

@@ -167,6 +167,22 @@ fn validate(config: &Connection, directory: &std::path::Path) -> yy_db_core::Res
         .and_then(|r| r.first())
         .map(|v| v.display())
         .ok_or("サーバー版がありません")?;
+    if config.kind == DbKind::Oracle {
+        // どの時間帯のデータベースでも、同じ時点になる
+        let shown = db
+            .execute(
+                "SELECT CAST(TIMESTAMP '2026-01-02 03:04:05 +00:00' AS TIMESTAMP WITH LOCAL TIME ZONE) FROM dual",
+                &cancel,
+            )?
+            .first()
+            .ok_or("SELECT結果がありません")?
+            .page(0, 1)?[0][0]
+            .display();
+        let at = chrono::DateTime::parse_from_rfc3339(&shown).map_err(|e| e.to_string())?;
+        if at.timestamp() != 1_767_323_045 {
+            return Err(format!("TIMESTAMP WITH LOCAL TIME ZONEが違います: {shown}"));
+        }
+    }
     let table = "YYDB_VALIDATION";
     // The table exists only in this disposable database stack.
     let _ = db.execute(&format!("DROP TABLE {table}"), &cancel);
