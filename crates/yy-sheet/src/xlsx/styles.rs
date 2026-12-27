@@ -1,9 +1,9 @@
 //! 書式（`styles.xml`・テーマの色）の読み書き。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use super::Lost;
 use super::draw::{SpanKind, spans};
@@ -268,13 +268,19 @@ mod tint_tests {
 pub(crate) struct Colors {
     theme: Theme,
     palette: Vec<Rgb>,
+    /// 読んだ色のもと（テーマの色でないものと重なれば `None`）
+    seen: Arc<Mutex<HashMap<Rgb, Option<(u8, f64)>>>>,
 }
+
+/// 控える色の数の上限。
+const MAX_SEEN: usize = 4096;
 
 impl Default for Colors {
     fn default() -> Colors {
         Colors {
             theme: Theme::default(),
             palette: INDEXED.to_vec(),
+            seen: Arc::default(),
         }
     }
 }
@@ -282,8 +288,60 @@ impl Default for Colors {
 impl Colors {
     /// 色（自動なら [`NO_COLOR`]、色の指定がなければ `None`）。
     pub(crate) fn get(&self, t: &Tag<'_>) -> Option<Rgb> {
-        color(t, &self.theme, &self.palette).map(|c| c.unwrap_or(NO_COLOR))
+        let c = color(t, &self.theme, &self.palette)?;
+        if let Some(c) = c {
+            self.note(c, t);
+        }
+        Some(c.unwrap_or(NO_COLOR))
     }
+
+    fn note(&self, c: Rgb, t: &Tag<'_>) {
+        let from = match (t.raw("rgb"), t.num::<u8>("theme")) {
+            (None, Some(i)) => Some((i, t.num("tint").unwrap_or(0.0))),
+            _ => None,
+        };
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        if from.is_none() {
+            seen.insert(c, None);
+        } else if seen.len() < MAX_SEEN {
+            seen.entry(c).or_insert(from);
+        }
+    }
+
+    /// テーマの色として書かれていた色。
+    pub(crate) fn themed(&self) -> BTreeMap<Rgb, (u8, f64)> {
+        let seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        seen.iter().filter_map(|(c, t)| Some((*c, (*t)?))).collect()
+    }
+}
+
+/// 書いた色（` rgb="FF…"`）のうち、テーマの色だったものを、テーマの色の書き方に戻す。
+pub(super) fn link_theme(xml: String, map: &BTreeMap<Rgb, (u8, f64)>) -> String {
+    const MARK: &str = " rgb=\"FF";
+    if map.is_empty() || !xml.contains(MARK) {
+        return xml;
+    }
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = &xml[..];
+    while let Some(i) = rest.find(MARK) {
+        let end = i + MARK.len();
+        // 文字の中の同じ形には触らない
+        let before = rest[..i].rfind(['<', '>']).map(|k| rest.as_bytes()[k]);
+        let hit = (rest.get(end..end + 7)).filter(|t| t.ends_with('"') && before == Some(b'<'));
+        let hit = hit.and_then(|t| Rgb::from_str_radix(&t[..6], 16).ok());
+        let Some((n, t)) = hit.and_then(|c| map.get(&c)) else {
+            out.push_str(&rest[..end]);
+            rest = &rest[end..];
+            continue;
+        };
+        let _ = write!(out, "{} theme=\"{n}\"", &rest[..i]);
+        if *t != 0.0 {
+            let _ = write!(out, " tint=\"{t}\"");
+        }
+        rest = &rest[end + 7..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// 読んだ書式（番号 → 書式と、読まなかったもの）。

@@ -3389,6 +3389,26 @@ fn open_path(path: &Path) {
 
 /// Excel のファイルを開く。引き継げないものはステータスバーに出し、上書きの前にも確かめる。
 fn open_xlsx(path: &Path) {
+    open_locked(path, None);
+}
+
+/// パスワードを尋ねる。`again` は、前のものが違ったとき。
+fn ask_password(frame: HWND, path: &Path, again: bool) -> Option<String> {
+    let mut f = form::Form::new("パスワード");
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    f.note(
+        &format!("「{name}」には、開くためのパスワードが付いています。"),
+        2,
+    );
+    if again {
+        f.note("パスワードが違います。大文字と小文字も区別します。", 1);
+    }
+    let k = f.secret("パスワード(&P):");
+    f.ok("開く");
+    Some(f.show(frame, &|_| Ok(()))?.text(k).to_owned())
+}
+
+fn open_locked(path: &Path, password: Option<String>) {
     let Some((frame, ctx)) = with(|a| (a.frame, a.ctx.clone())) else {
         return;
     };
@@ -3396,7 +3416,7 @@ fn open_xlsx(path: &Path) {
     let ctx2 = ctx.clone();
     set_status(&format!("{} を開いています…（Esc で中止）", path.display()));
     let r = crate::remote::wait(&set_status, move |w| {
-        yy_sheet::xlsx::open(&ctx2, &p, &mut |done, total| {
+        yy_sheet::xlsx::open_with(&ctx2, &p, password.as_deref(), &mut |done, total| {
             w.report(format!(
                 "開いています… {}%（Esc で中止）",
                 done.min(total) * 100 / total.max(1)
@@ -3433,6 +3453,13 @@ fn open_xlsx(path: &Path) {
         }
         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
             set_status("開くのを中止しました");
+        }
+        Err(e) if yy_sheet::xlsx::wants_password(&e).is_some() => {
+            set_status("");
+            let again = yy_sheet::xlsx::wants_password(&e) == Some(true);
+            if let Some(p) = ask_password(frame, path, again) {
+                open_locked(path, Some(p));
+            }
         }
         Err(e) => {
             set_status("");

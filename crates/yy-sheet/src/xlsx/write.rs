@@ -600,7 +600,9 @@ fn save_to(
             w.strings.used,
             w.strings.len()
         )?;
-        out.write_all(w.strings.xml.as_bytes())?;
+        let xml = std::mem::take(&mut w.strings.xml);
+        let xml = styles::link_theme(xml, &book.theme_colors);
+        out.write_all(xml.as_bytes())?;
         out.write_all(b"</sst>")
     })?;
     // ブックの関連。番号を `workbook.xml` に書くので、先に決める
@@ -688,7 +690,8 @@ fn save_to(
         "xl/_rels/workbook.xml.rels",
         relations_to(&links.0).as_bytes(),
     )?;
-    out.zip.add("xl/styles.xml", w.styles.finish().as_bytes())?;
+    let looks = styles::link_theme(w.styles.finish(), &book.theme_colors);
+    out.zip.add("xl/styles.xml", looks.as_bytes())?;
     if font.theme.is_empty() {
         out.zip.add("xl/theme/theme1.xml", theme().as_bytes())?;
     } else {
@@ -1344,7 +1347,7 @@ impl Saver<'_> {
             let _ = write!(o, "<drawing r:id=\"{d}\"/>");
         }
         o.push_str("</chartsheet>");
-        o
+        styles::link_theme(o, &self.book.theme_colors)
     }
 
     fn sheet(
@@ -1436,6 +1439,7 @@ impl Saver<'_> {
         o.push_str("/>");
         columns(s, &bands.cols, &mut o);
         o.push_str("<sheetData>");
+        let o = styles::link_theme(o, &self.book.theme_colors);
         out.write_all(o.as_bytes())?;
         self.rows(i, rows, &mut bands, out)?;
         let mut o = String::from("</sheetData>");
@@ -1516,6 +1520,7 @@ impl Saver<'_> {
             let _ = write!(o, "<extLst>{exts}</extLst>");
         }
         o.push_str("</worksheet>");
+        let o = styles::link_theme(o, &self.book.theme_colors);
         if s.view.rows.is_some() || !s.view.is_empty() {
             self.lost
                 .add("絞り込み・並べ替えの表示（すべての行を元の順で保存します）");

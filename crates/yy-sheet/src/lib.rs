@@ -29,6 +29,7 @@ pub mod chunk;
 pub mod column;
 pub mod cond;
 pub mod controls;
+mod crypt;
 pub mod csv;
 pub mod ctlmake;
 pub mod extra;

@@ -1580,6 +1580,7 @@ pub fn open(ctx: Arc<Context>, path: &Path) -> io::Result<Document> {
         exts: Arc::default(),
         outside: None,
         iterate: None,
+        theme_colors: Arc::default(),
         protect: None,
     };
     let mut book = book;

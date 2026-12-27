@@ -27,7 +27,7 @@ use crate::ruby::{Kind, Ruby};
 use crate::shape::Look;
 use crate::style::Style;
 use crate::tables::find_table;
-use crate::{Context, Sheet, Workbook};
+use crate::{Context, Sheet, Workbook, cfb, crypt};
 
 /// シートの数の上限。
 const MAX_SHEETS: usize = 4096;
@@ -337,24 +337,52 @@ struct NameEntry {
     hidden: bool,
 }
 
-/// ファイルの先頭から、`.xlsx` でないものを見分ける。
-fn sniff(f: &mut File) -> io::Result<()> {
+/// 開けるように直した入れ物。
+fn container(path: &Path, password: Option<&str>, lost: &mut Lost) -> io::Result<Zip> {
+    let mut file = File::open(path)?;
     let mut head = Vec::new();
-    f.by_ref().take(8).read_to_end(&mut head)?;
-    f.rewind()?;
-    if head.starts_with(&[0xD0, 0xCF, 0x11, 0xE0]) {
-        return Err(invalid(
-            "パスワードの付いた Excel ファイルか、古い形式（.xls）のファイルです。Excel でパスワードを外すか、.xlsx で保存し直してから開いてください",
-        ));
+    file.by_ref().take(8).read_to_end(&mut head)?;
+    file.rewind()?;
+    if head != cfb::MAGIC {
+        return Zip::open(file);
     }
-    Ok(())
+    let len = file.metadata()?.len();
+    crypt::check_size(len)?;
+    let mut all = Vec::with_capacity(len as usize);
+    file.read_to_end(&mut all)?;
+    let broken = || invalid("ファイルが壊れています（複合ファイルの形式が正しくありません）");
+    let f = cfb::File::read(&all).ok_or_else(broken)?;
+    drop(all);
+    if crypt::is_locked(&f) {
+        let b = crypt::unlock(&f, password)?;
+        lost.add("開くときのパスワード");
+        let len = b.len() as u64;
+        return Zip::of(Box::new(io::Cursor::new(b)), len);
+    }
+    Err(invalid(
+        "古い形式（.xls）のファイルです。Excel で .xlsx に保存し直してから開いてください",
+    ))
+}
+
+/// パスワードが要る・違うために開けなかったか（違うときは `Some(true)`）。
+pub fn wants_password(e: &io::Error) -> Option<bool> {
+    Some(e.get_ref()?.downcast_ref::<crypt::Locked>()?.0)
 }
 
 /// `.xlsx`・`.xlsm` を開く。`progress(済んだ量, 全体)` が `false` を返したら中止する。
 pub fn open(ctx: &Context, path: &Path, progress: Progress<'_>) -> io::Result<Loaded> {
-    let mut file = File::open(path)?;
-    sniff(&mut file)?;
-    let zip = Zip::open(file)?;
+    open_with(ctx, path, None, progress)
+}
+
+/// パスワードを渡して開く。
+pub fn open_with(
+    ctx: &Context,
+    path: &Path,
+    password: Option<&str>,
+    progress: Progress<'_>,
+) -> io::Result<Loaded> {
+    let mut lost = Lost::default();
+    let zip = container(path, password, &mut lost)?;
     let main = rels(&zip, "")?
         .into_iter()
         .find(|r| r.kind == "officeDocument")
@@ -376,7 +404,6 @@ pub fn open(ctx: &Context, path: &Path, progress: Progress<'_>) -> io::Result<Lo
             .find(|r| r.kind == kind && !r.external)
             .map(|r| r.target.clone())
     };
-    let mut lost = Lost::default();
     let BookInfo {
         sheets,
         names,
@@ -494,6 +521,7 @@ pub fn open(ctx: &Context, path: &Path, progress: Progress<'_>) -> io::Result<Lo
         exts: Arc::default(),
         outside: None,
         iterate,
+        theme_colors: Arc::default(),
         protect: protect.map(Arc::new),
         file: None,
     };
@@ -667,6 +695,7 @@ pub fn open(ctx: &Context, path: &Path, progress: Progress<'_>) -> io::Result<Lo
             lost.add("外部データの接続");
         }
     }
+    book.theme_colors = Arc::new(xfs.colors.themed());
     let mut list = Vec::new();
     for e in exts {
         match media.frag(&zip, &e, &ns, &links)? {

@@ -349,6 +349,8 @@ pub(crate) struct Ext15 {
     queries: Vec<(u32, Option<u32>, String)>,
     /// ほかのアプリへのリンク（リンクの番号・もとの XML）
     apps: Vec<(u32, String)>,
+    /// 色・テーマの色の番号・明るさ
+    colors: Vec<(u32, u8, f64)>,
 }
 
 /// 書く結果の数の上限。
@@ -390,6 +392,9 @@ pub(crate) fn ext15(book: &Workbook) -> Ext15 {
         apps: (book.links.iter().enumerate())
             .filter_map(|(i, l)| Some((i as u32, l.raw.as_ref()?.to_string())))
             .collect(),
+        colors: (book.theme_colors.iter())
+            .map(|(c, t)| (*c, t.0, t.1))
+            .collect(),
     }
 }
 
@@ -401,6 +406,9 @@ pub(crate) fn put15(book: &mut Workbook, ext: Ext15) {
             Arc::make_mut(&mut s.extra).tables = list;
         }
     }
+    let colors = ext.colors.into_iter();
+    let colors = colors.filter(|c| c.1 < 12 && (-1.0..=1.0).contains(&c.2));
+    book.theme_colors = Arc::new(colors.map(|(c, i, t)| (c, (i, t))).collect());
     for (i, k, q) in ext.queries {
         let (Some(s), Some(q)) = (
             book.sheets.get_mut(i as usize),

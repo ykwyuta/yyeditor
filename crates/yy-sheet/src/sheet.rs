@@ -1275,9 +1275,14 @@ pub struct Workbook {
     pub protect: Option<Arc<crate::extra::BookProtect>>,
     /// 循環する式の計算のしかた（なければ既定）
     pub iterate: Option<crate::formula::Iterate>,
+    /// 色のもと（テーマの色の番号・明るさ）。テーマの色として書き戻すのに使う
+    pub theme_colors: ThemeColors,
     /// ファイルの場所（保存していなければ `None`。`CELL("filename")` 用）
     pub file: Option<Arc<str>>,
 }
+
+/// 色 → テーマの色の番号と、明るさ（`tint`）。
+pub type ThemeColors = Arc<std::collections::BTreeMap<crate::style::Rgb, (u8, f64)>>;
 
 /// 行の高さの下限・上限（既定の行の高さの何倍か）
 pub const ROW_LINES_MIN: f32 = 0.5;
@@ -1380,6 +1385,7 @@ impl Default for Workbook {
             exts: Arc::default(),
             outside: None,
             iterate: None,
+            theme_colors: Arc::default(),
             protect: None,
             file: None,
         }

@@ -535,3 +535,35 @@ fn application_links_survive() {
     let b = look(l.book);
     assert!(b.links[1].raw.as_ref().unwrap().contains("x14:oleItem"));
 }
+
+/// テーマの色は、テーマの色として書き戻す。直に書かれた色とは混ぜない。
+#[test]
+fn theme_colors_survive() {
+    let mut b = Book::new(
+        "<row r=\"1\"><c r=\"A1\" s=\"1\" t=\"str\"><v> rgb=\"FF4472C4\"</v></c><c r=\"B1\" s=\"2\"><v>1</v></c></row>",
+    );
+    b.linked(
+        "styles",
+        "styles.xml",
+        &format!("<styleSheet {NS}><fonts count=\"3\"><font><sz val=\"11\"/><name val=\"A\"/></font><font><color theme=\"4\"/><sz val=\"11\"/><name val=\"A\"/></font><font><color rgb=\"FFED7D31\"/><sz val=\"11\"/><name val=\"A\"/></font></fonts><fills count=\"4\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill><fill><patternFill patternType=\"solid\"><fgColor theme=\"4\" tint=\"0.79998168889431442\"/></patternFill></fill><fill><patternFill patternType=\"solid\"><fgColor theme=\"5\"/></patternFill></fill></fills><borders count=\"1\"><border/></borders><cellStyleXfs count=\"1\"><xf/></cellStyleXfs><cellXfs count=\"3\"><xf/><xf fontId=\"1\" fillId=\"2\" applyFont=\"1\" applyFill=\"1\"/><xf fontId=\"2\" fillId=\"3\" applyFont=\"1\" applyFill=\"1\"/></cellXfs></styleSheet>"),
+    );
+    let (ctx, l) = b.open();
+    let map = l.book.theme_colors.clone();
+    // 直に書かれた色と同じになるもの（アクセント 2）は、つながない
+    assert_eq!(map.len(), 2, "{map:?}");
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("t.xlsx");
+    save(&ctx, &l.book, 0, &p, &mut |_, _| true).unwrap();
+    let x = part(&p, "xl/styles.xml");
+    assert!(x.contains("<color theme=\"4\"/>"), "{x}");
+    assert!(x.contains("theme=\"4\" tint=\"0.799981688894314"), "{x}");
+    assert!(x.contains("rgb=\"FFED7D31\""), "{x}");
+    let (l, _) = round(&ctx, &l.book);
+    // 標準の文字の色（テーマの 1）は、書くと必ず入る
+    assert!(
+        map.iter()
+            .all(|(c, t)| l.book.theme_colors.get(c) == Some(t))
+    );
+    let text = l.book.sheets[0].get(&ctx, 0, 0).unwrap();
+    assert_eq!(text, Value::text(" rgb=\"FF4472C4\""));
+}

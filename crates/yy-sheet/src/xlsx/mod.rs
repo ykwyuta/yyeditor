@@ -22,7 +22,7 @@ mod sheet;
 pub(crate) mod styles;
 mod write;
 pub(crate) mod xml;
-mod zip;
+pub(crate) mod zip;
 
 #[cfg(test)]
 mod tests;
@@ -32,7 +32,7 @@ pub use chartlook::{change as change_chart, takes_trend};
 pub(crate) use notes::place as note_place;
 pub(crate) use objects::chart_frame;
 pub(crate) use parts::MAX_LINK_CELLS;
-pub use read::open;
+pub use read::{open, open_with, wants_password};
 pub use styles::Theme;
 pub(crate) use write::control_id;
 pub use write::{Report, save};
