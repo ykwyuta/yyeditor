@@ -1,0 +1,13 @@
+{
+  "hooks": [
+    {
+      "id": "sample",
+      "enabled": false,
+      "executable": "C:/path/to/python.exe",
+      "script": "C:/path/to/on_mail.py",
+      "arguments": [],
+      "from_contains": "alerts@example.test",
+      "subject_contains": "通知"
+    }
+  ]
+}

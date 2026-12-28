@@ -29,6 +29,7 @@ use yymail::Error;
 use super::View;
 
 pub const RESULT_READY: u32 = WM_APP + 91;
+pub const HOOK_NOTICE: u32 = WM_APP + 92;
 pub const RULE_TIMER: usize = 9;
 const BACKGROUND: COLORREF = COLORREF(0xf6f1eb);
 const INK: COLORREF = COLORREF(0x493423);
@@ -57,6 +58,7 @@ ids!(
     COMPOSE,
     RELOAD,
     RULES,
+    EDIT_RECEIVE,
     FOLDER_TITLE,
     FOLDERS,
     QUERY,
@@ -127,6 +129,7 @@ const MAIL: &[u16] = &[
     COMPOSE,
     RELOAD,
     RULES,
+    EDIT_RECEIVE,
     FOLDER_TITLE,
     FOLDERS,
     QUERY,
@@ -320,6 +323,7 @@ impl Window {
             (COMPOSE, "新規メール"),
             (RELOAD, "更新"),
             (RULES, "振り分け"),
+            (EDIT_RECEIVE, "受信スクリプト"),
             (SEARCH, "検索"),
             (MORE, "さらに表示"),
             (REPLY, "返信"),
@@ -659,10 +663,11 @@ impl Window {
 
     fn layout_mail(&self, width: i32, height: i32) {
         for (id, x, w) in [
-            (ACCOUNT_MENU, 20, 240),
-            (ADD, 268, 107),
-            (EDIT_ACCOUNT, 381, 88),
-            (RULES, 475, 80),
+            (ACCOUNT_MENU, 20, 216),
+            (ADD, 244, 107),
+            (EDIT_ACCOUNT, 357, 88),
+            (RULES, 451, 80),
+            (EDIT_RECEIVE, 537, 108),
             (COMPOSE, width - 185, 102),
             (RELOAD, width - 75, 55),
         ] {
@@ -992,15 +997,8 @@ pub fn frame_message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -
     Some(LRESULT(0))
 }
 
-pub fn post_result(handle: isize) -> Result<()> {
-    unsafe {
-        PostMessageW(
-            Some(HWND(handle as *mut _)),
-            RESULT_READY,
-            WPARAM(0),
-            LPARAM(0),
-        )
-    }
+pub fn post_frame_event(handle: isize, event: u32) -> Result<()> {
+    unsafe { PostMessageW(Some(HWND(handle as *mut _)), event, WPARAM(0), LPARAM(0)) }
 }
 
 pub fn message_loop(hwnd: HWND) -> Result<()> {
@@ -1090,6 +1088,38 @@ pub fn open_browser(url: &url::Url) -> yymail::Result<()> {
     Ok(())
 }
 
+pub fn edit_receive_file(path: &std::path::Path) -> yymail::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    let quote = u16::from(b'"');
+    let argument: Vec<_> = std::iter::once(quote)
+        .chain(path.as_os_str().encode_wide())
+        .chain(std::iter::once(quote))
+        .collect();
+    let parameters = HSTRING::from_wide(&argument);
+    let notepad = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .map(|root| root.join("System32/notepad.exe"))
+        .ok_or_else(|| Error::Message("Windows のメモ帳が見つかりません。".into()))?;
+    let program = HSTRING::from_wide(&notepad.as_os_str().encode_wide().collect::<Vec<_>>());
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            &program,
+            &parameters,
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result.0 as isize <= 32 {
+        Err(Error::Message(
+            "受信スクリプトの設定をメモ帳で開けませんでした。".into(),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 pub fn help(hwnd: HWND) {
     alert(
         hwnd,
@@ -1165,6 +1195,7 @@ mod tests {
             }
             rect
         };
+        assert!(rect(EDIT_RECEIVE).right < rect(COMPOSE).left);
         let folders = rect(FOLDERS);
         let messages = rect(MESSAGES);
         let preview = rect(PREVIEW_BODY);

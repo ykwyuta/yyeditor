@@ -90,6 +90,7 @@ struct Details {
     #[serde(default)]
     label_ids: Vec<String>,
     payload: Option<Payload>,
+    internal_date: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -163,6 +164,10 @@ pub fn list(
             subject: header("Subject"),
             date: header("Date"),
             unread: details.label_ids.iter().any(|label| label == "UNREAD"),
+            received_millis: details
+                .internal_date
+                .as_deref()
+                .and_then(|value| value.parse().ok()),
         });
     }
     Ok(Page {

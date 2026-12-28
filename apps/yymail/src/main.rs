@@ -3,6 +3,8 @@
 #[cfg(windows)]
 mod backend;
 #[cfg(windows)]
+mod hooks;
+#[cfg(windows)]
 mod mcp;
 #[cfg(windows)]
 mod storage;

@@ -163,6 +163,11 @@ pub fn list(
                         }
                     })
                     .unwrap_or_default();
+                let received_millis = mail
+                    .received_date_time
+                    .as_deref()
+                    .and_then(|date| chrono::DateTime::parse_from_rfc3339(date).ok())
+                    .and_then(|date| u64::try_from(date.timestamp_millis()).ok());
                 Summary {
                     key: MessageKey {
                         id: mail.id,
@@ -173,6 +178,7 @@ pub fn list(
                     from,
                     date: mail.received_date_time.unwrap_or_default(),
                     unread: !mail.is_read,
+                    received_millis,
                 }
             })
             .collect(),

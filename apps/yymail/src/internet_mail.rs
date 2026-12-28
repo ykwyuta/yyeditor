@@ -192,6 +192,7 @@ pub fn list(
                             .map(|date| date.to_rfc3339())
                             .unwrap_or_default(),
                         unread: !item.flags().contains(&Flag::Seen),
+                        received_millis: None,
                     },
                 ))
             })

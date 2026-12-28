@@ -94,6 +94,7 @@ pub fn list(folder: &str, query: &str) -> Page {
             from: item.from.into(),
             date: item.date.into(),
             unread: item.unread,
+            received_millis: None,
         })
         .collect();
     Page {

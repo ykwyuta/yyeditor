@@ -29,6 +29,45 @@ IMAP／SMTP では、たとえば Yahoo Mail に `imap.mail.yahoo.com:993` と `
 
 ルールはアカウント単位で保存し、上から最初に一致したルールを実行します。yymail が起動している間、選択中アカウントの受信トレイを更新したときと、メール一覧画面で約 3 分ごとに新しい側から最大 25 件を処理します。すでに受信トレイにあるメールも対象です。アプリを閉じている間に常時実行したい場合は、接続先の Web 画面でサーバーのルールを設定します。
 
+## 受信後にスクリプトを起動する
+
+対象アカウントを選び、「受信スクリプト」を押します。メモ帳に開いた設定を保存して、受信トレイを更新してください。最初の更新は開始位置の記録に使います。その後に届いたメールを、受信トレイの更新時と約 3 分ごとの定期確認時に処理します。定期確認は yymail が起動し、対象アカウントのメール一覧を表示している間に動きます。
+
+```json
+{
+  "hooks": [
+    {
+      "id": "notification",
+      "enabled": true,
+      "executable": "C:/Python313/python.exe",
+      "script": "C:/mail-scripts/on_mail.py",
+      "arguments": [],
+      "from_contains": "alerts@example.test",
+      "subject_contains": "通知"
+    }
+  ]
+}
+```
+
+実行ファイルとスクリプトは、どちらもローカルの絶対パスで指定します。差出人と件名は部分一致で、大文字と小文字を区別しません。条件を両方入力すると両方への一致が必要です。条件に一致したスクリプトをすべて登録します。差出人の表示情報は送信元認証として扱わず、スクリプトでもメールの内容は入力データとして扱ってください。
+
+スクリプトには、UTF-8 の JSON を標準入力から 1 件ずつ渡します。メールはコマンド引数に入りません。JSON には `event_id`、`account`、`mail` があり、`mail` には差出人、宛先、件名、日時、本文、添付の名前とサイズが入ります。本文は最大 512 KiB で、切り詰めた場合は `body_truncated` が `true` になります。添付ファイルのバイト列は渡しません。
+
+```python
+import json
+import sys
+from pathlib import Path
+
+event = json.load(sys.stdin.buffer)
+with Path(__file__).with_name("received.jsonl").open("a", encoding="utf-8") as log:
+    summary = {"event_id": event["event_id"], "subject": event["mail"]["subject"]}
+    log.write(json.dumps(summary, ensure_ascii=False) + "\n")
+```
+
+待機ジョブは Windows DPAPI で保護して保存します。同じ Windows ユーザーの yymail では、複数起動しても実行可能なジョブを登録順に 1 件ずつ起動します。スクリプトが終了コード 0 を返すと完了で、失敗や 30 秒の時間切れでは間隔を空けて再試行します。再試行の待ち時間には後続のジョブを進め、yymail を開き直した後もキューを引き継ぎます。設定で同じ ID を無効にすると、そのスクリプトの待機ジョブを取り消します。
+
+振り分けやゴミ箱移動の前にメールをキューへ登録します。受信チェック 1 回の差分走査は 20 ページ、待機ジョブは 128 件までです。上限や登録失敗時は処理状況を画面下部に表示します。実行直後に強制終了した場合は同じイベントが再実行されることがあるため、外部への書き込みなどの副作用には `event_id` を重複防止キーとして使ってください。
+
 ## MCP
 
 アカウントを yymail の画面で登録したあと、MCP クライアントに実行ファイルを stdio で登録します。Windows の同じユーザーで起動してください。
@@ -56,4 +95,11 @@ args = ['--mcp']
 cargo build -p yymail --locked
 target/debug/yymail.exe --demo
 cargo test -p yymail --locked
+```
+
+Python の受信スクリプトを使う再現試験は、Windows で Python のパスを設定して実行します。
+
+```powershell
+$env:YYMAIL_TEST_PYTHON = (Get-Command python).Source
+cargo test -p yymail --locked python_receives_only_matching_mail_serially_and_retries_after_failure -- --include-ignored
 ```

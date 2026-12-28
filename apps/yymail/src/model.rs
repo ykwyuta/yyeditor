@@ -61,6 +61,9 @@ pub struct Summary {
     pub from: String,
     pub date: String,
     pub unread: bool,
+    /// Arrival time supplied by the provider, independent of the MIME Date header.
+    #[serde(skip)]
+    pub received_millis: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -115,15 +118,23 @@ pub enum RuleAction {
 }
 
 pub fn first_matching_rule<'a>(rules: &'a [Rule], summary: &Summary) -> Option<&'a Rule> {
-    let from = summary.from.to_lowercase();
-    let subject = summary.subject.to_lowercase();
-    rules.iter().find(|rule| {
-        let sender = rule.from_contains.trim();
-        let title = rule.subject_contains.trim();
-        (!sender.is_empty() || !title.is_empty())
-            && from.contains(&sender.to_lowercase())
-            && subject.contains(&title.to_lowercase())
-    })
+    rules
+        .iter()
+        .find(|rule| summary.matches(&rule.from_contains, &rule.subject_contains))
+}
+
+impl Summary {
+    pub fn matches(&self, from_contains: &str, subject_contains: &str) -> bool {
+        let from = from_contains.trim();
+        let subject = subject_contains.trim();
+        (!from.is_empty() || !subject.is_empty())
+            && (from.is_empty() || self.from.to_lowercase().contains(&from.to_lowercase()))
+            && (subject.is_empty()
+                || self
+                    .subject
+                    .to_lowercase()
+                    .contains(&subject.to_lowercase()))
+    }
 }
 
 #[cfg(test)]
@@ -142,6 +153,7 @@ mod tests {
             from: "Ops <ops@example.test>".into(),
             date: String::new(),
             unread: true,
+            received_millis: None,
         };
         let rule = |id: &str, from: &str, subject: &str| Rule {
             id: id.into(),

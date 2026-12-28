@@ -7,6 +7,7 @@ use std::{
     cell::RefCell,
     io::Read,
     sync::mpsc::{self, Receiver, Sender},
+    time::SystemTime,
 };
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
@@ -17,7 +18,7 @@ use yymail::{
     Provider, Result, Rule, RuleAction, Secrets, Session, Summary, auth, demo, first_matching_rule,
 };
 
-use crate::{backend::Mailboxes, storage::Store};
+use crate::{backend::Mailboxes, hooks, storage::Store};
 use native::*;
 
 enum Work {
@@ -70,6 +71,7 @@ enum Reply {
 struct FilterReport {
     moved: Vec<MessageKey>,
     failed: usize,
+    hook_status: Option<String>,
 }
 
 impl FilterReport {
@@ -96,13 +98,18 @@ impl FilterReport {
     }
 
     fn status(&self) -> Option<String> {
-        (!self.moved.is_empty() || self.failed != 0).then(|| {
+        let filtered = (!self.moved.is_empty() || self.failed != 0).then(|| {
             format!(
                 "自動振り分け {} 件 · サーバーで確認できなかった移動 {} 件",
                 self.moved.len(),
                 self.failed
             )
-        })
+        });
+        match (&self.hook_status, filtered) {
+            (Some(hooks), Some(filtered)) => Some(format!("{hooks} · {filtered}")),
+            (Some(hooks), None) => Some(hooks.clone()),
+            (None, filtered) => filtered,
+        }
     }
 }
 
@@ -111,6 +118,38 @@ fn apply_filters(session: &mut Session, rules: &[Rule], page: &mut Page) -> Filt
         RuleAction::Move { folder, .. } => session.move_to(key, folder),
         RuleAction::Trash => session.trash(key),
     })
+}
+
+fn check_inbox(
+    mail: &mut Mailboxes,
+    account: &str,
+    folder: &str,
+    page: &mut Page,
+    started: SystemTime,
+) -> Result<FilterReport> {
+    let hook_status = match hooks::sync(mail, account, folder, page, started) {
+        Ok(report) if report.initialized => Some("受信スクリプトの開始位置を記録しました。".into()),
+        Ok(report) if report.queued != 0 => Some(format!(
+            "受信スクリプト {} 件をキューに登録しました。",
+            report.queued
+        )),
+        Ok(_) => None,
+        Err(error) => {
+            // Keep the messages available so delivery can be retried at the next check.
+            return Ok(FilterReport {
+                hook_status: Some(error.to_string()),
+                ..FilterReport::default()
+            });
+        }
+    };
+    let rules = account_rules(&mail.store, account)?;
+    let mut report = if rules.is_empty() {
+        FilterReport::default()
+    } else {
+        mail.with(account, |session| Ok(apply_filters(session, &rules, page)))?
+    };
+    report.hook_status = hook_status;
+    Ok(report)
 }
 
 impl Work {
@@ -124,42 +163,32 @@ impl Work {
                 query,
                 cursor,
             } => {
-                let rules = if folder.eq_ignore_ascii_case("inbox")
+                let started = SystemTime::now();
+                let mut page = mail.with(&account, |session| {
+                    session.list(&folder, &query, cursor.as_deref())
+                })?;
+                let report = if folder.eq_ignore_ascii_case("inbox")
                     && query.trim().is_empty()
                     && cursor.is_none()
                 {
-                    account_rules(&mail.store, &account)?
-                } else {
-                    Vec::new()
-                };
-                mail.with(&account, |session| {
-                    let mut page = session.list(&folder, &query, cursor.as_deref())?;
-                    let report = if rules.is_empty() {
-                        None
-                    } else {
-                        let report = apply_filters(session, &rules, &mut page);
-                        if !report.moved.is_empty() {
-                            // Paging cursors belong to the listing before the mailbox changed.
-                            match session.list(&folder, "", None) {
-                                Ok(updated) => page = updated,
-                                Err(_) => page.next = None,
-                            }
+                    let report = check_inbox(mail, &account, &folder, &mut page, started)?;
+                    if !report.moved.is_empty() {
+                        // Paging cursors belong to the listing before the mailbox changed.
+                        match mail.with(&account, |session| session.list(&folder, "", None)) {
+                            Ok(updated) => page = updated,
+                            Err(_) => page.next = None,
                         }
-                        Some(report)
-                    };
-                    Ok(Reply::Listed(page, cursor.is_some(), report))
-                })?
+                    }
+                    Some(report)
+                } else {
+                    None
+                };
+                Reply::Listed(page, cursor.is_some(), report)
             }
             Filter { account, inbox } => {
-                let rules = account_rules(&mail.store, &account)?;
-                let report = if rules.is_empty() {
-                    FilterReport::default()
-                } else {
-                    mail.with(&account, |session| {
-                        let mut page = session.list(&inbox, "", None)?;
-                        Ok(apply_filters(session, &rules, &mut page))
-                    })?
-                };
+                let started = SystemTime::now();
+                let mut page = mail.with(&account, |session| session.list(&inbox, "", None))?;
+                let report = check_inbox(mail, &account, &inbox, &mut page, started)?;
                 Reply::Filtered(report)
             }
             Read {
@@ -216,6 +245,7 @@ struct App {
     window: Window,
     request: Sender<Work>,
     results: Receiver<Result<Reply>>,
+    hook_notices: Receiver<String>,
     store: Store,
     accounts: Vec<Account>,
     account: Option<usize>,
@@ -252,6 +282,19 @@ pub fn run(force_demo: bool) -> std::result::Result<(), String> {
     let handle = hwnd.0 as isize;
     let (request, work) = mpsc::channel::<Work>();
     let (done, results) = mpsc::channel();
+    let (hook_sender, hook_notices) = mpsc::channel();
+    let _queue_worker = if force_demo {
+        None
+    } else {
+        Some(
+            hooks::Worker::start(store.clone(), move |notice| {
+                if hook_sender.send(notice).is_ok() {
+                    let _ = post_frame_event(handle, HOOK_NOTICE);
+                }
+            })
+            .map_err(|error| error.to_string())?,
+        )
+    };
     let worker_store = store.clone();
     std::thread::Builder::new()
         .name("yymail-connection".into())
@@ -261,7 +304,7 @@ pub fn run(force_demo: bool) -> std::result::Result<(), String> {
                 if done.send(work.perform(&mut mail)).is_err() {
                     break;
                 }
-                if post_result(handle).is_err() {
+                if post_frame_event(handle, RESULT_READY).is_err() {
                     break;
                 }
             }
@@ -273,6 +316,7 @@ pub fn run(force_demo: bool) -> std::result::Result<(), String> {
             window,
             request,
             results,
+            hook_notices,
             store,
             accounts,
             account: None,
@@ -331,6 +375,11 @@ unsafe extern "system" fn frame(
                 app.command(id, event);
             }
             RESULT_READY => app.on_reply(),
+            HOOK_NOTICE => {
+                if let Some(notice) = app.hook_notices.try_iter().last() {
+                    app.status(&notice);
+                }
+            }
             WM_TIMER if wparam.0 == RULE_TIMER => app.auto_filter(),
             WM_CLOSE => {
                 if app.can_close() {
@@ -408,6 +457,7 @@ impl App {
         }
         self.window.enable(EDIT_ACCOUNT, ready && live);
         self.window.enable(RULES, ready && live);
+        self.window.enable(EDIT_RECEIVE, ready && live);
         self.window.enable(REMOVE_ACCOUNT, ready && self.reconnect);
         self.window.enable(COMPOSE, ready && live);
         self.window.enable(
@@ -838,6 +888,7 @@ impl App {
                 ADD => self.show_account(false),
                 EDIT_ACCOUNT if self.active().is_some() => self.show_account(true),
                 RULES if self.active().is_some() => self.show_rules(),
+                EDIT_RECEIVE => self.edit_receive(),
                 COMPOSE if self.active().is_some() => self.show_compose(false),
                 REPLY if self.active().is_some() && self.opened.is_some() => {
                     self.show_compose(true)
@@ -1031,12 +1082,15 @@ impl App {
     }
 
     fn auto_filter(&mut self) {
-        if self.busy || self.view != View::Mail || self.rules.is_empty() {
+        if self.busy || self.view != View::Mail {
             return;
         }
         let Some(account) = self.account_id() else {
             return;
         };
+        if self.rules.is_empty() && !hooks::configured(&self.store, &account) {
+            return;
+        }
         let Some((inbox_index, inbox)) = self
             .folders
             .iter()
@@ -1056,8 +1110,23 @@ impl App {
                     account,
                     inbox: inbox.id.clone(),
                 },
-                "受信トレイの振り分けを確認中…",
+                "受信トレイの自動処理を確認中…",
             );
+        }
+    }
+
+    fn edit_receive(&self) {
+        let Some(account) = self.account_id() else {
+            return;
+        };
+        match self
+            .store
+            .receive_config(&account)
+            .and_then(|path| edit_receive_file(&path))
+        {
+            Ok(()) => self
+                .status("受信スクリプトの設定を開きました。保存後、受信トレイを更新してください。"),
+            Err(error) => self.status(&error.to_string()),
         }
     }
 
@@ -1420,6 +1489,7 @@ mod tests {
             subject: subject.into(),
             date: String::new(),
             unread: true,
+            received_millis: None,
         };
         let mut page = Page {
             messages: vec![

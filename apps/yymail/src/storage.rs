@@ -67,16 +67,83 @@ impl Store {
         self.lock(&format!("{}.lock", checked_id(id)?))
     }
 
+    pub fn receive_lock(&self, id: &str) -> Result<File> {
+        self.lock(&format!("receive-{}.lock", checked_id(id)?))
+    }
+
+    pub fn queue_lock(&self) -> Result<File> {
+        self.lock("receive-queue.lock")
+    }
+
+    pub fn try_queue_runner(&self) -> Result<Option<File>> {
+        let file = self.lock_file("receive-runner.lock")?;
+        match fs2::FileExt::try_lock_exclusive(&file) {
+            Ok(()) => Ok(Some(file)),
+            Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+                Ok(None)
+            }
+            Err(_) => Err(storage_error()),
+        }
+    }
+
+    pub fn profile_path(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+
+    pub fn receive_path(&self, id: &str) -> Result<PathBuf> {
+        Ok(self.0.join(format!("receive-{}.json", checked_id(id)?)))
+    }
+
+    pub fn receive_config(&self, id: &str) -> Result<PathBuf> {
+        let path = self.receive_path(id)?;
+        let template = include_bytes!("receive-template.json");
+        if path.try_exists().map_err(|_| storage_error())? {
+            return Ok(path);
+        }
+        let _lock = self.receive_lock(id)?;
+        if !path.try_exists().map_err(|_| storage_error())? {
+            self.write(&path, template)?;
+        }
+        Ok(path)
+    }
+
+    pub fn receive_state<T: serde::de::DeserializeOwned>(&self, id: &str) -> Result<Option<T>> {
+        let path = self.receive_state_path(id)?;
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(storage_error()),
+        };
+        serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|_| storage_error())
+    }
+
+    pub fn save_receive_state(&self, id: &str, state: &impl Serialize) -> Result<()> {
+        let data = serde_json::to_vec(state).map_err(|_| storage_error())?;
+        self.write(&self.receive_state_path(id)?, &data)
+    }
+
+    fn receive_state_path(&self, id: &str) -> Result<PathBuf> {
+        Ok(self
+            .0
+            .join(format!("receive-{}.state.json", checked_id(id)?)))
+    }
+
     fn lock(&self, name: &str) -> Result<File> {
-        let file = OpenOptions::new()
+        let file = self.lock_file(name)?;
+        fs2::FileExt::lock_exclusive(&file).map_err(|_| storage_error())?;
+        Ok(file)
+    }
+
+    fn lock_file(&self, name: &str) -> Result<File> {
+        OpenOptions::new()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
             .open(self.0.join(name))
-            .map_err(|_| storage_error())?;
-        fs2::FileExt::lock_exclusive(&file).map_err(|_| storage_error())?;
-        Ok(file)
+            .map_err(|_| storage_error())
     }
 
     pub fn credentials(&self, id: &str) -> Result<Secrets> {
@@ -191,12 +258,17 @@ impl Store {
         self.write(&self.0.join("accounts.json"), &bytes)
     }
 
-    fn write(&self, path: &Path, data: &[u8]) -> Result<()> {
+    pub(crate) fn write(&self, path: &Path, data: &[u8]) -> Result<()> {
         let mut temp = tempfile::NamedTempFile::new_in(&self.0).map_err(|_| storage_error())?;
         temp.write_all(data).map_err(|_| storage_error())?;
         temp.as_file().sync_all().map_err(|_| storage_error())?;
         temp.persist(path).map_err(|_| storage_error())?;
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn test_profile(path: &Path) -> Self {
+        Self(path.to_owned())
     }
 }
 
@@ -211,7 +283,7 @@ fn checked_id(id: &str) -> Result<&str> {
     valid_id(id).then_some(id).ok_or_else(storage_error)
 }
 
-fn protect(input: &mut [u8], encrypt: bool) -> Result<Vec<u8>> {
+pub(crate) fn protect(input: &mut [u8], encrypt: bool) -> Result<Vec<u8>> {
     let source = CRYPT_INTEGER_BLOB {
         cbData: u32::try_from(input.len()).map_err(|_| storage_error())?,
         pbData: input.as_mut_ptr(),
