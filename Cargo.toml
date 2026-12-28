@@ -44,6 +44,7 @@ members = [
     "apps/yyclip",
     "apps/yyfilemanager",
     "apps/yybrowser",
+    "apps/yymail",
     "apps/yytoolbox",
     "tools/gen-bigfile",
 ]

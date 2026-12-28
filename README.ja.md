@@ -16,6 +16,7 @@ Windows向けの編集・端末・転送・表計算・作図・DB・比較ツ�
 | **yytoolbox** | 正規表現、Base64、ハッシュ、JWT、JSON/SQL整形、パスワード・ダミーCSV、金額・日付の計算 | [ガイド](docs/user/yytoolbox.md) |
 | **yyfilemanager** | エクスプローラーの代わり（フラットビュー・一括リネーム・圧縮ファイルの中）、フォルダー同期、検索、重複・世代整理、復元 | [ガイド](crates/yy-win/help/filemanager.md) |
 | **yybrowser** | タブブラウザ、プロファイル、プロキシ、広告ブロック | [ガイド](crates/yy-win/help/browser.md) |
+| **yymail** | Gmail・Exchange Online・IMAP／SMTP、メールの振り分けと MCP | [ガイド](docs/user/yymail.md) |
 | **yydraw** | 構成図、公式クラウド・業務アイコン、グループ・整列、SVG/PNG | [ガイド](docs/user/yydraw.md) |
 | **yydbmanager** | 7DBのSQL・実行計画・ER図、データ入出力、保存計画の表示 | [ガイド](docs/user/yydbmanager.md) |
 | **yymerge** | 2/3方向マージ、巨大ファイル・SSH入力・フォルダー・Office・画像・PDFの比較 | [ガイド](docs/user/yymerge.md) |
