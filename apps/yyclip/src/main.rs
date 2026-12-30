@@ -44,7 +44,7 @@ mod resident {
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Threading::{
-        AttachThreadInput, CreateMutexW, GetCurrentThread, GetCurrentThreadId, SetThreadPriority,
+        CreateMutexW, GetCurrentThread, GetCurrentThreadId, SetThreadPriority,
         THREAD_PRIORITY_TIME_CRITICAL,
     };
     use windows::Win32::UI::Controls::{
@@ -56,8 +56,8 @@ mod resident {
         GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI, SystemParametersInfoForDpi,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, GetKeyState, SetActiveWindow, SetFocus, VK_CONTROL, VK_DOWN, VK_ESCAPE,
-        VK_LCONTROL, VK_LEFT, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
+        GetAsyncKeyState, GetKeyState, SetFocus, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LCONTROL,
+        VK_LEFT, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
     };
     use windows::Win32::UI::Shell::{
         ASSOCF_NONE, ASSOCSTR_EXECUTABLE, AssocQueryStringW, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS,
@@ -197,7 +197,7 @@ mod resident {
                 return Err(Error::from_thread());
             }
             let hwnd = CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                WS_EX_TOOLWINDOW,
                 CLASS,
                 w!("yyclip"),
                 WS_POPUP | WS_BORDER,
@@ -437,15 +437,26 @@ mod resident {
         }
     }
 
-    /// `hwnd` を前面にして `focus` にキーボードのフォーカスを移す。常駐アプリがキーボードのフックの知らせで
-    /// 前面になろうとすると、Windows の「前面を奪わせない」制限で `SetForegroundWindow` が断られ、フォーカスが
-    /// 移らない（矢印キーが前のアプリへ行く）ことがある。今の前面のウィンドウのスレッドと一時的に入力を
-    /// 結び付けてから前面にする。
-    fn bring_to_front(hwnd: HWND, focus: Option<HWND>) {
+    fn show_popup(hwnd: HWND, previous: HWND, focus: Option<HWND>) {
         cancel_foreground_request(hwnd);
-        let previous = unsafe { GetForegroundWindow() };
-        try_bring_to_front(hwnd, focus);
-        if unsafe { GetForegroundWindow() } != hwnd {
+        // 表示するたびに最前面グループへ移す。入力フォーカスの移動を Windows が拒んでも画面は操作できる。
+        let shown = unsafe {
+            SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            )
+        };
+        if shown.is_err() {
+            return;
+        }
+        let activated = try_activate_popup(hwnd, previous, focus);
+        raise_popup(hwnd);
+        if !activated {
             FOREGROUND_REQUEST.with(|cell| {
                 *cell.borrow_mut() = Some(ForegroundRequest {
                     previous,
@@ -454,6 +465,41 @@ mod resident {
                 });
             });
             unsafe { SetTimer(Some(hwnd), FOREGROUND_TIMER, 50, None) };
+        }
+    }
+
+    fn raise_popup(hwnd: HWND) {
+        // 表示やフォーカス移動に伴う重なり順の変更が終わった後、最前面グループ内で手前に置く。
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool() {
+                return;
+            }
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOP),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    fn hide_popup(hwnd: HWND) {
+        cancel_foreground_request(hwnd);
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            // 非表示の間に最前面グループから外し、次回の表示で重なり順を更新する。
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_NOTOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
         }
     }
 
@@ -469,67 +515,41 @@ mod resident {
             return;
         };
         let foreground = unsafe { GetForegroundWindow() };
-        if foreground == hwnd {
-            // 別スレッドの前面化が遅れて完了した場合も、一覧へ入力先を移す。
-            if let Some(focus) = request.focus {
-                let _ = unsafe { SetFocus(Some(focus)) };
-            }
-            cancel_foreground_request(hwnd);
-            return;
-        }
         // 表示要求の後に利用者が別のアプリへ移った場合は、フォーカスを奪い返さない。
-        if foreground != request.previous || !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        if (!foreground.0.is_null() && foreground != request.previous && foreground != hwnd)
+            || !unsafe { IsWindowVisible(hwnd) }.as_bool()
+        {
             cancel_foreground_request(hwnd);
             return;
         }
-        try_bring_to_front(hwnd, request.focus);
         request.remaining -= 1;
-        if unsafe { GetForegroundWindow() } == hwnd || request.remaining == 0 {
+        let activated = try_activate_popup(hwnd, request.previous, request.focus);
+        raise_popup(hwnd);
+        if activated || request.remaining == 0 {
             cancel_foreground_request(hwnd);
         } else {
             FOREGROUND_REQUEST.with(|cell| *cell.borrow_mut() = Some(request));
         }
     }
 
-    fn try_bring_to_front(hwnd: HWND, focus: Option<HWND>) {
+    fn try_activate_popup(hwnd: HWND, previous: HWND, focus: Option<HWND>) -> bool {
         unsafe {
-            // 起動時の WS_EX_TOPMOST だけでは、他の最前面ウィンドウより後ろに残る。
-            // 毎回 Z オーダーを更新し、前面化が拒否された場合もメニューを見える位置に置く。
-            let _ = SetWindowPos(
-                hwnd,
-                Some(HWND_TOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-            let me = GetCurrentThreadId();
-            let fg = GetForegroundWindow();
-            let fg_thread = if fg.0.is_null() {
-                0
-            } else {
-                GetWindowThreadProcessId(fg, None)
-            };
-            let activated = SetForegroundWindow(hwnd).as_bool();
-            let attached = !activated
-                && fg_thread != 0
-                && fg_thread != me
-                && AttachThreadInput(me, fg_thread, true).as_bool();
-            if !activated {
+            // 別アプリと入力キューを共有すると、そのアプリの応答待ちで YYClip も止まる。
+            let foreground = GetForegroundWindow();
+            if foreground != hwnd && foreground == previous {
                 let _ = SetForegroundWindow(hwnd);
             }
-            let _ = SetActiveWindow(hwnd);
+            if GetForegroundWindow() != hwnd {
+                return false;
+            }
             if let Some(f) = focus {
                 let _ = SetFocus(Some(f));
             }
-            if attached {
-                let _ = AttachThreadInput(me, fg_thread, false);
-            }
+            true
         }
     }
 
-    unsafe fn show_menu_host(hwnd: HWND, point: POINT) {
+    unsafe fn show_menu_host(hwnd: HWND, point: POINT, previous: HWND) {
         let _ = unsafe {
             SetWindowPos(
                 hwnd,
@@ -538,10 +558,10 @@ mod resident {
                 point.y,
                 1,
                 1,
-                SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                SWP_NOZORDER | SWP_NOACTIVATE,
             )
         };
-        bring_to_front(hwnd, None);
+        show_popup(hwnd, previous, None);
     }
 
     unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -1214,9 +1234,9 @@ mod resident {
         if begin_menu().is_none() {
             return;
         }
+        let previous = unsafe { GetForegroundWindow() };
         // 通知が遅れた場合でも、表示時点の最新テキストを一覧に反映する。
         capture(hwnd);
-        let previous = unsafe { GetForegroundWindow() };
         STATE.with(|cell| {
             let mut state = cell.borrow_mut();
             let state = state.as_mut().unwrap();
@@ -1259,33 +1279,25 @@ mod resident {
         }
         refresh_list();
         unsafe {
-            show_at_cursor(hwnd, POPUP_WIDTH, POPUP_HEIGHT);
-        }
-        // 一番上の項目を選んだ状態で、一覧にキーボードのフォーカスを移す（そのまま矢印キーで動かせる）
-        focus_list_top(hwnd, list);
-    }
-
-    /// 一覧の一番上の項目を選び、ウィンドウを前面にして一覧にフォーカスを移す。
-    fn focus_list_top(hwnd: HWND, list: HWND) {
-        unsafe {
+            position_at_cursor(hwnd, POPUP_WIDTH, POPUP_HEIGHT);
             if SendMessageW(list, LB_GETCOUNT, None, None).0 > 0 {
                 SendMessageW(list, LB_SETCURSEL, Some(WPARAM(0)), None);
                 SendMessageW(list, LB_SETCARETINDEX, Some(WPARAM(0)), Some(LPARAM(0)));
                 SendMessageW(list, LB_SETTOPINDEX, Some(WPARAM(0)), None);
             }
         }
-        bring_to_front(hwnd, Some(list));
+        show_popup(hwnd, previous, Some(list));
     }
 
-    unsafe fn show_at_cursor(hwnd: HWND, width: i32, height: i32) {
+    unsafe fn position_at_cursor(hwnd: HWND, width: i32, height: i32) {
         let mut point = POINT::default();
         let _ = unsafe { GetCursorPos(&mut point) };
         unsafe {
-            show_at_point(hwnd, point, width, height, None);
+            position_at_point(hwnd, point, width, height, None);
         }
     }
 
-    unsafe fn show_at_point(
+    unsafe fn position_at_point(
         hwnd: HWND,
         point: POINT,
         base_width: i32,
@@ -1337,7 +1349,7 @@ mod resident {
                 y,
                 width,
                 height,
-                SWP_NOZORDER | SWP_SHOWWINDOW,
+                SWP_NOZORDER | SWP_NOACTIVATE,
             )
         };
         layout_controls(hwnd);
@@ -1382,10 +1394,10 @@ mod resident {
                 entry.map_or_else(|| (String::new(), String::new()), |t| (t.text, t.memo));
             let _ = SetWindowTextW(edit, &HSTRING::from(value));
             let _ = SetWindowTextW(memo, &HSTRING::from(memo_text));
-            show_at_cursor(hwnd, EDITOR_WIDTH, EDITOR_HEIGHT);
+            position_at_cursor(hwnd, EDITOR_WIDTH, EDITOR_HEIGHT);
         }
         // メモの欄から入力する（Tab で内容の欄へ）
-        bring_to_front(hwnd, Some(memo));
+        show_popup(hwnd, previous, Some(memo));
     }
 
     fn close_popup(hwnd: HWND) {
@@ -1404,10 +1416,9 @@ mod resident {
             return;
         };
         PICKER_OPEN.store(false, Ordering::SeqCst);
-        cancel_foreground_request(hwnd);
         unsafe {
             let restore_previous = GetForegroundWindow() == hwnd;
-            let _ = ShowWindow(hwnd, SW_HIDE);
+            hide_popup(hwnd);
             if restore_previous && previous != hwnd && !previous.0.is_null() {
                 let _ = SetForegroundWindow(previous);
             }
@@ -1697,7 +1708,7 @@ mod resident {
         let mut point = POINT::default();
         unsafe {
             let _ = GetCursorPos(&mut point);
-            show_menu_host(hwnd, point);
+            show_menu_host(hwnd, point, previous);
         }
         let picked = (|| unsafe {
             let _apartment = ComApartment::new()?;
@@ -1719,7 +1730,7 @@ mod resident {
             })
         })();
         unsafe {
-            let _ = ShowWindow(hwnd, SW_HIDE);
+            hide_popup(hwnd);
             if previous != hwnd && !previous.0.is_null() {
                 let _ = SetForegroundWindow(previous);
             }
@@ -1888,7 +1899,7 @@ mod resident {
                 let mut point = POINT::default();
                 let _ = GetCursorPos(&mut point);
                 let previous = GetForegroundWindow();
-                show_menu_host(hwnd, point);
+                show_menu_host(hwnd, point, previous);
                 selection = TrackPopupMenuEx(
                     menu,
                     TPM_RETURNCMD.0 | TPM_RIGHTBUTTON.0,
@@ -1900,7 +1911,7 @@ mod resident {
                 .0;
                 let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
                 let _ = DestroyMenu(menu);
-                let _ = ShowWindow(hwnd, SW_HIDE);
+                hide_popup(hwnd);
                 if previous != hwnd && !previous.0.is_null() {
                     let _ = SetForegroundWindow(previous);
                 }
@@ -2044,7 +2055,7 @@ mod resident {
                             (POPUP_WIDTH, POPUP_HEIGHT)
                         };
                         unsafe {
-                            show_at_point(hwnd, point, width, height, Some(dpi));
+                            position_at_point(hwnd, point, width, height, Some(dpi));
                         }
                     } else {
                         apply_ui_font(hwnd, dpi);
@@ -2074,7 +2085,7 @@ mod resident {
                                 (POPUP_WIDTH, POPUP_HEIGHT)
                             };
                             unsafe {
-                                show_at_point(hwnd, point, width, height, Some(dpi));
+                                position_at_point(hwnd, point, width, height, Some(dpi));
                             }
                         }
                     } else {
@@ -2147,13 +2158,16 @@ mod resident {
                 previous: unsafe { GetForegroundWindow() },
                 windows: Vec::new(),
             };
-            for title in [
-                w!("yyclip foreground competitor"),
-                w!("yyclip foreground popup"),
+            for (title, style) in [
+                (
+                    w!("yyclip foreground competitor"),
+                    WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                ),
+                (w!("yyclip foreground popup"), WS_EX_TOOLWINDOW),
             ] {
                 desktop.windows.push(unsafe {
                     CreateWindowExW(
-                        WS_EX_TOOLWINDOW,
+                        style,
                         w!("STATIC"),
                         title,
                         WS_POPUP | WS_BORDER,
@@ -2172,42 +2186,30 @@ mod resident {
             let competitor = desktop.windows[0];
             let popup = desktop.windows[1];
             for cycle in 0..8 {
-                unsafe {
-                    let _ = ShowWindow(popup, SW_HIDE);
-                    SetWindowPos(
-                        popup,
-                        Some(HWND_NOTOPMOST),
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                    )
-                    .unwrap();
-                    let _ = ShowWindow(competitor, SW_SHOW);
-                    bring_to_front(competitor, Some(competitor));
-                    assert_eq!(GetForegroundWindow(), competitor, "cycle {cycle}");
-                    let _ = ShowWindow(popup, SW_SHOWNOACTIVATE);
-                    bring_to_front(popup, Some(popup));
-                }
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-                loop {
-                    if unsafe { GetForegroundWindow() } == popup {
-                        break;
-                    }
-                    assert!(
-                        std::time::Instant::now() < deadline,
-                        "cycle {cycle}: foreground={:?}",
-                        unsafe { GetForegroundWindow() }
-                    );
-                    retry_foreground_request(popup);
-                    std::thread::yield_now();
-                }
+                hide_popup(popup);
                 unsafe {
                     assert_eq!(
-                        windows::Win32::UI::Input::KeyboardAndMouse::GetFocus(),
-                        popup
+                        GetWindowLongPtrW(popup, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0,
+                        0
                     );
+                    SetWindowPos(
+                        competitor,
+                        Some(HWND_TOP),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                    )
+                    .unwrap();
+                    assert!(SetForegroundWindow(competitor).as_bool());
+                    assert_eq!(GetForegroundWindow(), competitor, "cycle {cycle}");
+                }
+                // 呼び出し時のアプリから移った場合も、手前に表示してフォーカスは保持する。
+                show_popup(popup, HWND::default(), Some(popup));
+                unsafe {
+                    assert_eq!(GetForegroundWindow(), competitor, "cycle {cycle}");
+                    assert!(IsWindowVisible(popup).as_bool(), "cycle {cycle}");
                     assert_ne!(
                         GetWindowLongPtrW(popup, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0,
                         0
@@ -2219,21 +2221,17 @@ mod resident {
                     }
                     assert_eq!(above, popup, "cycle {cycle}");
                 }
-                cancel_foreground_request(popup);
+                retry_foreground_request(popup);
                 assert!(FOREGROUND_REQUEST.with(|cell| cell.borrow().is_none()));
+                assert_eq!(unsafe { GetForegroundWindow() }, competitor);
+
+                assert!(try_activate_popup(popup, competitor, Some(popup)));
+                assert_eq!(unsafe { GetForegroundWindow() }, popup);
+                assert_eq!(
+                    unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() },
+                    popup
+                );
             }
-            // 再試行待ちの間に別のウィンドウへ移ったら、前面化し直さない。
-            bring_to_front(competitor, Some(competitor));
-            FOREGROUND_REQUEST.with(|cell| {
-                *cell.borrow_mut() = Some(ForegroundRequest {
-                    previous: popup,
-                    focus: Some(popup),
-                    remaining: FOREGROUND_RETRIES,
-                });
-            });
-            retry_foreground_request(popup);
-            assert_eq!(unsafe { GetForegroundWindow() }, competitor);
-            assert!(FOREGROUND_REQUEST.with(|cell| cell.borrow().is_none()));
         }
 
         #[test]
