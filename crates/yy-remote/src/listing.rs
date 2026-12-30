@@ -422,7 +422,93 @@ impl RemoteFs for CommandListFs {
     fn space(&self, path: &[u8]) -> io::Result<crate::ops::Space> {
         self.inner.space(path)
     }
+    fn stat_many(&self, paths: &[Vec<u8>]) -> io::Result<Vec<Option<FileInfo>>> {
+        self.inner.stat_many(paths)
+    }
+    fn make_dirs(&self, paths: &[Vec<u8>]) -> io::Result<()> {
+        self.inner.make_dirs(paths)
+    }
     fn read_dir(&self, path: &[u8]) -> io::Result<Vec<DirEntry>> {
+        self.traced(|| Ok(self.list(path, false)?.1))
+    }
+    fn open_dir(&self, path: &[u8]) -> io::Result<(Vec<u8>, Vec<DirEntry>)> {
+        if self.inner.kind() == crate::shellfs::KIND {
+            return self.traced(|| self.list(path, true));
+        }
+        let real = self.real_path(path)?;
+        let entries = self.read_dir(&real)?;
+        Ok((real, entries))
+    }
+}
+
+impl CommandListFs {
+    /// `real` なら絶対パスも同じコマンドで調べる（シェルの方式のとき）。
+    fn list(&self, path: &[u8], real: bool) -> io::Result<(Vec<u8>, Vec<DirEntry>)> {
+        let mut path = self.inner.expand_home(path);
+        if path.contains(&0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ディレクトリにNULを含められません",
+            ));
+        }
+        let quoted = shell_quote(&path);
+        // The configured command is trusted shell code. Quote only the directory,
+        // and stop before the command if cd fails. No placeholder substitution.
+        let mut command = b"cd ".to_vec();
+        command.extend(&quoted);
+        command.extend_from_slice(b" || exit $?; ");
+        if real {
+            command
+                .extend_from_slice(b"realpath -e -z -- . || exit $?; YY_LIST_DIRECTORY=$(pwd -P)");
+        } else {
+            command.extend_from_slice(b"YY_LIST_DIRECTORY=");
+            command.extend(&quoted);
+        }
+        command.extend_from_slice(b"; export YY_LIST_DIRECTORY;\n");
+        command.extend_from_slice(self.listing.command.as_bytes());
+        let output = run(self.transport.as_ref(), &command, b"")?;
+        if !output.success() {
+            return Err(io::Error::other(format!(
+                "list_commandが失敗しました（終了コード {:?}）: {}",
+                output.status,
+                output.message()
+            )));
+        }
+        let mut stdout = output.stdout.as_slice();
+        if real {
+            let end = stdout.iter().position(|&b| b == 0);
+            let end = end.filter(|_| stdout.starts_with(b"/")).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "フォルダのパスを読めません")
+            })?;
+            path = stdout[..end].to_vec();
+            stdout = &stdout[end + 1..];
+        }
+        // Validate the entire response before issuing metadata requests.
+        let names = self.listing.entries(stdout)?;
+        // 正確な時刻・リンク先のため stat で確かめる（まとめて尋ねる）。stat を使えない接続先
+        // （GNU のコマンドがないなど）では、ls の行から読んだ情報を使う（WinSCP と同じ）
+        let full: Vec<Vec<u8>> = names
+            .iter()
+            .map(|(name, _)| crate::join_remote(&path, name))
+            .collect();
+        let infos = match self.inner.stat_many(&full) {
+            Ok(infos) => infos,
+            Err(e) if names.iter().any(|(_, ls)| ls.is_none()) => return Err(e),
+            Err(_) => names
+                .iter()
+                .map(|(_, ls)| ls.filter(|ls| ls.kind != b'l').map(|ls| ls.file_info()))
+                .collect(),
+        };
+        let mut entries: Vec<DirEntry> = names
+            .into_iter()
+            .zip(infos)
+            .map(|((name, _), info)| DirEntry { name, info })
+            .collect();
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok((path, entries))
+    }
+
+    fn traced<T>(&self, f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
         let span = self.transport.diagnostics().span("directory.list");
         span.metadata(&[
             ("custom_command", crate::diagnostics::Value::Flag(true)),
@@ -437,62 +523,7 @@ impl RemoteFs for CommandListFs {
                 }),
             ),
         ]);
-        span.run(|| self.read_dir_inner(path))
-    }
-}
-
-impl CommandListFs {
-    fn read_dir_inner(&self, path: &[u8]) -> io::Result<Vec<DirEntry>> {
-        let path = self.inner.expand_home(path);
-        if path.contains(&0) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "ディレクトリにNULを含められません",
-            ));
-        }
-        let quoted = shell_quote(&path);
-        // The configured command is trusted shell code. Quote only the directory,
-        // and stop before the command if cd fails. No placeholder substitution.
-        let mut command = b"cd ".to_vec();
-        command.extend(&quoted);
-        command.extend_from_slice(b" || exit $?; YY_LIST_DIRECTORY=");
-        command.extend(&quoted);
-        command.extend_from_slice(b"; export YY_LIST_DIRECTORY;\n");
-        command.extend_from_slice(self.listing.command.as_bytes());
-        let output = run(self.transport.as_ref(), &command, b"")?;
-        if !output.success() {
-            return Err(io::Error::other(format!(
-                "list_commandが失敗しました（終了コード {:?}）: {}",
-                output.status,
-                output.message()
-            )));
-        }
-        // Validate the entire response before issuing metadata requests.
-        let names = self.listing.entries(&output.stdout)?;
-        let mut entries = Vec::with_capacity(names.len());
-        // 正確な時刻・リンク先のため stat で確かめる。stat を使えない接続先（GNU の
-        // コマンドがないなど）では、ls の行から読んだ情報を使う（WinSCP と同じ）
-        let mut use_stat = true;
-        for (name, ls) in names {
-            let info = if use_stat {
-                match self.inner.stat(&crate::join_remote(&path, &name)) {
-                    Ok(info) => Some(info),
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-                    Err(e) => match ls {
-                        Some(ls) => {
-                            use_stat = false;
-                            (ls.kind != b'l').then(|| ls.file_info())
-                        }
-                        None => return Err(e),
-                    },
-                }
-            } else {
-                ls.and_then(|ls| (ls.kind != b'l').then(|| ls.file_info()))
-            };
-            entries.push(DirEntry { name, info });
-        }
-        entries.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(entries)
+        span.run(f)
     }
 }
 
@@ -648,8 +679,25 @@ drwsr-sr-t+ 2 ec2-user ec2-user  4096 2026-03-09 12:34 dir\r\n";
         let listing = ListCommand::from_settings(Some("LC_ALL=C ls -la"), Some("ls"))
             .unwrap()
             .unwrap();
-        let fs = CommandListFs::new(inner, transport, listing);
+        struct Counting(Arc<dyn Transport>, std::sync::atomic::AtomicUsize);
+        impl Transport for Counting {
+            fn exec(&self, c: &[u8]) -> io::Result<crate::Process> {
+                self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.0.exec(c)
+            }
+            fn is_closed(&self) -> bool {
+                false
+            }
+        }
+        // 項目の数によらず、一覧と、まとめて尋ねる stat の 2 回だけ
+        let counted = Arc::new(Counting(transport, Default::default()));
+        let shell = Arc::new(crate::shellfs::ShellFs::connect(counted.clone()).unwrap());
+        counted.1.store(0, std::sync::atomic::Ordering::Relaxed);
+        let fs = CommandListFs::new(shell, counted.clone(), listing.clone());
         use std::os::unix::ffi::OsStrExt;
+        fs.open_dir(dir.path().as_os_str().as_bytes()).unwrap();
+        assert_eq!(counted.1.load(std::sync::atomic::Ordering::Relaxed), 2);
+        let fs = CommandListFs::new(inner, counted, listing);
         let entries = fs.read_dir(dir.path().as_os_str().as_bytes()).unwrap();
         assert_eq!(entries.len(), 3);
         assert!(

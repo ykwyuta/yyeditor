@@ -441,14 +441,7 @@ fn execute(hwnd: HWND, remote: &Loc, local: &Path, plan: Plan) {
         && let Err(e) = remote_op(
             &remote.target,
             "接続先にフォルダを作っています…",
-            move |s| {
-                for d in &mk {
-                    if s.try_stat(d)?.is_none() {
-                        s.make_dir(d)?;
-                    }
-                }
-                Ok(())
-            },
+            move |s| s.ensure_dirs(&mk),
         )
     {
         error_box(hwnd, &format!("接続先にフォルダを作れませんでした。\n{e}"));

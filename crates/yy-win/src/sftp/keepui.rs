@@ -236,20 +236,16 @@ fn apply(
         &remote.target,
         "変わったものを接続先に反映しています…",
         move |s| {
-            for d in &dirs {
-                if s.try_stat(d)?.is_none() {
-                    s.make_dir(d)?;
-                }
-            }
+            s.ensure_dirs(&dirs)?;
             for (p, is_dir) in &removed {
                 if s.try_stat(p)?.is_some() {
                     s.remove(p, *is_dir)?;
                 }
             }
-            files
+            Ok(s.stat_many(&files)?
                 .iter()
-                .map(|p| Ok(s.try_stat(p)?.is_some()))
-                .collect::<std::io::Result<Vec<bool>>>()
+                .map(Option::is_some)
+                .collect::<Vec<bool>>())
         },
     );
     let exists = match r {

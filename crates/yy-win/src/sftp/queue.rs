@@ -1634,26 +1634,12 @@ pub(super) fn upload(hwnd: HWND, paths: Vec<PathBuf>) {
         "送り先のフォルダを作っています…（Esc で中止）"
     };
     let exists = match super::remote_op(&loc.target, label, move |s: &dyn RemoteFs| {
-        for d in &mk {
-            match s.try_stat(d)? {
-                Some(a) if a.is_dir() => {}
-                Some(_) => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::AlreadyExists,
-                        format!("{} はフォルダではありません", yy_remote::display(d)),
-                    ));
-                }
-                None => s.make_dir(d)?,
-            }
-        }
+        s.ensure_dirs(&mk)?;
         // 既にあるものの更新日時（秒）
-        check
-            .iter()
-            .map(|p| {
-                Ok(s.try_stat(p)?
-                    .map(|i| i.id.mtime_ns.div_euclid(1_000_000_000)))
-            })
-            .collect::<std::io::Result<Vec<Option<i64>>>>()
+        Ok(s.stat_many(&check)?
+            .into_iter()
+            .map(|i| i.map(|i| i.id.mtime_ns.div_euclid(1_000_000_000)))
+            .collect::<Vec<Option<i64>>>())
     }) {
         Ok(v) => v,
         Err(e) => {
@@ -1738,6 +1724,18 @@ fn walk_remote(
     let mut entries = s.entries(path)?;
     entries.sort_by(|a, b| a.name.cmp(&b.name));
     let here = yy_remote::display(path);
+    // リンクの指す先は、まとめて調べる
+    let links: Vec<Vec<u8>> = entries
+        .iter()
+        .filter(|e| e.attrs.is_symlink())
+        .map(|e| yy_remote::join_remote(path, &e.name))
+        .collect();
+    let mut targets = if links.is_empty() {
+        Vec::new()
+    } else {
+        s.stat_many(&links)?
+    }
+    .into_iter();
     for e in entries {
         if e.name == b"." || e.name == b".." {
             continue;
@@ -1747,9 +1745,9 @@ fn walk_remote(
         let child = yy_remote::join_remote(rel, &e.name);
         let attrs = if e.attrs.is_symlink() {
             // リンク先がフォルダなら（輪にならないよう）たどらない
-            match s.try_attrs(&full)? {
-                Some(a) if a.is_dir() => continue,
-                Some(a) => a,
+            match targets.next().flatten() {
+                Some(i) if i.is_dir() => continue,
+                Some(i) => yy_remote::fs::attrs_of(Some(&i)),
                 None => continue,
             }
         } else {

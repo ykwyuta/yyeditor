@@ -71,7 +71,13 @@ fn upload_inner(
         header.push(b'\n');
         stdin.write_all(&header)?;
         stdin.flush()?;
-        read_ack(&mut out, &what)?;
+        // 応答を待ってから中身を送る（断られたのに送ると、シェル 1 本の方式では中身が
+        // コマンドとして読まれかねない）
+        if let Err(e) = read_ack(&mut out, &what) {
+            // 断った scp は次のファイルを待っているので、終わらせる
+            let _ = stdin.write_all(b"E\n").and_then(|()| stdin.flush());
+            return Err(e);
+        }
         let mut buf = vec![0u8; 256 << 10];
         let mut sent = 0u64;
         while sent < size {
@@ -89,13 +95,11 @@ fn upload_inner(
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "中止しました"));
             }
         }
-        stdin.write_all(&[0])?;
+        // 終わりも知らせる（`E` 行で scp -t は終わる。EOF を中継しないゲートウェイ・1 本のシェルの
+        // 方式でも終わるように。WinSCP と同じ）。中身の応答を待たずに続けて送り、往復を減らす
+        stdin.write_all(b"\0E\n")?;
         stdin.flush()?;
         read_ack(&mut out, &what)?;
-        // 終わりを知らせる（`E` 行で scp -t は終わる。EOF を中継しないゲートウェイ・1 本のシェルの
-        // 方式でも終わるように。WinSCP と同じ）
-        stdin.write_all(b"E\n")?;
-        stdin.flush()?;
         read_ack(&mut out, &what)
     })();
     drop(stdin);
@@ -121,9 +125,31 @@ pub fn download(
     out: &mut dyn Write,
     progress: &mut dyn FnMut(u64) -> bool,
 ) -> io::Result<u64> {
+    download_with(t, path, offset, out, &mut |e| match e {
+        Received::Size(_) => true,
+        Received::Bytes(n) => progress(n),
+    })
+}
+
+/// 受け取りの知らせ（[`download_with`]）。
+pub enum Received {
+    /// ファイルの大きさ（最初から受け取るときだけ、中身の前に 1 回）
+    Size(u64),
+    /// 受け取った量
+    Bytes(u64),
+}
+
+/// [`download`] と同じで、中身の前にファイルの大きさも知らせる（先に大きさを尋ねなくてよい）。
+pub fn download_with(
+    t: &dyn Transport,
+    path: &[u8],
+    offset: u64,
+    out: &mut dyn Write,
+    event: &mut dyn FnMut(Received) -> bool,
+) -> io::Result<u64> {
     let span = t.diagnostics().span("scp.download");
     span.metadata(&[("offset", crate::diagnostics::Value::Number(offset))]);
-    span.run(|| download_inner(t, path, offset, out, progress))
+    span.run(|| download_inner(t, path, offset, out, event))
 }
 
 fn download_inner(
@@ -131,12 +157,13 @@ fn download_inner(
     path: &[u8],
     offset: u64,
     out: &mut dyn Write,
-    progress: &mut dyn FnMut(u64) -> bool,
+    event: &mut dyn FnMut(Received) -> bool,
 ) -> io::Result<u64> {
     let what = format!("SCP の受信 {}", crate::display(path));
     let quoted = shell_quote(path);
     let mut buf = vec![0u8; 256 << 10];
     if offset > 0 {
+        let mut progress = |n| event(Received::Bytes(n));
         let mut cmd = format!("tail -c +{} ", offset + 1).into_bytes();
         cmd.extend_from_slice(&quoted);
         let (stdin, mut stdout, finish) = t.exec(&cmd)?.into_parts();
@@ -203,8 +230,12 @@ fn download_inner(
                 _ => return Err(io::Error::other(format!("{what}: SCP の応答が不正です"))),
             }
         };
-        stdin.write_all(&[0])?;
+        // 中身を送ってよいという応答と、受け取り終えた後の応答（どちらも必ず読まれる）を
+        // 続けて送り、往復を減らす
+        stdin.write_all(&[0, 0])?;
         stdin.flush()?;
+        event(Received::Size(size));
+        let mut progress = |n| event(Received::Bytes(n));
         let mut got = 0u64;
         while got < size {
             let want = buf.len().min((size - got) as usize);
@@ -222,8 +253,6 @@ fn download_inner(
             }
         }
         read_ack(&mut r, &what)?;
-        stdin.write_all(&[0])?;
-        stdin.flush()?;
         Ok(got)
     })();
     drop(stdin);
