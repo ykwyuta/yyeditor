@@ -1,4 +1,4 @@
-//! 実際の PTY で作成→デタッチ→再接続し、シェルの変数が残ることを確かめる。
+//! 実際の PTY で作成→デタッチ→再接続し、シェルの変数が残ることを、日本語の名前と出力で確かめる。
 //! Unix は手元、Windows は YY_TEST_WSL=<ディストリビューション名> の明示時だけ実行する。
 //! python3 と、対象の tmux / screen がない環境ではそのテストをスキップする。
 
@@ -54,7 +54,10 @@ impl Live {
         };
         #[cfg(not(windows))]
         let mut out = Command::new("/bin/sh");
-        out.arg("-c").arg(std::str::from_utf8(command).unwrap());
+        // SSH の exec には言語の環境変数がないことがある。それでも日本語を扱えることを確かめる。
+        let command = std::str::from_utf8(command).unwrap();
+        out.arg("-c")
+            .arg(format!("unset LANG LC_ALL LC_CTYPE; {command}"));
         out
     }
 
@@ -197,7 +200,7 @@ fn roundtrip(kind: Kind) {
             .unwrap()
             .as_nanos()
     );
-    let binding = Binding::new(kind, &prefix, "test").unwrap();
+    let binding = Binding::new(kind, &prefix, "開発").unwrap();
     let name = binding.session_name();
     let cleanup = match kind {
         Kind::Tmux => format!("tmux kill-session -t '={name}'"),
@@ -242,15 +245,11 @@ fn roundtrip(kind: Kind) {
             }
         });
         // 一致する文字列を入力のエコーに含めず、シェルが実行した出力を待つ。
-        let marker = if reconnect {
-            "yy-persistent-state"
-        } else {
-            "yy-ready"
-        };
+        let marker = if reconnect { "yy-状態" } else { "yy-ready" };
         let command = if reconnect {
             "printf '%s\\n' \"$YY_TEST_STATE\"\n"
         } else {
-            "export YY_TEST_STATE=yy-persistent-state; printf '%s%s\\n' 'yy-' 'ready'\n"
+            "export YY_TEST_STATE=$(printf 'yy-\\347\\212\\266\\346\\205\\213'); printf '%s%s\\n' 'yy-' 'ready'\n"
         };
         input.write_all(command.as_bytes()).unwrap();
         input.flush().unwrap();

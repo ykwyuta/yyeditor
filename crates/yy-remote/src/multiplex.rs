@@ -29,7 +29,8 @@ pub fn list_sessions(t: &dyn Transport, kind: Kind) -> io::Result<Vec<SessionInf
     check_program(t, kind)?;
     let command: &[u8] = match kind {
         // tmux は出力時にタブをエスケープする。セッション名に使えない : で区切る。
-        Kind::Tmux => b"LC_ALL=C tmux list-sessions -F '#{session_name}:#{session_attached}'",
+        // -u がないと、LC_ALL=C では日本語の名前が _ に置き換わる。
+        Kind::Tmux => b"LC_ALL=C tmux -u list-sessions -F '#{session_name}:#{session_attached}'",
         Kind::Screen => b"LC_ALL=C screen -ls",
     };
     let out = run(t, &script(command), b"")?;
@@ -196,6 +197,8 @@ impl Binding {
             cwd.extend(shell_quote(dir));
             cwd.extend_from_slice(b" && ");
         }
+        // シェルを通さない exec には言語の環境変数がないことがある。端末は常に UTF-8 なので、
+        // -u / -U で明示する（ないと、画面の日本語が _ や ? に置き換わる）。
         let command = match self.kind {
             Kind::Tmux => {
                 if mode != OpenMode::CreateOrAttach {
@@ -236,7 +239,7 @@ impl Binding {
                     ),
                 };
                 cwd.extend_from_slice(format!(
-                    "exec tmux {start} \\; set-option -t {} destroy-unattached off \\; set-option -s exit-unattached off",
+                    "exec tmux -u {start} \\; set-option -t {} destroy-unattached off \\; set-option -s exit-unattached off",
                     quote(&format!("={}", self.session_name)),
                 ).as_bytes());
                 script(&cwd)
@@ -259,7 +262,7 @@ impl Binding {
                 if id.is_none() {
                     cwd.extend_from_slice(
                         format!(
-                            "exec screen -m -S {} \"${{SHELL:-/bin/sh}}\" -l",
+                            "exec screen -U -m -S {} \"${{SHELL:-/bin/sh}}\" -l",
                             quote(&self.session_name),
                         )
                         .as_bytes(),
@@ -287,7 +290,7 @@ impl Binding {
                 let id = id.unwrap();
                 self.screen_autodetach(t, &id)?;
                 // -x はほかの接続をデタッチせず、既存の同一セッションに接続する。
-                script(format!("exec screen -x {}", quote(&id)).as_bytes())
+                script(format!("exec screen -U -x {}", quote(&id)).as_bytes())
             }
         };
         t.shell(term, size, Some(&command))
@@ -544,7 +547,7 @@ mod tests {
         let commands_before = t.commands.lock().unwrap().clone();
         let shells = t.shells.lock().unwrap();
         let command = String::from_utf8_lossy(&shells[0]);
-        assert!(command.contains("new-session -A -s"));
+        assert!(command.contains("exec tmux -u new-session -A -s"));
         assert!(command.contains("p-build"));
         assert!(command.contains("=p-build"));
         assert!(command.contains("destroy-unattached off"));
@@ -582,7 +585,7 @@ mod tests {
         assert!(setting.contains("-X autodetach on"));
         let shells = t.shells.lock().unwrap();
         let attach = String::from_utf8_lossy(&shells[0]);
-        assert!(attach.contains("exec screen -x"));
+        assert!(attach.contains("exec screen -U -x"));
         assert!(attach.contains("22.p-build"));
         (s.close)();
         assert_eq!(t.closed.load(Ordering::SeqCst), 1);
@@ -602,7 +605,7 @@ mod tests {
             .open(&t, "xterm-256color", (100, 30), Some(b"/work dir"))
             .unwrap();
         let shells = t.shells.lock().unwrap();
-        assert!(String::from_utf8_lossy(&shells[0]).contains("exec screen -m -S"));
+        assert!(String::from_utf8_lossy(&shells[0]).contains("exec screen -U -m -S"));
         assert!(String::from_utf8_lossy(&shells[0]).contains("/work dir"));
         assert!(t.answers.lock().unwrap().is_empty());
     }
