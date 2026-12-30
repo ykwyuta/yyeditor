@@ -346,9 +346,11 @@ impl RemoteFs for ShellFs {
     }
     fn stat_many(&self, paths: &[Vec<u8>]) -> io::Result<Vec<Option<FileInfo>>> {
         // `stat` leaves out what it cannot read and goes on. If it failed because it
-        // does not know --printf, the second one fails too.
+        // does not know --printf, the second one fails too. Its output is dropped: the
+        // `stat` of uutils (Ubuntu 25.10 and later) prints its default text for an empty
+        // format.
         let command = format!(
-            "stat --printf='%n\\0%f\\0' -- \"$@\" 2>/dev/null || stat --printf= -- / || exit 74; \
+            "stat --printf='%n\\0%f\\0' -- \"$@\" 2>/dev/null || stat --printf=x -- / >/dev/null || exit 74; \
              printf '\\0'; stat -L --printf='{STAT_FIELDS}' -- \"$@\" 2>/dev/null; exit 0"
         );
         let mut found = HashMap::new();
@@ -670,7 +672,13 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(custom.read_dir(b".").unwrap().len(), 2);
-        assert_eq!(custom.open_dir(b".").unwrap(), (real, items));
+        // Git Bash では、同じフォルダを /tmp と /c/Users/… のどちらでも表すことがある
+        let (path, opened) = custom.open_dir(b".").unwrap();
+        assert_eq!(opened, items);
+        assert_eq!(
+            fs.stat(&path).unwrap().id.ino,
+            fs.stat(&real).unwrap().id.ino
+        );
         let long = crate::listing::CommandListFs::new(
             fs.clone(),
             t.clone(),

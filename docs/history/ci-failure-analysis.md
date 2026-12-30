@@ -173,3 +173,12 @@ Armのエージェント結合試験で、`forwards_ports_and_reports_failures` 
 長さが正のときにだけ除算する条件分岐に書き換え、長さがゼロまたは NaN の経路では従来どおり `None` を返す。描画ライブラリのテストと、修正コミットのルート全ワークスペース・全ターゲットの CI で検証する。
 
 [次の Linux ジョブ](https://github.com/ykwyuta/yyeditor/actions/runs/52112191056/job/161137587873)では、`yy-sheet` の `xlsx/styles.rs` が `items_after_test_module` で失敗した。テストモジュールの後ろに実装があることをログで確認したため、既存のテーマ色テストをファイル末尾に移す。色の計算と期待値は従来どおりとし、同じテストと全ターゲットの Clippy で検証する。
+
+## 2026-12-30 Ubuntu 26.04 の stat（uutils）と、Git Bash のパスの別名
+
+PR #57 で足した `shell_file_operations_work_with_real_gnu_tools` の確認が、LinuxとWindowsの両方で失敗した（[実行52745136991](https://github.com/ykwyuta/yyeditor/actions/runs/52745136991)）。
+
+- Linux（[ジョブ](https://github.com/ykwyuta/yyeditor/actions/runs/52745136991/job/163247883975)）: まとめて情報を尋ねる `stat_many` の応答を読めなかった。`ubuntu-latest` は Ubuntu 26.04 で、`stat` が uutils の実装になっている。`--printf` を使えるか確かめる `stat --printf= -- /` が、空の書式に対して既定の表示を出力し、応答に混ざったと推定する（uutils の現在の原典には、空の書式もそのまま使うという修正が入っている）。接続先が新しい Ubuntu の場合にも起きるため、空でない書式を使い、確かめる出力は捨てる。
+- Windows（[ジョブ](https://github.com/ykwyuta/yyeditor/actions/runs/52745136991/job/163256472502)）: 同じフォルダを、片方は `/tmp/…`、もう片方は `/c/Users/…` と返した（ログで確認済み）。表記でなく、同じフォルダか（inode）を比べる。
+
+手元の試験はWindowsで通した。Ubuntu 26.04での結果は修正後のCIで確認する。
