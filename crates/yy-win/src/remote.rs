@@ -23,12 +23,11 @@ use yy_remote::ssh_config::Resolver;
 use yy_remote::uri::{RemoteUri, Target};
 use yy_remote::{
     AgentFiles, ConnectLog, Connector, ConnectorFactory, ConnectorOptions, FileInfo, HostKeyCheck,
-    HostKeyQuestion, PassphraseRequest, PasswordAnswer, PasswordRequest, PasswordStore, Prompter,
-    RemoteFs, Session, SftpFs, Transport, UploadOutcome,
+    HostKeyQuestion, PassphraseRequest, PasswordAnswer, PasswordRequest, Prompter, RemoteFs,
+    Session, SftpFs, Transport, UploadOutcome,
 };
 
 use crate::app::with_app;
-use crate::credstore::WindowsCredentials;
 use crate::util::{group_digits, human_size};
 
 pub(crate) enum EditorConnection {
@@ -163,36 +162,25 @@ impl RemoteState {
     fn connector(&mut self) -> Option<Arc<dyn Connector>> {
         if self.connector.is_none() {
             let factory = self.factory.as_ref()?;
-            let opts = self.connector_options(|| Arc::new(WindowsCredentials));
+            let dir = yy_config::config_dir().unwrap_or_else(std::env::temp_dir);
+            let mut extra = Vec::new();
+            if self.config.read_ssh_known_hosts
+                && let Some(home) = std::env::home_dir()
+            {
+                extra.push(yy_remote::ssh_config::user_known_hosts(&home));
+            }
+            let opts = ConnectorOptions {
+                known_hosts: dir.join("known_hosts"),
+                extra_known_hosts: extra,
+                keepalive: Duration::from_secs(u64::from(self.config.keepalive_secs.max(1))),
+                passwords: self.config.remember_passwords.then(|| {
+                    Arc::new(crate::credstore::WindowsCredentials)
+                        as Arc<dyn yy_remote::PasswordStore>
+                }),
+            };
             self.connector = Some(factory(&opts));
         }
         self.connector.clone()
-    }
-
-    fn connector_options(
-        &self,
-        passwords: impl FnOnce() -> Arc<dyn PasswordStore>,
-    ) -> ConnectorOptions {
-        let dir = yy_config::config_dir().unwrap_or_else(std::env::temp_dir);
-        let mut extra = Vec::new();
-        if self.config.read_ssh_known_hosts
-            && let Some(home) = std::env::home_dir()
-        {
-            extra.push(yy_remote::ssh_config::user_known_hosts(&home));
-        }
-        ConnectorOptions {
-            known_hosts: dir.join("known_hosts"),
-            extra_known_hosts: extra,
-            keepalive: Duration::from_secs(u64::from(self.config.keepalive_secs.max(1))),
-            passwords: self.config.remember_passwords.then(passwords),
-        }
-    }
-
-    /// 尋ねずに認証できるときだけ使う接続（保存したパスワードは読むだけで、消したり書き換えたり
-    /// しない）。
-    fn quiet_connector(&self) -> Option<Arc<dyn Connector>> {
-        let opts = self.connector_options(|| Arc::new(ReadOnlyPasswords(WindowsCredentials)));
-        Some(self.factory.as_ref()?(&opts))
     }
 
     fn resolver(&self) -> Resolver {
@@ -1221,42 +1209,6 @@ pub(crate) fn background_connector(target: &Target) -> Result<BackgroundConnect,
     }))
 }
 
-/// シェル 1 本の方式の接続先で、一覧と別の接続を転送に使うための接続（ほかの方式では `None`）。
-/// 一覧と転送が同じシェルを使うと、転送の間は一覧が順番を待つため。何も尋ねずに認証できる
-/// （秘密鍵・保存したパスワード）ときだけつながり、つながらなければ一覧の接続で転送する。
-pub(crate) fn transfer_connector(target: &Target) -> Option<BackgroundConnect> {
-    if !host_settings(target).is_some_and(|h| h.ssh.shell_session) {
-        return None;
-    }
-    let (connector, spec) =
-        with_state(|r| Some((r.quiet_connector()?, r.resolver().resolve(target)))).flatten()?;
-    let target = target.clone();
-    Some(Arc::new(move |tlog, id| {
-        let log = ConnectLog::new();
-        log.note("転送に使う、一覧とは別の接続を作ります（何も尋ねずに認証できるときだけ）");
-        let r = connector.connect(&spec, &yy_remote::NoPrompt, &log);
-        match &r {
-            Ok(_) => log.note("接続しました"),
-            Err(e) => log.note(format!("別の接続は使いません: {e}")),
-        }
-        save_log(&target, &log);
-        tlog.connect_log(Some(id), &log);
-        r
-    }))
-}
-
-struct ReadOnlyPasswords<T>(T);
-
-impl<T: PasswordStore> PasswordStore for ReadOnlyPasswords<T> {
-    fn load(&self, key: &str) -> Option<yy_remote::SavedPassword> {
-        self.0.load(key)
-    }
-    fn save(&self, _: &str, _: &yy_remote::SavedPassword) -> std::io::Result<()> {
-        Ok(())
-    }
-    fn delete(&self, _: &str) {}
-}
-
 /// 手元の日時（記録の行の先頭。`2026-10-06 12:34:56.789`）。
 pub(crate) fn local_clock() -> String {
     let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
@@ -1269,7 +1221,7 @@ pub(crate) fn local_clock() -> String {
 /// 資格情報マネージャーに保存したパスワードを確かめて削除する（ヘルプ メニュー）。
 pub(crate) fn forget_passwords(owner: HWND) {
     use yy_remote::PasswordStore;
-    let store = WindowsCredentials;
+    let store = crate::credstore::WindowsCredentials;
     let keys = store.keys();
     if keys.is_empty() {
         crate::util::info_box(

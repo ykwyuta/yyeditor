@@ -75,10 +75,8 @@ yy-sshの接続はこの設定のとき、SshTransportを包んだSessionTranspo
 - policyは`shell_session`のホストを常にSCP・エージェントなしにする（yysftp・yyeditor・yytermで共通）。
 - yytermの端末は`remote::terminal_transport`で、`shell_session`のホストだけ別のSSH接続を開く
   （ファイル操作のshellとPTYを同じ接続のチャネル2本にしない）。
-- yysftpの転送も、`shell_session`のホストでは`remote::transfer_connector`の別のSSH接続を使う（一覧のshellを
-  長い転送で塞がない）。何も尋ねずに認証できる（秘密鍵・保存したパスワード、既知のホスト鍵）ときだけつなぎ、
-  保存したパスワードは読むだけで消さない。つながらない、または使う間に一覧の接続が切れた（新しい接続を作ると
-  古いものを切るゲートウェイ）ホストでは、そのyysftpを終えるまで一覧と同じ接続で転送し、作り直しを試さない。
+- yysftpの転送は一覧と同じ接続・同じshellを使い、転送用の接続は作らない（接続数を限るゲートウェイのため）。
+  1つのコマンド（SCPの受信はファイル全体、送信は`scp_chunk`ごと）が終わるまで一覧は待つ。待つ間はEscで抜けられる。
 
 ### 往復の回数
 

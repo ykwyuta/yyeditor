@@ -29,7 +29,6 @@ use super::{
     ID_RESUME, ID_RESUME_ALL, ID_SHOW_JOBS, ID_SHOW_LOG, ID_TRANSFER_LOG, WM_APP_XFER_EVENT,
     WM_APP_XFER_REFRESH, with,
 };
-use crate::remote::BackgroundConnect;
 use crate::util::{Context, error_box, info_box};
 
 /// 画面の記録の上限（超えたら古い方から消す。ファイルにはすべて残る）
@@ -54,7 +53,7 @@ struct Work {
     cancel: Arc<AtomicBool>,
     /// 取り消し（終わったら途中のファイルとジャーナルを消す）
     discard: Arc<AtomicBool>,
-    connect: Option<BackgroundConnect>,
+    connect: Option<crate::remote::BackgroundConnect>,
     /// 一覧に使っている接続（同じ SSH の接続にチャネルを足す）
     transport: Option<Arc<dyn Transport>>,
     retry: xfer::Retry,
@@ -66,8 +65,6 @@ struct Work {
     host_limit: usize,
     /// 送り終えた内容を接続先のエージェントで SHA-256 を計算して照合する（エージェントを使うとき）
     hasher: Option<crate::remote::BackgroundHasher>,
-    /// 一覧とは別の接続を作る（シェル 1 本の方式の接続先。できなければ `transport` を使う）
-    separate: Option<BackgroundConnect>,
 }
 
 /// UI への知らせの口（溜まっている間はフレームに 1 回だけ知らせる）。
@@ -729,7 +726,6 @@ impl Queue {
             host_limit: tuning.parallel,
             hasher: (e.job.protocol != Protocol::Scp && crate::remote::agent_for(&target))
                 .then(|| crate::remote::background_hasher(&target)),
-            separate: crate::remote::transfer_connector(&target),
         };
         self.tlog.line(
             Some(work.job.id),
@@ -834,7 +830,6 @@ impl Queue {
                 host: String::new(),
                 host_limit: 0,
                 hasher: None,
-                separate: None,
             };
             if let Some(tx) = &self.tx {
                 let _ = tx.send(work);
@@ -949,12 +944,6 @@ pub(super) struct Shared {
 struct Slots {
     running: std::collections::HashMap<String, usize>,
     deferred: std::collections::VecDeque<Work>,
-    /// 転送のために作った、一覧とは別の接続で、今は使っていないもの（作業スレッドで分け合う。
-    /// 同時に 1 つの接続先に、作業スレッドの数だけ接続を作らないように）
-    separate: std::collections::HashMap<String, Vec<Arc<dyn Transport>>>,
-    /// 別の接続を作れなかった接続先（何度も試さない。失敗を繰り返すとアカウントを止める
-    /// ゲートウェイがある）
-    refused: std::collections::HashSet<String>,
 }
 
 impl Slots {
@@ -1016,47 +1005,6 @@ impl Shared {
         }
     }
 
-    /// `w` の転送に使う、一覧とは別の接続（なければ作る。作れなければ `None`）。
-    fn separate(&self, w: &Work, tlog: &TransferLog) -> Option<Arc<dyn Transport>> {
-        let connect = w.separate.as_ref()?;
-        {
-            let mut s = self.state.lock().ok()?;
-            if s.refused.contains(&w.host) {
-                return None;
-            }
-            while let Some(t) = s.separate.get_mut(&w.host).and_then(Vec::pop) {
-                if !t.is_closed() {
-                    return Some(t);
-                }
-            }
-        }
-        match connect(tlog, w.job.id) {
-            Ok(t) => Some(t),
-            Err(_) => {
-                tlog.line(
-                    Some(w.job.id),
-                    "一覧と同じ接続で転送します（転送のコマンドが終わるたびに、一覧の順番が回ります）",
-                );
-                self.state.lock().ok()?.refused.insert(w.host.clone());
-                None
-            }
-        }
-    }
-
-    /// 使い終えた別の接続を、次の転送のために取っておく。その間に一覧の接続（`shared`）が
-    /// 切れていたら、新しい接続を作ると古いものを切るゲートウェイかもしれないので、以後は作らない。
-    fn keep_separate(&self, host: &str, shared: Option<&dyn Transport>, t: Arc<dyn Transport>) {
-        let Ok(mut s) = self.state.lock() else {
-            return;
-        };
-        if shared.is_some_and(|b| b.is_closed()) {
-            s.refused.insert(host.to_owned());
-            s.separate.remove(host);
-        } else if !t.is_closed() {
-            s.separate.entry(host.to_owned()).or_default().push(t);
-        }
-    }
-
     fn done(&self, host: &str) {
         if let Ok(mut s) = self.state.lock() {
             s.finish(host);
@@ -1072,20 +1020,9 @@ fn worker(
 ) {
     // 前の転送の接続（同じ接続先なら使い回す）
     let mut reuse: Option<(yy_remote::uri::Target, Arc<dyn Transport>)> = None;
-    while let Some(mut w) = rx.next() {
+    while let Some(w) = rx.next() {
         let host = w.host.clone();
-        if !w.cancel.load(Ordering::Relaxed)
-            && w.connect.is_some()
-            && let Some(t) = rx.separate(&w, &tlog)
-        {
-            let shared = w.transport.replace(t.clone());
-            // 終わった後の接続（途中でつなぎ直したかもしれない）を次の転送に渡す
-            let mut used = None;
-            run_work(w, &notify, &tlog, journal.as_deref(), &mut used);
-            rx.keep_separate(&host, shared.as_deref(), used.map_or(t, |(_, t)| t));
-        } else {
-            run_work(w, &notify, &tlog, journal.as_deref(), &mut reuse);
-        }
+        run_work(w, &notify, &tlog, journal.as_deref(), &mut reuse);
         rx.done(&host);
     }
 }
@@ -2147,83 +2084,6 @@ mod tests {
         assert!(!s.running.contains_key("gw"));
         // 上限 0 は 1 とみなす
         assert!(s.has_room("other", 0));
-    }
-
-    /// 一覧とは別の接続は、転送ごとに作り直さず、作れない接続先では一度だけ試す。
-    #[test]
-    fn separate_connections_are_reused_and_refusals_remembered() {
-        struct Fake(AtomicBool);
-        impl Transport for Fake {
-            fn exec(&self, _: &[u8]) -> std::io::Result<yy_remote::Process> {
-                unreachable!()
-            }
-            fn is_closed(&self) -> bool {
-                self.0.load(Ordering::Relaxed)
-            }
-        }
-        let made = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let work = |host: &str, ok: bool| {
-            let made = made.clone();
-            let connect: BackgroundConnect = Arc::new(move |_: &TransferLog, _| {
-                made.fetch_add(1, Ordering::Relaxed);
-                if ok {
-                    Ok(Arc::new(Fake(AtomicBool::new(false))) as Arc<dyn Transport>)
-                } else {
-                    Err(std::io::ErrorKind::Interrupted.into())
-                }
-            });
-            Work {
-                run: 1,
-                job: xfer::download_job(
-                    1,
-                    Protocol::Scp,
-                    RemoteUri::parse("ssh://u@h/f").unwrap(),
-                    1,
-                    0,
-                    Path::new("f"),
-                    true,
-                ),
-                cancel: Arc::default(),
-                discard: Arc::default(),
-                connect: None,
-                transport: None,
-                retry: xfer::Retry::default(),
-                scp_chunk: 1,
-                speed_limit: 0,
-                host: host.into(),
-                host_limit: 1,
-                hasher: None,
-                separate: Some(connect),
-            }
-        };
-        let count = || made.load(Ordering::Relaxed);
-        let tlog = TransferLog::new(None, String::new);
-        let shared = Shared::new(mpsc::channel().1);
-        let t = shared.separate(&work("a", true), &tlog).unwrap();
-        shared.keep_separate("a", None, t.clone());
-        let again = shared.separate(&work("a", true), &tlog).unwrap();
-        assert!(Arc::ptr_eq(&t, &again));
-        assert_eq!(count(), 1);
-        // 使っている間と、ほかの接続先・切れた接続では、新しく作る
-        assert!(shared.separate(&work("a", true), &tlog).is_some());
-        assert!(shared.separate(&work("b", true), &tlog).is_some());
-        assert_eq!(count(), 3);
-        let closed: Arc<dyn Transport> = Arc::new(Fake(AtomicBool::new(true)));
-        shared.keep_separate("a", Some(t.as_ref()), closed.clone());
-        assert!(shared.separate(&work("a", true), &tlog).is_some());
-        assert_eq!(count(), 4);
-        for _ in 0..3 {
-            assert!(shared.separate(&work("c", false), &tlog).is_none());
-        }
-        assert_eq!(count(), 5);
-        // 別の接続を使う間に一覧の接続が切れた接続先では、以後は作らない
-        shared.keep_separate("b", Some(closed.as_ref()), t);
-        assert!(shared.separate(&work("b", true), &tlog).is_none());
-        assert_eq!(count(), 5);
-        // シェル 1 本の方式でない接続先では作らない
-        let mut w = work("d", true);
-        w.separate = None;
-        assert!(shared.separate(&w, &tlog).is_none());
     }
 
     #[test]
