@@ -1583,13 +1583,41 @@ fn remote_op<T: Send + 'static>(
     label: &str,
     f: impl Fn(&dyn RemoteFs) -> std::io::Result<T> + Send + Sync + 'static,
 ) -> std::result::Result<T, String> {
+    remote_op_with(target, label, false, f)
+}
+
+/// 一覧など、接続先を変えない操作をする。[`remote_op`] と違い、Esc を押すと答えを待たずに戻る
+/// （シェル 1 本の方式で、大きいファイルの転送の順番を待っている間なども抜けられる）。
+fn remote_read<T: Send + 'static>(
+    target: &Target,
+    label: &str,
+    f: impl Fn(&dyn RemoteFs) -> std::io::Result<T> + Send + Sync + 'static,
+) -> std::result::Result<T, String> {
+    remote_op_with(target, label, true, f)
+}
+
+fn remote_op_with<T: Send + 'static>(
+    target: &Target,
+    label: &str,
+    leave_on_cancel: bool,
+    f: impl Fn(&dyn RemoteFs) -> std::io::Result<T> + Send + Sync + 'static,
+) -> std::result::Result<T, String> {
     let f = Arc::new(f);
     for attempt in 0..2 {
         let (fs, _) = browser(target)?;
         set_status(label);
         let g = f.clone();
         let s = fs.clone();
-        let r = crate::remote::wait(&set_status, move |_| g(s.as_ref()));
+        let r = crate::remote::wait(&set_status, move |w| {
+            if !leave_on_cancel {
+                return g(s.as_ref());
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(g(s.as_ref()));
+            });
+            until_cancelled(&rx, || w.cancelled())
+        });
         set_status("");
         match r {
             Ok(v) => return Ok(v),
@@ -1603,6 +1631,29 @@ fn remote_op<T: Send + 'static>(
         }
     }
     Err("接続できませんでした".into())
+}
+
+/// 答えを待つ。中止されたら待つのをやめる。
+fn until_cancelled<T>(
+    rx: &std::sync::mpsc::Receiver<std::io::Result<T>>,
+    cancelled: impl Fn() -> bool,
+) -> std::io::Result<T> {
+    use std::sync::mpsc::RecvTimeoutError;
+    loop {
+        match rx.recv_timeout(std::time::Duration::from_millis(30)) {
+            Ok(r) => return r,
+            Err(RecvTimeoutError::Timeout) if cancelled() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "中止しました",
+                ));
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(std::io::Error::other("処理が途中で止まりました"));
+            }
+        }
+    }
 }
 
 /// `loc` を一覧に表示する（パスが空ならホーム）。`push` なら戻る履歴に入れる。
@@ -1622,14 +1673,10 @@ fn go(mut loc: Loc, push: bool) {
             .unwrap_or(home);
     }
     let path = loc.path.clone();
-    let listed = remote_op(
+    let listed = remote_read(
         &loc.target,
         "フォルダを読んでいます…（Esc で中止）",
-        move |s| {
-            let real = s.real_path(&path)?;
-            let entries = s.entries(&real)?;
-            Ok((real, entries))
-        },
+        move |s| s.open_entries(&path),
     );
     let (real, entries) = match listed {
         Ok(v) => v,
@@ -2567,9 +2614,11 @@ fn load_tree(hwnd: HWND, generation: usize, index: usize) {
         Some(p) => {
             let p = p.clone();
             let show_hidden = with(|a| a.show_hidden).unwrap_or(false);
-            match remote_op(&target, "フォルダを読んでいます…", move |s| {
-                s.entries(&p)
-            }) {
+            match remote_read(
+                &target,
+                "フォルダを読んでいます…（Esc で中止）",
+                move |s| s.entries(&p),
+            ) {
                 Ok(entries) => {
                     let mut dirs: Vec<(String, Vec<u8>)> = entries
                         .into_iter()
@@ -2701,6 +2750,17 @@ fn on_rename(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reading_stops_waiting_when_cancelled() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Ok(1)).unwrap();
+        assert_eq!(until_cancelled(&rx, || true).unwrap(), 1);
+        let e = until_cancelled(&rx, || true).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::Interrupted);
+        drop(tx);
+        assert!(until_cancelled(&rx, || false).is_err());
+    }
 
     #[test]
     fn parses_locations() {

@@ -137,6 +137,22 @@ impl Transport for Faulty {
     }
 }
 
+/// 頼んだコマンドの数を数える（往復の回数の目安）。
+struct Counting(Arc<dyn Transport>, Arc<AtomicI64>);
+
+impl Transport for Counting {
+    fn exec(&self, command: &[u8]) -> io::Result<Process> {
+        self.1.fetch_add(1, Ordering::Relaxed);
+        self.0.exec(command)
+    }
+    fn subsystem(&self, name: &str) -> io::Result<Process> {
+        self.0.subsystem(name)
+    }
+    fn is_closed(&self) -> bool {
+        self.0.is_closed()
+    }
+}
+
 fn tools(protocol: Protocol) -> bool {
     let ok = match protocol {
         Protocol::Sftp => sftp_server().is_some(),
@@ -178,6 +194,7 @@ struct Harness {
     lines: Arc<Mutex<Vec<String>>>,
     budgets: Mutex<Vec<i64>>,
     connections: AtomicI64,
+    commands: Arc<AtomicI64>,
     journal: Journal,
     /// シェル 1 本の方式（[`crate::shellsession`]）で接続する
     shell_session: bool,
@@ -196,6 +213,7 @@ impl Harness {
             lines,
             budgets: Mutex::new(budgets.to_vec()),
             connections: AtomicI64::new(0),
+            commands: Arc::default(),
             journal: Journal::new(dir.join("journal")),
             shell_session: false,
             speed_limit: 0,
@@ -228,15 +246,17 @@ impl Harness {
             self.connections.fetch_add(1, Ordering::Relaxed);
             let mut b = self.budgets.lock().unwrap();
             let budget = if b.is_empty() { i64::MAX } else { b.remove(0) };
-            if self.shell_session {
-                let mut f = Faulty::new(budget);
-                f.shell_only = true;
-                return Ok(Arc::new(crate::shellsession::SessionTransport::new(
+            let mut f = Faulty::new(budget);
+            f.shell_only = self.shell_session;
+            let t: Arc<dyn Transport> = if self.shell_session {
+                Arc::new(crate::shellsession::SessionTransport::new(
                     Arc::new(f),
                     Duration::from_secs(10),
-                )) as Arc<dyn Transport>);
-            }
-            Ok(Arc::new(Faulty::new(budget)) as Arc<dyn Transport>)
+                ))
+            } else {
+                Arc::new(f)
+            };
+            Ok(Arc::new(Counting(t, self.commands.clone())) as Arc<dyn Transport>)
         };
         let cancel = AtomicBool::new(false);
         let mut cx = Context {
@@ -472,6 +492,62 @@ fn resumes_from_the_journal_after_a_restart_and_checks_the_tail() {
     assert_eq!(job.state, State::Done);
     assert!(h3.logged("最初から送ります"), "{}", h3.dump());
     assert_eq!(std::fs::read(&dst).unwrap(), content);
+}
+
+#[test]
+fn small_scp_uploads_need_few_commands_and_keep_the_checks() {
+    if !tools(Protocol::Scp) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("s 'x'.bin");
+    let dst = dir.path().join("new/sub dir/d 'x'.bin");
+    let mut h = Harness::new(dir.path(), &[]);
+    h.shell_session = true;
+    // 空のファイルも、フォルダがまだなくても送れる（フォルダを作って送り直す分だけ多い）。
+    // 増やすと、ゲートウェイ越しの多数の小さいファイルがその往復の分だけ遅くなる
+    for (id, size, commands) in [(1, 0, 4), (2, 5000, 2)] {
+        std::fs::write(&src, data(size)).unwrap();
+        let mut job = upload_job(id, Protocol::Scp, &src, uri(&dst), id == 2).unwrap();
+        h.run(&mut job, 0, 1 << 20);
+        assert_eq!(job.state, State::Done, "{}", h.dump());
+        assert_eq!(h.commands.swap(0, Ordering::Relaxed), commands);
+        assert_eq!(std::fs::read(&dst).unwrap(), data(size));
+        let m = |p: &Path| mtime_of(&std::fs::metadata(p).unwrap());
+        assert_eq!(m(&dst), m(&src));
+    }
+    // 既にあれば置き換えず、途中のファイルも残さない
+    std::fs::write(&src, data(10)).unwrap();
+    let mut job = upload_job(3, Protocol::Scp, &src, uri(&dst), false).unwrap();
+    h.run(&mut job, 0, 1 << 20);
+    assert_eq!(job.state, State::Failed);
+    assert!(job.message.contains("既にあります"), "{}", job.message);
+    assert_eq!(std::fs::read(&dst).unwrap(), data(5000));
+    // 送り終えたと書いた直後に止まり、名前は変わっていなかった場合も、置き換えない
+    job.done = job.size;
+    h.run(&mut job, 0, 1 << 20);
+    assert_eq!(job.state, State::Failed, "{}", h.dump());
+    assert_eq!(std::fs::read(&dst).unwrap(), data(5000));
+    let names: Vec<_> = std::fs::read_dir(dst.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names, [dst.file_name().unwrap()]);
+    // 受け取りは、一覧の後で大きさが変わっていても、今の中身を受け取る
+    let back = dir.path().join("back.bin");
+    let mut job = download_job(4, Protocol::Scp, uri(&dst), 10, 0, &back, false);
+    h.commands.store(0, Ordering::Relaxed);
+    h.run(&mut job, 0, 1 << 20);
+    assert_eq!(job.state, State::Done, "{}", h.dump());
+    assert_eq!(h.commands.load(Ordering::Relaxed), 1);
+    assert_eq!(std::fs::read(&back).unwrap(), data(5000));
+    // フォルダに書けない場合は、待たされずに失敗と分かる
+    let t0 = Instant::now();
+    std::fs::write(&src, data(10)).unwrap();
+    let mut job = upload_job(5, Protocol::Scp, &src, uri(&dst.join("x")), false).unwrap();
+    h.run(&mut job, 0, 1 << 20);
+    assert_eq!(job.state, State::Failed, "{}", h.dump());
+    assert!(t0.elapsed() < Duration::from_secs(10));
 }
 
 #[test]

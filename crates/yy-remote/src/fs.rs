@@ -24,6 +24,27 @@ pub trait RemoteFs: Send + Sync {
     fn read_dir(&self, path: &[u8]) -> io::Result<Vec<DirEntry>>;
     /// フォルダを作る（親のフォルダは既にあること）
     fn make_dir(&self, path: &[u8]) -> io::Result<()>;
+    /// 絶対パスに直して一覧も読む（フォルダを開くとき。往復を減らせる方式ではまとめて行う）
+    fn open_dir(&self, path: &[u8]) -> io::Result<(Vec<u8>, Vec<DirEntry>)> {
+        let real = self.real_path(path)?;
+        let entries = self.read_dir(&real)?;
+        Ok((real, entries))
+    }
+    /// 複数の項目の情報（`paths` と同じ並び。ないもの・リンク先がないものは `None`）
+    fn stat_many(&self, paths: &[Vec<u8>]) -> io::Result<Vec<Option<FileInfo>>> {
+        paths
+            .iter()
+            .map(|p| match self.stat(p) {
+                Ok(i) => Ok(Some(i)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e),
+            })
+            .collect()
+    }
+    /// 複数のフォルダを順に作る（親を先に並べること）
+    fn make_dirs(&self, paths: &[Vec<u8>]) -> io::Result<()> {
+        paths.iter().try_for_each(|p| self.make_dir(p))
+    }
     /// 名前を変える（`to` が既にあればエラー）
     fn rename(&self, from: &[u8], to: &[u8]) -> io::Result<()>;
     /// 消す（フォルダは `recursive` なら中身ごと）
@@ -105,19 +126,49 @@ impl dyn RemoteFs + '_ {
 
     /// フォルダの項目を SFTP の形で（シンボリックリンクはリンクとして）。
     pub fn entries(&self, path: &[u8]) -> io::Result<Vec<Entry>> {
-        Ok(self
-            .read_dir(path)?
-            .into_iter()
-            .map(|e| Entry {
-                attrs: if e.info.as_ref().is_none_or(|i| i.link) {
-                    link_attrs(e.info.as_ref())
-                } else {
-                    attrs_of(e.info.as_ref())
-                },
-                name: e.name,
-                longname: Vec::new(),
-            })
-            .collect())
+        Ok(self.read_dir(path)?.into_iter().map(entry_of).collect())
+    }
+
+    /// 絶対パスと、その項目を SFTP の形で（[`RemoteFs::open_dir`]）。
+    pub fn open_entries(&self, path: &[u8]) -> io::Result<(Vec<u8>, Vec<Entry>)> {
+        let (real, entries) = self.open_dir(path)?;
+        Ok((real, entries.into_iter().map(entry_of).collect()))
+    }
+
+    /// `dirs`（親を先に並べる）のうち、ないものを作る。フォルダでないものがあればエラー。
+    pub fn ensure_dirs(&self, dirs: &[Vec<u8>]) -> io::Result<()> {
+        if dirs.is_empty() {
+            return Ok(());
+        }
+        let mut missing = Vec::new();
+        for (d, info) in dirs.iter().zip(self.stat_many(dirs)?) {
+            match info {
+                Some(i) if i.is_dir() => {}
+                Some(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!("{} はフォルダではありません", crate::display(d)),
+                    ));
+                }
+                None => missing.push(d.clone()),
+            }
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
+        self.make_dirs(&missing)
+    }
+}
+
+fn entry_of(e: DirEntry) -> Entry {
+    Entry {
+        attrs: if e.info.as_ref().is_none_or(|i| i.link) {
+            link_attrs(e.info.as_ref())
+        } else {
+            attrs_of(e.info.as_ref())
+        },
+        name: e.name,
+        longname: Vec::new(),
     }
 }
 

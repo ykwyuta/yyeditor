@@ -1290,9 +1290,10 @@ fn upload_scp(job: &mut Job, t: &Arc<dyn Transport>, cx: &mut Context) -> io::Re
     let part = job.remote_part();
     let mut chunk_path = part.clone();
     chunk_path.extend_from_slice(b".chunk");
-    let mut mkdir = b"mkdir -p ".to_vec();
-    mkdir.extend_from_slice(&shell_quote(parent(&target)));
-    scp::shell(t.as_ref(), &mkdir, "フォルダの作成")?;
+    if job.done == 0 && job.size <= cx.scp_chunk.max(1) && cx.hasher.is_none() {
+        return upload_scp_small(job, t, cx, &mut local, &chunk_path);
+    }
+    make_parent(t, &target)?;
     if job.done > 0
         && scp::remote_size(t.as_ref(), &part)?.is_none()
         && scp::remote_size(t.as_ref(), &target)? == Some(job.size)
@@ -1321,11 +1322,12 @@ fn upload_scp(job: &mut Job, t: &Arc<dyn Transport>, cx: &mut Context) -> io::Re
                 human(offset)
             ),
         );
+        // 送り終えて名前を変えるところで切れていた場合など、確かめないまま置き換えない
+        if offset == 0 && !job.overwrite && scp::remote_size(t.as_ref(), &target)?.is_some() {
+            return Err(exists_remotely(&target));
+        }
     } else if !job.overwrite && scp::remote_size(t.as_ref(), &target)?.is_some() {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!("接続先に {} が既にあります", crate::display(&target)),
-        ));
+        return Err(exists_remotely(&target));
     }
     job.done = offset;
     job.current = offset;
@@ -1420,22 +1422,128 @@ fn upload_scp(job: &mut Job, t: &Arc<dyn Transport>, cx: &mut Context) -> io::Re
     Ok(())
 }
 
-fn download_scp(job: &mut Job, t: &Arc<dyn Transport>, cx: &mut Context) -> io::Result<()> {
-    let size = scp::remote_size(t.as_ref(), &job.remote.path)?.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("接続先に {} がありません", job.remote),
+fn exists_remotely(target: &[u8]) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!("接続先に {} が既にあります", crate::display(target)),
+    )
+}
+
+/// `target` のあるフォルダを作る。
+fn make_parent(t: &Arc<dyn Transport>, target: &[u8]) -> io::Result<()> {
+    let mut mkdir = b"mkdir -p ".to_vec();
+    mkdir.extend_from_slice(&shell_quote(parent(target)));
+    scp::shell(t.as_ref(), &mkdir, "フォルダの作成")
+}
+
+/// 1 回で送れる大きさのファイルを送る。送った後の確認・名前の変更・更新日時をまとめて頼み、
+/// 往復を減らす（ゲートウェイ越しでは、小さいファイルの時間はほとんどが往復の待ち）。
+/// 送り先のフォルダは、なくて断られたときだけ作る。
+fn upload_scp_small(
+    job: &mut Job,
+    t: &Arc<dyn Transport>,
+    cx: &mut Context,
+    local: &mut File,
+    chunk_path: &[u8],
+) -> io::Result<()> {
+    let target = job.remote.path.clone();
+    let mut meter = Meter::new(0);
+    let cancel = cx.cancel;
+    let mut made = false;
+    loop {
+        local.seek(SeekFrom::Start(0))?;
+        let r = scp::upload(
+            t.as_ref(),
+            chunk_path,
+            0o600,
+            job.size,
+            local,
+            &mut |sent| {
+                job.current = sent;
+                meter.tick(job, cx, false);
+                !cancel.load(Ordering::Relaxed)
+            },
+        );
+        match r {
+            Ok(()) => break,
+            Err(_) if cx.cancelled() => return Err(interrupted()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !made => {
+                made = true;
+                make_parent(t, &target)?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    cx.note(job, &format!("送り終えました: {}", meter.average(job.size)));
+    // 名前を変える前に、すべて送ったことをジャーナルに書く（変えた直後に切れても、次に完了と
+    // 分かる。変わっていなければ、途中のファイルがないので最初から送り直す）
+    job.done = job.size;
+    job.current = job.size;
+    cx.save(job);
+    let (chunk, to) = (shell_quote(chunk_path), shell_quote(&target));
+    let mut cmd = b"c=".to_vec();
+    cmd.extend_from_slice(&chunk);
+    cmd.extend_from_slice(b"; t=");
+    cmd.extend_from_slice(&to);
+    cmd.extend_from_slice(b"; ");
+    if !job.overwrite {
+        cmd.extend_from_slice(b"if [ -e \"$t\" ]; then rm -f \"$c\"; exit 75; fi; ");
+    }
+    cmd.extend_from_slice(
+        format!(
+            "n=$(wc -c <\"$c\") || exit 1; \
+             if [ $n -ne {} ]; then echo $n >&2; exit 76; fi; \
+             mv -f \"$c\" \"$t\" && (touch -m -d @{} \"$t\" 2>/dev/null || true)",
+            job.size, job.mtime
         )
-    })?;
-    if size != job.size {
-        if job.done > 0 {
+        .as_bytes(),
+    );
+    let out = crate::run(t.as_ref(), &cmd, b"")?;
+    let failed = match out.status {
+        Some(0) => {
+            cx.note(
+                job,
+                &format!(
+                    "確認: 接続先の大きさ {} バイトが一致しました。{} に名前を変えました",
+                    job.size,
+                    crate::display(&target)
+                ),
+            );
+            return Ok(());
+        }
+        Some(75) => exists_remotely(&target),
+        Some(76) => io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "接続先の大きさが違います（{} / {}）",
+                out.message(),
+                job.size
+            ),
+        ),
+        _ => io::Error::other(format!("名前の変更: {}", out.message())),
+    };
+    job.done = 0;
+    Err(failed)
+}
+
+fn download_scp(job: &mut Job, t: &Arc<dyn Transport>, cx: &mut Context) -> io::Result<()> {
+    // 続きから受け取るときは、大きさが変わっていないか確かめる（最初からなら、中身の前に
+    // scp が知らせる大きさを使い、尋ねる往復を省く）
+    if job.done > 0 {
+        let size = scp::remote_size(t.as_ref(), &job.remote.path)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("接続先に {} がありません", job.remote),
+            )
+        })?;
+        if size != job.size {
             cx.note(
                 job,
                 "接続先のファイルの大きさが変わったため、最初から受け取ります",
             );
+            job.size = size;
+            job.done = 0;
         }
-        job.size = size;
-        job.done = 0;
     }
     if local_finished_before(job, cx) {
         return Ok(());
@@ -1458,14 +1566,19 @@ fn download_scp(job: &mut Job, t: &Arc<dyn Transport>, cx: &mut Context) -> io::
     let cancel = cx.cancel;
     let remote = job.remote.path.clone();
     let r = {
-        let mut progress = |got: u64| {
-            job.current = offset + got;
-            // 書いた分は手元にある（受け取った順に書くので途切れない）
-            job.done = job.current;
-            meter.tick(job, cx, true);
+        let mut event = |e: scp::Received| {
+            match e {
+                scp::Received::Size(size) => job.size = size,
+                scp::Received::Bytes(got) => {
+                    job.current = offset + got;
+                    // 書いた分は手元にある（受け取った順に書くので途切れない）
+                    job.done = job.current;
+                    meter.tick(job, cx, true);
+                }
+            }
             !cancel.load(Ordering::Relaxed)
         };
-        scp::download(t.as_ref(), &remote, offset, &mut file, &mut progress)
+        scp::download_with(t.as_ref(), &remote, offset, &mut file, &mut event)
     };
     if let Err(e) = r {
         let _ = file.flush();

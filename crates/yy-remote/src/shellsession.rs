@@ -174,8 +174,8 @@ pub struct SessionTransport {
     io: Arc<Mutex<Option<Io>>>,
     /// シェルを開いたか（開いた後で `io` が `None` なら閉じた）
     started: Mutex<bool>,
-    /// 実行中のコマンドがあるか（1 つずつ実行する）
-    busy: Arc<(Mutex<bool>, Condvar)>,
+    /// 1 つずつ、頼まれた順に実行する
+    turns: Arc<Turns>,
     token: String,
     timeout: Duration,
 }
@@ -188,7 +188,7 @@ impl SessionTransport {
             base,
             io: Arc::new(Mutex::new(None)),
             started: Mutex::new(false),
-            busy: Arc::new((Mutex::new(false), Condvar::new())),
+            turns: Arc::default(),
             token: token(),
             timeout,
         }
@@ -219,14 +219,30 @@ impl SessionTransport {
         *self.started.lock().unwrap() = true;
         self.io.lock().unwrap().take();
     }
+}
 
+/// コマンドの順番待ち（番号札）。続けて転送している間も、後から頼んだ一覧が次に回ってくる
+/// （早い者勝ちにすると、転送の次のコマンドに抜かれ続ける）。
+#[derive(Default)]
+struct Turns {
+    /// 次に配る番号と、今の番号
+    state: Mutex<(u64, u64)>,
+    changed: Condvar,
+}
+
+impl Turns {
     fn acquire(&self) {
-        let (m, cv) = &*self.busy;
-        let mut b = m.lock().unwrap();
-        while *b {
-            b = cv.wait(b).unwrap();
+        let mut s = self.state.lock().unwrap();
+        let mine = s.0;
+        s.0 += 1;
+        while s.1 != mine {
+            s = self.changed.wait(s).unwrap();
         }
-        *b = true;
+    }
+
+    fn release(&self) {
+        self.state.lock().unwrap().1 += 1;
+        self.changed.notify_all();
     }
 }
 
@@ -275,7 +291,7 @@ fn reads_stdin(command: &[u8]) -> bool {
 /// 実行中の 1 つのコマンド（標準入出力・終わりの待ちで分け合う）。
 struct Command {
     io: Arc<Mutex<Option<Io>>>,
-    busy: Arc<(Mutex<bool>, Condvar)>,
+    turns: Arc<Turns>,
     end: Vec<u8>,
     state: Mutex<CmdState>,
 }
@@ -394,9 +410,7 @@ impl Drop for Command {
         if !done {
             let _ = self.finish();
         }
-        let (m, cv) = &*self.busy;
-        *m.lock().unwrap() = false;
-        cv.notify_one();
+        self.turns.release();
     }
 }
 
@@ -460,12 +474,7 @@ impl Transport for SessionTransport {
 
     fn exec(&self, command: &[u8]) -> io::Result<Process> {
         self.start()?;
-        self.acquire();
-        let release = || {
-            let (m, cv) = &*self.busy;
-            *m.lock().unwrap() = false;
-            cv.notify_one();
-        };
+        self.turns.acquire();
         let begin = format!("YYBEG{}", self.token).into_bytes();
         let started = (|| {
             let mut guard = self.io.lock().unwrap();
@@ -482,12 +491,12 @@ impl Transport for SessionTransport {
             r
         })();
         if let Err(e) = started {
-            release();
+            self.turns.release();
             return Err(e);
         }
         let cmd = Arc::new(Command {
             io: self.io.clone(),
-            busy: self.busy.clone(),
+            turns: self.turns.clone(),
             end: format!("YYEND{}", self.token).into_bytes(),
             state: Mutex::new(CmdState::default()),
         });
@@ -610,6 +619,33 @@ mod tests {
         assert_eq!(out.stdout.len(), 3_000_000);
         assert!(out.stdout.iter().all(|&b| b == 0xff));
         assert!(!s.is_closed());
+    }
+
+    /// 転送が続けてコマンドを頼んでいても、一覧の番が来る。
+    #[test]
+    fn commands_take_turns() {
+        let s = Arc::new(SessionTransport::open(gateway(), Duration::from_secs(10)).unwrap());
+        let count = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let transfer = {
+            let (s, count, stop) = (s.clone(), count.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    crate::run(s.as_ref(), b"sleep 0.02", b"").unwrap();
+                    count.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+        };
+        while count.load(Ordering::SeqCst) < 3 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for _ in 0..5 {
+            let before = count.load(Ordering::SeqCst);
+            crate::run(s.as_ref(), b"true", b"").unwrap();
+            assert!(count.load(Ordering::SeqCst) - before <= 2);
+        }
+        stop.store(true, Ordering::SeqCst);
+        transfer.join().unwrap();
     }
 
     #[test]
