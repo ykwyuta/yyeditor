@@ -174,7 +174,6 @@ impl Database {
                 let mut s = c.prepare(sql).map_err(|e| e.to_string())?;
                 let columns = s
                     .columns()
-                    .iter()
                     .map(|col| Column {
                         name: col.name().to_string(),
                         type_name: col.decl_type().unwrap_or("dynamic").to_string(),

@@ -63,7 +63,7 @@ yy-draw = { path = "crates/yy-draw" }
 yy-buffer = { path = "crates/yy-buffer" }
 yy-jobs = { path = "crates/yy-jobs" }
 yy-config = { path = "crates/yy-config" }
-yy-encoding = { git = "https://github.com/ykwyuta/YYLibrary", rev = "57deca92c834227f705496fd7c5c4a226ec8dc97" }
+yy-encoding = { git = "https://github.com/ykwyuta/YYLibrary", rev = "f8ed52b9da5051e857ffd07a137d41a4fe15dbeb" }
 yy-3270 = { path = "crates/yy-3270" }
 yy-3270-macro = { path = "crates/yy-3270-macro" }
 yy-3270-tls = { path = "crates/yy-3270-tls", default-features = false }

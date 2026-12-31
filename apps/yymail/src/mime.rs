@@ -1,4 +1,6 @@
-use crate::{Attachment, Draft, Error, MAX_SEND_ATTACHMENT_BYTES, Message, Result};
+use crate::{
+    Attachment, Draft, Error, MAX_MESSAGE_BYTES, MAX_SEND_ATTACHMENT_BYTES, Message, Result,
+};
 use lettre::message::{Mailbox, MultiPart, SinglePart, header::ContentType};
 use mail_parser::{Address, MessageParser, MimeHeaders};
 
@@ -18,6 +20,11 @@ pub fn address_list(addresses: Option<&Address<'_>>) -> String {
 }
 
 pub fn parse(raw: &[u8], thread_id: Option<String>) -> Result<Message> {
+    if raw.len() > MAX_MESSAGE_BYTES {
+        return Err(Error::Message(
+            "このメッセージは最大サイズ（32 MB）を超えています。".into(),
+        ));
+    }
     let message = MessageParser::default().parse(raw).ok_or(Error::Response)?;
     let attachments = message
         .attachments()

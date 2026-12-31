@@ -443,7 +443,11 @@ optional = true
 default-features = false
 
 [dependencies.thrift]
-version = "0.17"
+version = "0.23"
+default-features = false
+
+[dependencies.uuid]
+version = "1"
 default-features = false
 
 [dependencies.tokio]

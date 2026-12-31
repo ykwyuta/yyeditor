@@ -5,12 +5,13 @@ use std::time::Duration;
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
-    SetClipboardData,
+    RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 use windows::Win32::System::Ole::CF_UNICODETEXT;
+use windows::core::w;
 
 struct Opened;
 
@@ -32,10 +33,41 @@ impl Drop for Opened {
     }
 }
 
+fn history_allowed(_clipboard: &Opened) -> bool {
+    // The clipboard is held open for both the opt-out check and the subsequent text read.
+    unsafe {
+        let exclude = RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing"));
+        let history = RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory"));
+        if exclude == 0 || history == 0 || IsClipboardFormatAvailable(exclude).is_ok() {
+            return false;
+        }
+        if IsClipboardFormatAvailable(history).is_err() {
+            return true;
+        }
+        let Ok(handle) = GetClipboardData(history) else {
+            return false;
+        };
+        let mem = HGLOBAL(handle.0);
+        if GlobalSize(mem) < size_of::<u32>() {
+            return false;
+        }
+        let ptr = GlobalLock(mem).cast::<u32>();
+        if ptr.is_null() {
+            return false;
+        }
+        let allowed = ptr.read_unaligned() == 1;
+        let _ = GlobalUnlock(mem);
+        allowed
+    }
+}
+
 /// サイズ上限を超える本文は全体を確保せずに除外する。
 pub(crate) fn get_text(max_bytes: usize) -> Option<String> {
     unsafe {
-        let _opened = Opened::open(None)?;
+        let opened = Opened::open(None)?;
+        if !history_allowed(&opened) {
+            return None;
+        }
         IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32).ok()?;
         let handle = GetClipboardData(CF_UNICODETEXT.0 as u32).ok()?;
         let mem = HGLOBAL(handle.0);

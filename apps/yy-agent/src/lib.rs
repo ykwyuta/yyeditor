@@ -15,8 +15,6 @@ use yy_proto::{
     Block, DirEntry, FileId, FileInfo, FileKind, RemoteError, Request, Response, VERSION,
 };
 
-/// 1 回の読み出しで返す上限
-const READ_MAX: u32 = 4 * yy_proto::CHUNK;
 /// フォルダの一覧の応答の大きさの目安の上限（フレームの上限より小さく）
 const DIR_BYTES_MAX: usize = 6 << 20;
 
@@ -113,7 +111,7 @@ impl Agent {
                 len,
             } => {
                 let file = self.files.get(&handle).ok_or_else(bad_handle)?;
-                let mut buf = vec![0u8; len.min(READ_MAX) as usize];
+                let mut buf = vec![0u8; len.min(yy_proto::MAX_BLOCK) as usize];
                 let n = read_at(file, &mut buf, offset)?;
                 buf.truncate(n);
                 Response::Data(Block::pack(&buf))
@@ -131,8 +129,8 @@ impl Agent {
             Request::Write { upload, data } => {
                 let u = self.uploads.get_mut(&upload).ok_or_else(bad_handle)?;
                 let file = u.file.as_mut().ok_or_else(bad_handle)?;
-                if let Err(e) = file.write_all(&data.unpack()?) {
-                    // 書けなかった内容で置き換えないよう、受け取りをやめる
+                if let Err(e) = data.unpack().and_then(|block| file.write_all(&block)) {
+                    // 不完全な内容で置き換えないよう、受け取りをやめる
                     self.uploads.remove(&upload);
                     return Err(e);
                 }

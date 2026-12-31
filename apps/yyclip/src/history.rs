@@ -1,6 +1,6 @@
 //! クリップボード履歴の保存と、Control 二連続の判定。
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -127,20 +127,10 @@ fn save_text(dir: &Path, text: &str) -> io::Result<()> {
     let serial = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
     let name = format!("{now:020}-{:010}-{serial:016}.txt", std::process::id());
     let final_path = dir.join(&name);
-    let temp_path = dir.join(format!("{name}.tmp"));
-    let result = (|| {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp_path)?;
-        file.write_all(text.as_bytes())?;
-        drop(file);
-        fs::rename(&temp_path, final_path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(temp_path);
-    }
-    result
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(text.as_bytes())?;
+    file.persist_noclobber(final_path).map_err(|e| e.error)?;
+    Ok(())
 }
 
 pub(crate) fn label(text: &str) -> String {

@@ -12,6 +12,8 @@ Local changes (2026-10-29):
 - `src/cipher/mod.rs`: route AES-GCM to `gcm_rustcrypto.rs` when enabled.
 - `src/cipher/gcm_rustcrypto.rs`: adapt RustCrypto AES-GCM and the SSH nonce counter.
 - `src/cipher/chacha20poly1305.rs`: route OpenSSH ChaCha20-Poly1305 to the adapter.
+- `Cargo.toml` and `src/keys/format/`: update RSA and PKCS#1 to their stable
+  releases and use the SSH key release candidate compatible with ssh-encoding 0.3.
 
 The packet encryption implementations and differential tests live in
 `crates/yy-ssh-crypto`. No SSH algorithm is removed from the application's

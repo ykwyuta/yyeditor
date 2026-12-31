@@ -340,16 +340,16 @@ impl Session {
             let Some((offset, reply)) = inflight.pop_front() else {
                 break;
             };
-            let data = match reply.wait()? {
-                Response::Data(b) => b.unpack()?,
+            let block = match reply.wait()? {
+                Response::Data(b) => b,
                 r => return Err(unexpected(r)),
             };
-            let expected = chunk.min(len - offset) as usize;
-            if data.len() != expected {
+            if u64::from(block.len) != chunk.min(len - offset) {
                 return Err(io::Error::other(
                     "読み込み中にファイルが変更されました。もう一度開いてください",
                 ));
             }
+            let data = block.unpack()?;
             out.write_all(&data)?;
             done += data.len() as u64;
             if !progress(done, len) {

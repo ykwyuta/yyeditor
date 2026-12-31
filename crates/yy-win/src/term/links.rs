@@ -46,11 +46,38 @@ fn sibling(name: &str) -> Option<PathBuf> {
 
 /// URL をブラウザ（既定のアプリ）で開く。
 pub(super) fn open_url(hwnd: HWND, url: &str) -> String {
+    let Ok(target) = url::Url::parse(url) else {
+        return "URL を読み取れませんでした".into();
+    };
+    if target.scheme() == "file" {
+        let Ok(path) = target.to_file_path() else {
+            return "ファイル URL を読み取れませんでした".into();
+        };
+        if target.host_str().is_some() {
+            return "ファイル URL は手元のファイル・フォルダに限ります".into();
+        }
+        return if path.is_dir() {
+            match crate::app::workspacemode::open_explorer(&path) {
+                Ok(()) => format!("エクスプローラーで開きました: {}", path.display()),
+                Err(error) => {
+                    error_box(hwnd, &error);
+                    String::new()
+                }
+            }
+        } else if path.is_file() && launch_editor(hwnd, &path.to_string_lossy(), None) {
+            format!("エディタで開きました: {}", path.display())
+        } else {
+            format!("{} を開けませんでした", path.display())
+        };
+    }
+    if !matches!(target.scheme(), "http" | "https" | "ftp") {
+        return "対応していない URL です".into();
+    }
     let r = unsafe {
         windows::Win32::UI::Shell::ShellExecuteW(
             Some(hwnd),
             &HSTRING::from("open"),
-            &HSTRING::from(url),
+            &HSTRING::from(target.as_str()),
             None,
             None,
             windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,

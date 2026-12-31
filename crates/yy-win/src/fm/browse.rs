@@ -433,7 +433,7 @@ struct State {
     /// 空き領域
     free: Option<u64>,
     status: fn(&str),
-    temp_root: PathBuf,
+    temp_root: std::io::Result<tempfile::TempDir>,
 }
 
 thread_local! {
@@ -703,7 +703,7 @@ pub(super) fn create(
                 .find(|(n, _)| n == "ドキュメント")
                 .map_or(Loc::Computer, |(_, p)| Loc::Folder(p))
         });
-        let temp_root = std::env::temp_dir().join(format!("yyfilemanager-{}", std::process::id()));
+        let temp_root = tempfile::Builder::new().prefix("yyfilemanager-").tempdir();
         let s = State {
             hwnd,
             buttons,
@@ -782,7 +782,9 @@ pub(super) fn shutdown() {
             w.store(true, Ordering::Relaxed);
         }
         s.save_state();
-        let _ = std::fs::remove_dir_all(&s.temp_root);
+        if let Ok(dir) = &s.temp_root {
+            let _ = std::fs::remove_dir_all(dir.path());
+        }
     });
 }
 
@@ -2296,24 +2298,36 @@ fn open_row(r: &Row) {
 
 /// 圧縮ファイルの中の 1 項目を一時フォルダに展開し、開く（`enter` なら中へ入る）。
 fn extract_and_open(index: usize, enter: bool) {
-    let Some((hwnd, file, archive, temp)) = with(|s| {
+    let Some(result) = with(|s| {
         let (f, a) = s.archive.clone()?;
-        let n = s
-            .temp_root
-            .join(&blake3::hash(f.to_string_lossy().as_bytes()).to_hex()[..12]);
+        let root = match &s.temp_root {
+            Ok(dir) => dir.path(),
+            Err(error) => return Some(Err(error.to_string())),
+        };
+        let n = root.join(&blake3::hash(f.to_string_lossy().as_bytes()).to_hex()[..12]);
         s.set_status("展開しています…");
-        Some((s.hwnd.0 as isize, f, a, n))
+        Some(Ok((s.hwnd.0 as isize, f, a, n)))
     })
     .flatten() else {
         return;
     };
+    let (hwnd, file, archive, temp) = match result {
+        Ok(extraction) => extraction,
+        Err(error) => {
+            error_box(owner(), &error);
+            return;
+        }
+    };
     std::thread::spawn(move || {
         let e = &archive.entries[index];
-        let dir = temp.join(e.dir_part().replace('/', "\\"));
-        let r = archive
-            .extract_to_dir(&file, &[index], &dir, e.dir_part(), &|| false)
-            .map(|_| dir.join(e.name()))
-            .map_err(|err| err.to_string());
+        let r = yy_files::archive::dest_path(&temp, &e.path)
+            .ok_or_else(|| format!("{}: 展開できない名前です", e.path))
+            .and_then(|path| {
+                archive
+                    .extract_to_dir(&file, &[index], &temp, "", &|| false)
+                    .map(|_| path)
+                    .map_err(|err| err.to_string())
+            });
         post(hwnd, WM_APP_EXTRACTED, enter as usize, r);
     });
 }
@@ -2662,27 +2676,39 @@ fn select_all(invert: bool) {
 
 /// 選んだ圧縮ファイルの中の項目を一時フォルダに展開する（ドラッグ・コピー用）。
 fn extract_selection_to_temp() -> Option<Vec<PathBuf>> {
-    let (temp, tops, total) = with(|s| {
+    let result = with(|s| {
         let (_, a) = s.archive.clone()?;
-        let n = s.temp_root.join(format!("out-{}", s.generation));
+        let root = match &s.temp_root {
+            Ok(dir) => dir.path(),
+            Err(error) => return Some(Err(error.to_string())),
+        };
+        let n = root.join(format!("out-{}", s.generation));
         let mut tops = Vec::new();
-        let mut total = 0;
+        let mut total = 0u64;
         for r in s.selected() {
             if let Some(i) = s.rows[r].entry {
                 tops.push(a.entries[i].name().to_owned());
-                total += if a.entries[i].dir {
+                let size = if a.entries[i].dir {
                     a.under(&a.entries[i].path)
                         .iter()
                         .map(|&k| a.entries[k].size)
-                        .sum()
+                        .fold(0u64, u64::saturating_add)
                 } else {
                     a.entries[i].size
                 };
+                total = total.saturating_add(size);
             }
         }
-        Some((n, tops, total))
+        Some(Ok((n, tops, total)))
     })
     .flatten()?;
+    let (temp, tops, total) = match result {
+        Ok(extraction) => extraction,
+        Err(error) => {
+            error_box(owner(), &error);
+            return None;
+        }
+    };
     if tops.is_empty() {
         return None;
     }

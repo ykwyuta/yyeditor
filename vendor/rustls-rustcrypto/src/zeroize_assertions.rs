@@ -12,7 +12,7 @@ const _: fn() = || {
     clears_on_drop::<sha2::Sha256>();
     clears_on_drop::<sha2::Sha384>();
     clears_on_drop::<sha2::Sha512>();
-    clears_on_drop::<rsa::RsaPrivateKey>();
+    clears_on_drop::<rsa::PrivateKey>();
     clears_on_drop::<p256::ecdsa::SigningKey>();
     clears_on_drop::<p384::ecdsa::SigningKey>();
     clears_on_drop::<p256::ecdh::EphemeralSecret>();

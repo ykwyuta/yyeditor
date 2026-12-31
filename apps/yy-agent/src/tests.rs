@@ -140,6 +140,40 @@ fn lists_directories() {
 }
 
 #[test]
+fn invalid_block_aborts_the_upload() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.txt");
+    fs::write(&path, b"original").unwrap();
+    let mut agent = Agent::default();
+    let id = upload(&mut agent, &path, b"partial");
+    let mut block = Block::pack(b"missing bytes");
+    block.len += 1;
+    assert!(matches!(
+        run(
+            &mut agent,
+            Request::Write {
+                upload: id,
+                data: block
+            }
+        ),
+        Response::Error(_)
+    ));
+    assert!(matches!(
+        run(
+            &mut agent,
+            Request::Commit {
+                upload: id,
+                expected: None,
+                force: true
+            }
+        ),
+        Response::Error(_)
+    ));
+    assert_eq!(fs::read(path).unwrap(), b"original");
+    assert!(temps_in(dir.path()).is_empty());
+}
+
+#[test]
 fn saves_by_replacing_and_detects_conflicts() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("a.txt");

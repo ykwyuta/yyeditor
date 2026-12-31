@@ -78,15 +78,17 @@ impl<'a> TCompactSliceInputProtocol<'a> {
 
     fn read_vlq(&mut self) -> thrift::Result<u64> {
         let mut in_progress = 0;
-        let mut shift = 0;
-        loop {
+        for shift in (0..64).step_by(7) {
             let byte = self.read_byte()?;
-            in_progress |= ((byte & 0x7F) as u64).wrapping_shl(shift);
-            shift += 7;
+            if shift == 63 && byte > 1 {
+                break;
+            }
+            in_progress |= u64::from(byte & 0x7F) << shift;
             if byte & 0x80 == 0 {
                 return Ok(in_progress);
             }
         }
+        Err(invalid_data("Invalid Thrift variable-length integer"))
     }
 
     fn read_zig_zag(&mut self) -> thrift::Result<i64> {
@@ -101,12 +103,17 @@ impl<'a> TCompactSliceInputProtocol<'a> {
         let possible_element_count = (header & 0xF0) >> 4;
         let element_count = if possible_element_count != 15 {
             // high bits set high if count and type encoded separately
-            possible_element_count as i32
+            u64::from(possible_element_count)
         } else {
-            self.read_vlq()? as _
+            self.read_vlq()?
         };
-
-        Ok((element_type, element_count))
+        // Every Compact Protocol collection element occupies at least one byte.
+        if element_count > self.buf.len() as u64 {
+            return Err(eof_error());
+        }
+        let count = i32::try_from(element_count)
+            .map_err(|_| invalid_data("Thrift collection size exceeds i32"))?;
+        Ok((element_type, count))
     }
 }
 
@@ -224,7 +231,7 @@ impl TInputProtocol for TCompactSliceInputProtocol<'_> {
     }
 
     fn read_bytes(&mut self) -> thrift::Result<Vec<u8>> {
-        let len = self.read_vlq()? as usize;
+        let len = usize::try_from(self.read_vlq()?).map_err(|_| eof_error())?;
         let ret = self.buf.get(..len).ok_or_else(eof_error)?.to_vec();
         self.buf = &self.buf[len..];
         Ok(ret)
@@ -247,9 +254,15 @@ impl TInputProtocol for TCompactSliceInputProtocol<'_> {
     }
 
     fn read_double(&mut self) -> thrift::Result<f64> {
-        let slice = (self.buf[..8]).try_into().unwrap();
-        self.buf = &self.buf[8..];
-        Ok(f64::from_le_bytes(slice))
+        let (bytes, rest) = self.buf.split_first_chunk::<8>().ok_or_else(eof_error)?;
+        self.buf = rest;
+        Ok(f64::from_le_bytes(*bytes))
+    }
+
+    fn read_uuid(&mut self) -> thrift::Result<uuid::Uuid> {
+        let (bytes, rest) = self.buf.split_first_chunk::<16>().ok_or_else(eof_error)?;
+        self.buf = rest;
+        Ok(uuid::Uuid::from_bytes(*bytes))
     }
 
     fn read_string(&mut self) -> thrift::Result<String> {
@@ -315,6 +328,7 @@ fn u8_to_type(b: u8) -> thrift::Result<TType> {
         0x0A => Ok(TType::Set),
         0x0B => Ok(TType::Map),
         0x0C => Ok(TType::Struct),
+        0x0D => Ok(TType::Uuid),
         unkn => Err(thrift::Error::Protocol(thrift::ProtocolError {
             kind: thrift::ProtocolErrorKind::InvalidData,
             message: format!("cannot convert {unkn} into TType"),
@@ -329,10 +343,18 @@ fn eof_error() -> thrift::Error {
     })
 }
 
+fn invalid_data(message: &str) -> thrift::Error {
+    thrift::Error::Protocol(thrift::ProtocolError {
+        kind: thrift::ProtocolErrorKind::InvalidData,
+        message: message.to_owned(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use crate::format::{BoundaryOrder, ColumnIndex};
     use crate::thrift::{TCompactSliceInputProtocol, TSerializable};
+    use thrift::protocol::TInputProtocol;
 
     #[test]
     pub fn read_boolean_list_field_type() {
@@ -375,5 +397,15 @@ mod tests {
         };
 
         assert_eq!(&index, &expected);
+    }
+
+    #[test]
+    fn truncated_compact_values_return_errors() {
+        let mut list = TCompactSliceInputProtocol::new(&[0x25, 0x02]);
+        assert!(list.read_list_begin().is_err());
+        let mut short_double = TCompactSliceInputProtocol::new(&[0; 7]);
+        assert!(short_double.read_double().is_err());
+        let mut oversized_integer = TCompactSliceInputProtocol::new(&[0xff; 10]);
+        assert!(oversized_integer.read_i64().is_err());
     }
 }

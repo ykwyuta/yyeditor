@@ -3,17 +3,55 @@ use crate::{
     Result, Summary, mime,
 };
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
-use imap::types::{Flag, NameAttribute};
+use imap::types::Flag;
+use imap_proto::NameAttribute;
 use lettre::{SmtpTransport, Transport, transport::smtp::authentication::Credentials};
 use mail_parser::MessageParser;
 use native_tls::{Protocol, TlsConnector, TlsStream};
 use std::{
+    io::{self, Read, Write},
     net::{TcpStream, ToSocketAddrs},
     time::Duration,
 };
 
-type Imap = imap::Session<TlsStream<TcpStream>>;
+type Imap = imap::Session<BoundedStream<TlsStream<TcpStream>>>;
 const TIMEOUT: Duration = Duration::from_secs(15);
+// Each connection is used for one mailbox operation. Allow framing, metadata and
+// unsolicited responses in addition to a maximum-sized message.
+const RESPONSE_BUDGET: usize = MAX_MESSAGE_BYTES + 8 * 1024 * 1024;
+
+struct BoundedStream<T> {
+    stream: T,
+    remaining: usize,
+}
+
+impl<T: Read> Read for BoundedStream<T> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.remaining == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "IMAP response budget exhausted",
+            ));
+        }
+        let limit = self.remaining.min(buf.len());
+        let n = self.stream.read(&mut buf[..limit])?;
+        self.remaining -= n;
+        Ok(n)
+    }
+}
+
+impl<T: Write> Write for BoundedStream<T> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
 
 fn connect(account: &Account, password: &str) -> Result<Imap> {
     let Provider::Imap {
@@ -45,7 +83,10 @@ fn connect(account: &Account, password: &str) -> Result<Imap> {
         .min_protocol_version(Some(Protocol::Tlsv12))
         .build()
         .map_err(|_| Error::Network)?;
-    let mut client = imap::Client::new(tls.connect(imap_host, stream).map_err(|_| Error::Network)?);
+    let mut client = imap::Client::new(BoundedStream {
+        stream: tls.connect(imap_host, stream).map_err(|_| Error::Network)?,
+        remaining: RESPONSE_BUDGET,
+    });
     client.read_greeting().map_err(|_| Error::Response)?;
     client.login(login, password).map_err(|_| Error::SignIn)
 }
@@ -302,10 +343,7 @@ pub fn trash(account: &Account, password: &str, key: &MessageKey) -> Result<()> 
     let folders = session.list(None, Some("*")).map_err(|_| Error::Response)?;
     let trash = folders
         .iter()
-        .find(|folder| {
-            folder.attributes().iter().any(|attr|
-        matches!(attr, NameAttribute::Custom(name) if name.eq_ignore_ascii_case("\\Trash")))
-        })
+        .find(|folder| folder.attributes().contains(&NameAttribute::Trash))
         .or_else(|| {
             folders
                 .iter()
@@ -359,5 +397,22 @@ mod tests {
         assert_eq!(search_text("a\"b").unwrap(), "TEXT \"a\\\"b\"");
         assert!(search_text("a\r\nLOGOUT").is_err());
         assert!(same_mailbox(Some(9), Some(10)).is_err());
+    }
+
+    #[test]
+    fn imap_response_budget_caps_reads_across_calls() {
+        let mut stream = BoundedStream {
+            stream: b"greeting and response".as_slice(),
+            remaining: 11,
+        };
+        let mut header = [0; 9];
+        stream.read_exact(&mut header).unwrap();
+        assert_eq!(&header, b"greeting ");
+        let mut response = Vec::new();
+        assert_eq!(
+            stream.read_to_end(&mut response).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(response, b"an");
     }
 }

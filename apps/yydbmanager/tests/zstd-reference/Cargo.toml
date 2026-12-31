@@ -5,7 +5,7 @@ edition="2024"
 [workspace]
 [dependencies]
 yy-parquet-zstd={path="../../crates/yy-parquet-zstd"}
-zstd="=0.13.3"
+zstd="=0.13.4"
 serde_json="1"
 native-parquet={package="parquet",version="=56.2.1",default-features=false,features=["arrow","snap","zstd"]}
 rust-parquet={package="parquet",path="../../vendor/parquet",default-features=false,features=["arrow","snap","zstd-rust"]}

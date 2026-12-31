@@ -19,6 +19,9 @@ on:
         type: boolean
         default: false
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
@@ -38,11 +41,13 @@ jobs:
           - arch: aarch64
             runner: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.arch }}-unknown-linux-musl
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: agent-${{ matrix.arch }}
       - name: build
@@ -66,7 +71,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends openssh-client openssh-sftp-server python3 tmux screen
           cargo test -p yy-proto -p yy-agent -p yy-remote -p yy-ssh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: yy-agent-${{ matrix.arch }}-linux
           path: agents/yy-agent-${{ matrix.arch }}-linux
@@ -76,16 +81,18 @@ jobs:
     runs-on: windows-latest
     needs: [agent, merge-windows]
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: rustfmt
         run: |
           cargo fmt --all -- --check
           cargo fmt --manifest-path vendor/rustls-rustcrypto/Cargo.toml -- --check
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
       - name: Outline model tests
@@ -129,7 +136,7 @@ jobs:
           }
       - name: test
         run: cargo test --workspace
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: yymerge-windows-x64
           path: target/yymerge-integration
@@ -142,7 +149,7 @@ jobs:
       - name: build release
         run: cargo build --release -p yyeditor -p yyterm -p yysftp -p yysheet -p yyfilemanager -p yyclip -p yybrowser -p yydraw -p yytoolbox -p yymail
       # エージェントは exe と同じフォルダの agents\ に置いて配布する（11 章 6.2）
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: yy-agent-*-linux
           merge-multiple: true
@@ -180,7 +187,7 @@ jobs:
             if (-not (Test-Path "dist/agents/yy-agent-$a-linux")) { throw "yy-agent-$a-linux がありません" }
           }
           Get-ChildItem dist/agents
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: yy-series-base-windows-x64
           path: dist/
@@ -192,12 +199,14 @@ jobs:
       YY_REQUIRE_SFTP: "1"
       YY_REQUIRE_OPENSSH: "1"
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy
-      - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-node@v4
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
       - name: Outline model tests
@@ -233,11 +242,13 @@ jobs:
     name: yymerge Windows
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: "apps/yymerge -> target"
           key: yymerge-windows
@@ -309,11 +320,11 @@ jobs:
           Copy-Item COPYING,COPYING.EXCEPTION,crates/yy-win/fonts/LICENSE-UDEVGothic.txt dist/yymerge/
           Copy-Item crates/yy-preview/assets/LICENSE-*.txt dist/yymerge/
           Copy-Item crates/yy-config/LICENSE-FS2.txt dist/yymerge/
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: yymerge-windows-x64
           path: dist/yymerge/
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: yymerge-ui-verification
@@ -328,11 +339,13 @@ jobs:
     name: yymerge Linux CLI
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: "apps/yymerge -> target"
           key: yymerge-linux-headless
@@ -352,7 +365,7 @@ jobs:
           docker run --rm -e YYMERGE_TEST_EXE=/workspace/apps/yymerge/target/debug/yymerge \
             -v "$GITHUB_WORKSPACE:/workspace:ro" -v "${{ runner.temp }}/yymerge-ssh-live:/results" \
             "$image" sh /workspace/apps/yymerge/tests/ssh-live.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: yymerge-ssh-verification
@@ -364,23 +377,25 @@ jobs:
           mkdir -p dist/yymerge-linux
           cp apps/yymerge/target/release/yymerge apps/yymerge/README.md apps/yymerge/NOTICE.md apps/yymerge/LICENSE-*.txt COPYING COPYING.EXCEPTION dist/yymerge-linux/
           cp crates/yy-config/LICENSE-FS2.txt dist/yymerge-linux/
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: yymerge-linux-x64-cli
           path: dist/yymerge-linux/
 
   dbmanager-windows:
     name: yydbmanager Windows
-    # DuckDB 1.4.1 bundles fmt using stdext::checked_array_iterator, removed in
+    # DuckDB 1.4.2 bundles fmt using stdext::checked_array_iterator, removed in
     # VS 2026. Keep the supported VS 2022 toolchain until DuckDB is upgraded.
     # Upstream fix: https://github.com/duckdb/duckdb/pull/23261
     runs-on: windows-2022
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: "apps/yydbmanager -> target"
           key: yydbmanager-windows-vs2022
@@ -428,7 +443,7 @@ jobs:
           $env:YY_HELP_TEXT_ONLY = '1'
           try { ./apps/yydbmanager/tests/windows-shell.ps1 -Executable ./dist/yydbmanager/yydbmanager.exe -OutputDirectory text-help-output -HelpOnly }
           finally { Remove-Item Env:YY_HELP_TEXT_ONLY }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: yydbmanager-windows-x64
           path: dist/yydbmanager/
@@ -436,11 +451,13 @@ jobs:
     name: yydbmanager Linux core
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: "apps/yydbmanager -> target"
           key: yydbmanager-linux
@@ -465,7 +482,9 @@ jobs:
           - {service: oracle, name: Oracle}
           - {service: db2, name: IBM Db2}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Start isolated database
         run: docker compose -p yydbmanager-validation -f apps/yydbmanager/tests/docker/compose.yml up -d ${{ matrix.service }}
       - name: Build validation runner
@@ -487,7 +506,7 @@ jobs:
         run: |
           mkdir -p "${{ runner.temp }}/db-build/reports"
           docker compose -p yydbmanager-validation -f apps/yydbmanager/tests/docker/compose.yml logs --no-color > "${{ runner.temp }}/db-build/reports/service.log"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: yydbmanager-real-db-${{ matrix.service }}
@@ -501,15 +520,15 @@ jobs:
     needs: [windows, merge-windows, dbmanager-windows]
     runs-on: windows-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: yy-series-base-windows-x64
           path: dist
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: yymerge-windows-x64
           path: dist/yymerge
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: yydbmanager-windows-x64
           path: dist/yydbmanager
@@ -523,7 +542,7 @@ jobs:
           foreach ($taskApp in @('yyeditor', 'yyterm', 'yysftp', 'yysftpcmd', 'yysheet', 'yyfilemanager', 'yyclip', 'yybrowser', 'yydraw', 'yytoolbox', 'yytoolbox-cli', 'yymail', 'yymerge', 'yymergew', 'yydbmanager')) {
             if (-not (Test-Path "dist/$taskApp.exe")) { throw "Missing application: $taskApp" }
           }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: yyeditor-windows-x64
           path: dist/

@@ -6,7 +6,7 @@ use pki_types::PrivateKeyDer;
 use rsa::pkcs1::DecodeRsaPrivateKey;
 use rsa::pkcs1::EncodeRsaPublicKey;
 use rsa::traits::PublicKeyParts;
-use rsa::RsaPrivateKey;
+use rsa::PrivateKey;
 use rustls::sign::{Signer, SigningKey};
 use rustls::{SignatureAlgorithm, SignatureScheme};
 use sha2::{Sha256, Sha384, Sha512};
@@ -20,7 +20,7 @@ const ALL_RSA_SCHEMES: &[SignatureScheme] = &[
     SignatureScheme::RSA_PKCS1_SHA256,
 ];
 
-pub struct RsaSigningKey(RsaPrivateKey);
+pub struct RsaSigningKey(PrivateKey);
 
 impl core::fmt::Debug for RsaSigningKey {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -33,9 +33,9 @@ impl TryFrom<&PrivateKeyDer<'_>> for RsaSigningKey {
 
     fn try_from(value: &PrivateKeyDer<'_>) -> Result<Self, Self::Error> {
         let pkey = match value {
-            PrivateKeyDer::Pkcs8(der) => RsaPrivateKey::from_pkcs8_der(der.secret_pkcs8_der())
+            PrivateKeyDer::Pkcs8(der) => PrivateKey::from_pkcs8_der(der.secret_pkcs8_der())
                 .map_err(|e| format!("failed to decrypt private key: {e}")),
-            PrivateKeyDer::Pkcs1(der) => RsaPrivateKey::from_pkcs1_der(der.secret_pkcs1_der())
+            PrivateKeyDer::Pkcs1(der) => PrivateKey::from_pkcs1_der(der.secret_pkcs1_der())
                 .map_err(|e| format!("failed to decrypt private key: {e}")),
             PrivateKeyDer::Sec1(_) => Err("RSA does not support SEC1 key".to_string()),
             _ => Err("not supported".into()),
@@ -44,7 +44,7 @@ impl TryFrom<&PrivateKeyDer<'_>> for RsaSigningKey {
         let key = pkey.map_err(rustls::Error::General)?;
         key.validate()
             .map_err(|_| rustls::Error::General("invalid RSA private key".into()))?;
-        if !(2048..=8192).contains(&key.n().bits()) {
+        if !(2048..=8192).contains(&key.n().bit_width()) {
             return Err(rustls::Error::General(
                 "RSA key must be 2048..8192 bits".into(),
             ));
@@ -71,13 +71,13 @@ impl SigningKey for RsaSigningKey {
 
                 match scheme {
                     SignatureScheme::RSA_PSS_SHA512 => {
-                        signer! {rsa::pss::BlindedSigningKey::<Sha512>}
+                        signer! {rsa::pss::SigningKey::<Sha512>}
                     }
                     SignatureScheme::RSA_PSS_SHA384 => {
-                        signer! {rsa::pss::BlindedSigningKey::<Sha384>}
+                        signer! {rsa::pss::SigningKey::<Sha384>}
                     }
                     SignatureScheme::RSA_PSS_SHA256 => {
-                        signer! {rsa::pss::BlindedSigningKey::<Sha256>}
+                        signer! {rsa::pss::SigningKey::<Sha256>}
                     }
                     SignatureScheme::RSA_PKCS1_SHA512 => {
                         signer! {rsa::pkcs1v15::SigningKey::<Sha512>}
