@@ -33,10 +33,9 @@ fn run(path: &str, sql: &str, to: &Out) -> Res<()> {
     }
     let types: Vec<String> = s
         .columns()
-        .iter()
         .map(|c| c.decl_type().unwrap_or("").to_lowercase())
         .collect();
-    let names = s.column_names().into_iter().map(str::to_owned).collect();
+    let names = s.column_names().map(str::to_owned).collect();
     to.send(Told::Names(names))?;
     let mut rows = s.query([]).map_err(why)?;
     let mut l = Vec::new();

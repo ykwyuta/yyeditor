@@ -30,6 +30,7 @@ FIPS-certified implementation, and passing the repository tests is not a formal
 security audit. Dependency updates require reviewing these patches again.
 
 Adversarial review follow-up:
+- Update RSA to 0.10.0 and use its supported key and signing APIs.
 - Require rustls >=0.23.46, including the session Debug secret-redaction fix.
 - Forward the default zeroize feature to AES-GCM, ChaCha20-Poly1305, HMAC and
   SHA-2 as well as Ed25519/X25519. Compile-time assertions check persistent

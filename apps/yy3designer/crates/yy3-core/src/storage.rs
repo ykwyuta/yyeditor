@@ -24,7 +24,7 @@ pub fn decode(bytes: &[u8]) -> io::Result<Project> {
     if expected > LIMIT {
         return Err(crate::invalid("展開後のサイズが上限を超えます"));
     }
-    let json = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&bytes[12..], LIMIT)
+    let json = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&bytes[12..], expected)
         .map_err(|e| crate::invalid(format!("破損した圧縮データ: {e:?}")))?;
     if json.len() != expected {
         return Err(crate::invalid("保存データの長さが一致しません"));

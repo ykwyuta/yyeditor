@@ -16,7 +16,7 @@ mysql = { version = "=28.0.4", default-features = false, features = ["minimal-ru
 native-tls = "0.2"
 oracledb = { version = "=26.0.0-beta.4", path = "../../vendor/oracledb" }
 postgres-native-tls = "0.5"
-rusqlite = { version = "=0.40.2", features = ["bundled", "column_decltype"] }
+rusqlite = { version = "=0.41.0", features = ["bundled", "column_decltype"] }
 rust-db2-driver = { version = "=0.1.0", path = "../../vendor/rust-db2-driver" }
 # yydbmanager と同じ版と機能（TLS は Windows のもの）。名前つきのインスタンスのために sql-browser を足す
 tiberius = { package = "tiberius-ng", version = "=0.13.1", features = ["chrono", "sql-browser-tokio"] }

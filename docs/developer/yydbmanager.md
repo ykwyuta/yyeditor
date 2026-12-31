@@ -40,7 +40,7 @@ cargo clippy --manifest-path apps/yydbmanager/Cargo.toml --workspace --all-targe
 
 リポジトリ直下から実行します。既存yyシリーズとは別のCargoワークスペース・lockfileです。
 
-WindowsのビルドにはVisual Studio 2022のC++ビルドツールを使用します。固定しているDuckDB 1.4.1の同梱fmtは、Visual Studio 2026で削除された`stdext::checked_array_iterator`を使用するため、共通CI内のDBジョブも`windows-2022`を指定しています。DuckDB側の[修正](https://github.com/duckdb/duckdb/pull/23261)を含む版への更新と検証後に、新しいツールチェーンへ移行します。
+WindowsのビルドにはVisual Studio 2022のC++ビルドツールを使用します。固定しているDuckDB 1.4.2の同梱fmtは、Visual Studio 2026で削除された`stdext::checked_array_iterator`を使用するため、共通CI内のDBジョブも`windows-2022`を指定しています。DuckDB側の[修正](https://github.com/duckdb/duckdb/pull/23261)を含む版への更新と検証後に、新しいツールチェーンへ移行します。
 
 SQLiteとDuckDBは静的リンクしており、別途DBサーバー・CLIを導入せず使えます。
 

@@ -30,6 +30,8 @@ pub const MAX_FRAME: usize = 8 << 20;
 
 /// 読み出し・書き込みを分ける単位。
 pub const CHUNK: u32 = 1 << 20;
+/// Maximum uncompressed size of a single file block.
+pub const MAX_BLOCK: u32 = 4 * CHUNK;
 
 /// 接続先のファイルの同一性（11 章 6.3）。開いた時点と保存する時点でこれが変わっていれば、
 /// 外部で変更されたとみなす。
@@ -288,7 +290,13 @@ impl Block {
 
     /// 元のバイト列に戻す。
     pub fn unpack(self) -> io::Result<Vec<u8>> {
+        if self.len > MAX_BLOCK {
+            return Err(invalid("ブロックが大きすぎます"));
+        }
         if !self.compressed {
+            if self.data.len() != self.len as usize {
+                return Err(invalid("ブロックの長さが合いません"));
+            }
             return Ok(self.data);
         }
         let out = miniz_oxide::inflate::decompress_to_vec_with_limit(&self.data, self.len as usize)
@@ -501,6 +509,22 @@ mod tests {
         let mut broken = Block::pack(&text);
         broken.len += 1;
         assert!(broken.unpack().is_err());
+    }
+
+    #[test]
+    fn blocks_require_a_bounded_and_accurate_length() {
+        let oversized = Block {
+            len: MAX_BLOCK + 1,
+            compressed: true,
+            data: Block::pack(&[0; 512]).data,
+        };
+        assert_eq!(
+            oversized.unpack().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        let mut raw = Block::pack(b"abc");
+        raw.len = 2;
+        assert_eq!(raw.unpack().unwrap_err().kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]

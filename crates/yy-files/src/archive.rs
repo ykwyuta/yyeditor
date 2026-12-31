@@ -5,19 +5,20 @@
 //! - tar（ustar・GNU の長い名前・pax）、tar.gz・tgz、tar.xz・txz: 頭から順に読む。gz・xz は 1 ファイル。
 //! - 7z: 目次（LZMA・LZMA2 で縮めた目次も）。展開は無圧縮・LZMA・LZMA2 の 1 段のフォルダ。
 //!
-//! xz と LZMA2 は展開した全体をメモリに持つ（`lzma-rs` の作り）ため、[`XZ_MAX`] までに限る。
+//! xz と LZMA2 には辞書メモリと展開量の上限を設ける。
 //! 壊れた・悪意のあるファイルに備えて、項目の数・名前の長さ・目次の大きさに上限を持つ。展開先の外に
 //! 出る名前（`..`・絶対パス）は展開しない。
 
 use std::collections::{BTreeSet, HashMap};
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 /// 項目の数の上限
 pub const MAX_ENTRIES: usize = 2_000_000;
-/// xz・LZMA2 で展開できる大きさの上限（展開した全体をメモリに持つため）
+/// xz・LZMA2 で展開できる大きさの上限
 pub const XZ_MAX: u64 = 1 << 30;
+const LZMA_MEMORY_KIB: u32 = 256 * 1024;
 /// 目次の大きさの上限
 const MAX_INDEX: u64 = 256 << 20;
 /// tar の長い名前・pax の頭の上限
@@ -152,6 +153,24 @@ fn check(cancel: &dyn Fn() -> bool) -> io::Result<()> {
     }
 }
 
+fn copy_limited(
+    r: impl Read,
+    out: &mut dyn Write,
+    limit: u64,
+    cancel: &dyn Fn() -> bool,
+) -> io::Result<u64> {
+    let copied = copy_cancel(&mut r.take(limit), out, cancel)?;
+    if copied >= limit {
+        return Err(bad("展開量が上限を超えています"));
+    }
+    Ok(copied)
+}
+
+fn xz_decode(r: impl Read, out: &mut dyn Write, cancel: &dyn Fn() -> bool) -> io::Result<u64> {
+    let decoder = lzma_rust2::XzReader::new_mem_limit(r, false, LZMA_MEMORY_KIB);
+    copy_limited(decoder, out, XZ_MAX + 1, cancel)
+}
+
 /// 名前のバイト列を文字列に（UTF-8 でなければ CP932）。
 fn decode_name(b: &[u8], utf8: bool) -> String {
     if utf8 {
@@ -179,17 +198,78 @@ fn normalize(name: &str) -> Option<String> {
 pub fn dest_path(base: &Path, rel: &str) -> Option<PathBuf> {
     let mut p = base.to_path_buf();
     for part in rel.split('/') {
-        if part.is_empty()
-            || part == "."
-            || part == ".."
-            || part.contains(':')
-            || part.chars().any(|c| (c as u32) < 0x20)
-        {
+        if crate::rename::invalid_reason(part).is_some() {
             return None;
         }
         p.push(part);
     }
     Some(p)
+}
+
+fn is_link(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    meta.file_type().is_symlink()
+}
+
+#[cfg(windows)]
+fn zone_stream(path: &Path) -> std::ffi::OsString {
+    let mut name = path.as_os_str().to_owned();
+    name.push(":Zone.Identifier");
+    name
+}
+
+#[cfg(windows)]
+fn archive_zone(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    const LIMIT: usize = 64 * 1024;
+    let file = match File::open(zone_stream(path)) {
+        Ok(file) => file,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::Unsupported
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
+    let mut data = Vec::new();
+    file.take(LIMIT as u64 + 1).read_to_end(&mut data)?;
+    if data.len() > LIMIT {
+        return Err(bad("圧縮ファイルのゾーン情報が大きすぎます"));
+    }
+    Ok(Some(data))
+}
+
+/// Verify each directory under the chosen root before descending into it.
+fn output_dir(base: &Path, path: &Path) -> io::Result<()> {
+    let rel = path.strip_prefix(base).map_err(io::Error::other)?;
+    let mut dir = base.to_owned();
+    for part in std::iter::once(None).chain(rel.components().map(Some)) {
+        if let Some(part) = part {
+            dir.push(part.as_os_str());
+            match fs::create_dir(&dir) {
+                Ok(()) => continue,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let meta = fs::symlink_metadata(&dir)?;
+        if is_link(&meta) || !meta.is_dir() {
+            return Err(bad(format!(
+                "{}: 展開先が通常のフォルダではありません",
+                dir.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 impl Archive {
@@ -235,7 +315,7 @@ impl Archive {
                 }
                 r.seek(SeekFrom::Start(0))?;
                 let mut t = Tar::new(cancel, None);
-                let res = lzma_rs::xz_decompress(&mut BufReader::new(&mut *r), &mut t);
+                let res = xz_decode(BufReader::new(&mut *r), &mut t, cancel);
                 if let Err(e) = res {
                     if let Some(e) = t.error.take() {
                         return Err(e);
@@ -388,7 +468,7 @@ impl Archive {
                         let mut d = flate2::read::MultiGzDecoder::new(BufReader::new(&mut *r));
                         io::copy(&mut d, &mut w)?;
                     } else {
-                        lzma_rs::xz_decompress(&mut BufReader::new(&mut *r), &mut w)
+                        xz_decode(BufReader::new(&mut *r), &mut w, cancel)
                             .map_err(|e| bad(format!("xz を展開できません: {e}")))?;
                     }
                     total = w.n;
@@ -419,7 +499,8 @@ impl Archive {
                     let mut d = flate2::read::MultiGzDecoder::new(BufReader::new(&mut *r));
                     copy_cancel(&mut d, &mut t, cancel).map(|_| ())
                 } else {
-                    lzma_rs::xz_decompress(&mut BufReader::new(&mut *r), &mut t)
+                    xz_decode(BufReader::new(&mut *r), &mut t, cancel)
+                        .map(|_| ())
                         .map_err(|e| bad(format!("xz を展開できません: {e}")))
                 };
                 if let Some(e) = t.error.take() {
@@ -560,49 +641,83 @@ impl Archive {
         strip: &str,
         cancel: &dyn Fn() -> bool,
     ) -> io::Result<u64> {
+        let base = if base.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            base
+        };
         let rel_of = |e: &Entry| -> io::Result<PathBuf> {
+            let invalid_path = || bad(format!("{}: 展開できない名前です", e.path));
+            let full = dest_path(base, &e.path).ok_or_else(invalid_path)?;
             let rel = if strip.is_empty() {
-                e.path.as_str()
+                return Ok(full);
             } else {
                 e.path
                     .strip_prefix(strip)
                     .and_then(|s| s.strip_prefix('/'))
                     .unwrap_or(e.path.as_str())
             };
-            dest_path(base, rel).ok_or_else(|| bad(format!("{}: 展開できない名前です", e.path)))
+            dest_path(base, rel).ok_or_else(invalid_path)
         };
+        check(cancel)?;
+        fs::create_dir_all(base)?;
+        let mut f = File::open(archive)?;
+        let archive_path = fs::canonicalize(archive)?;
+        #[cfg(windows)]
+        let zone = archive_zone(&archive_path)?;
         for &i in indices {
+            check(cancel)?;
             if let Some(e) = self.entries.get(i)
                 && e.dir
             {
-                std::fs::create_dir_all(rel_of(e)?)?;
+                output_dir(base, &rel_of(e)?)?;
             }
         }
-        let mut times: Vec<(PathBuf, Option<i64>)> = Vec::new();
-        let mut f = File::open(archive)?;
+        let mut staged = Vec::new();
         let total = self.extract_with(
             &mut f,
             indices,
             &mut |i| {
                 let e = &self.entries[i];
                 let p = rel_of(e)?;
-                if let Some(parent) = p.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                let out = File::create(&p)?;
-                times.push((p, e.mtime.filter(|_| !e.mtime_local)));
+                let parent = p.parent().ok_or_else(|| bad("展開先がありません"))?;
+                output_dir(base, parent)?;
+                let (out, temp) = tempfile::NamedTempFile::new_in(parent)?.into_parts();
+                staged.push((p, temp, e.mtime.filter(|_| !e.mtime_local)));
                 Ok(Some(Box::new(io::BufWriter::new(out)) as Box<dyn Write>))
             },
             cancel,
         )?;
-        for (p, t) in times {
+        for (p, temp, t) in staged {
+            check(cancel)?;
+            output_dir(base, p.parent().ok_or_else(|| bad("展開先がありません"))?)?;
+            match fs::symlink_metadata(&p) {
+                Ok(meta) if is_link(&meta) || !meta.is_file() => {
+                    return Err(bad(format!(
+                        "{}: 展開先が通常のファイルではありません",
+                        p.display()
+                    )));
+                }
+                Ok(_) => {
+                    if fs::canonicalize(&p)? == archive_path {
+                        return Err(bad("展開元の圧縮ファイルには上書きできません"));
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
             if let Some(t) = t
                 && t >= 0
-                && let Ok(f) = File::options().write(true).open(&p)
+                && let Ok(f) = File::options().write(true).open(&temp)
             {
                 let _ = f
                     .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(t as u64));
             }
+            #[cfg(windows)]
+            if let Some(data) = &zone {
+                fs::write(zone_stream(temp.as_ref()), data)?;
+            }
+            temp.persist(p).map_err(|e| e.error)?;
         }
         Ok(total)
     }
@@ -1757,8 +1872,28 @@ fn seven_decode<R: Read + Seek>(r: &mut R, f: &SevenFolder, out: &mut dyn Write)
             lzma_rs::lzma_decompress_with_options(&mut input, &mut { out }, &opts)
                 .map_err(|e| bad(format!("7z を展開できません: {e}")))
         }
-        [0x21] => lzma_rs::lzma2_decompress(&mut BufReader::new(data), &mut { out })
-            .map_err(|e| bad(format!("7z を展開できません: {e}"))),
+        [0x21] => {
+            let [property @ 0..=40] = coder.props.as_slice() else {
+                return Err(bad("7z の LZMA2 の設定が壊れています"));
+            };
+            let dictionary = if *property == 40 {
+                u32::MAX
+            } else {
+                (2 | u32::from(property & 1)) << (property / 2 + 11)
+            };
+            let dictionary = dictionary.min(f.unpack_size as u32).max(4096);
+            let decoder = lzma_rust2::Lzma2Reader::new_mem_limit(
+                BufReader::new(data),
+                dictionary,
+                LZMA_MEMORY_KIB,
+                None,
+            )?;
+            let actual = copy_limited(decoder, out, f.unpack_size + 1, &|| false)?;
+            if actual != f.unpack_size {
+                return Err(bad("7z の展開後の大きさが目次と一致しません"));
+            }
+            Ok(())
+        }
         _ => Err(bad("7z の方式に対応していません")),
     }
 }
@@ -2694,9 +2829,66 @@ pub(crate) mod tests {
             .position(|e| e.path.contains(".."))
             .unwrap();
         assert!(a.extract_to_dir(&zp, &[evil], &out, "", &no).is_err());
+        assert!(a.extract_to_dir(&zp, &[evil], &out, "..", &no).is_err());
         assert!(!dir.path().join("evil.txt").exists());
         assert!(dest_path(Path::new("x"), "a/../b").is_none());
         assert!(dest_path(Path::new("x"), "C:/b").is_none());
+        assert!(dest_path(Path::new("x"), r"nested\a.txt").is_none());
+        assert!(dest_path(Path::new("x"), "nested/COM¹.txt").is_none());
+    }
+
+    #[test]
+    fn extraction_replaces_an_existing_file_without_modifying_its_hard_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("a.zip");
+        let new = make_zip(&[(b"note.txt", b"new", false, false)]);
+        fs::write(&archive, new).unwrap();
+        let old = dir.path().join("old.txt");
+        fs::write(&old, b"old").unwrap();
+        let dest = dir.path().join("note.txt");
+        fs::hard_link(&old, &dest).unwrap();
+        let a = Archive::open(&archive, &no).unwrap();
+        a.extract_to_dir(&archive, &[0], dir.path(), "", &no)
+            .unwrap();
+        assert_eq!(fs::read(dest).unwrap(), b"new");
+        assert_eq!(fs::read(old).unwrap(), b"old");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn extraction_preserves_archive_zone_information() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("download.zip");
+        let zip = make_zip(&[(b"note.txt", b"note", false, false)]);
+        fs::write(&archive, zip).unwrap();
+        let zone = b"[ZoneTransfer]\r\nZoneId=3\r\n";
+        fs::write(zone_stream(&archive), zone).unwrap();
+        let a = Archive::open(&archive, &no).unwrap();
+        a.extract_to_dir(&archive, &[0], dir.path(), "", &no)
+            .unwrap();
+        assert_eq!(
+            fs::read(zone_stream(&dir.path().join("note.txt"))).unwrap(),
+            zone
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extraction_refuses_existing_directory_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("a.zip");
+        let bytes = make_zip(&[(b"sub/note.txt", b"new", false, false)]);
+        fs::write(&archive, bytes).unwrap();
+        let output = dir.path().join("output");
+        fs::create_dir(&output).unwrap();
+        std::os::unix::fs::symlink(dir.path(), output.join("sub")).unwrap();
+        let a = Archive::open(&archive, &no).unwrap();
+        let entry = a.find("sub/note.txt").unwrap();
+        assert!(
+            a.extract_to_dir(&archive, &[entry], &output, "", &no)
+                .is_err()
+        );
+        assert!(!dir.path().join("note.txt").exists());
     }
 
     #[test]

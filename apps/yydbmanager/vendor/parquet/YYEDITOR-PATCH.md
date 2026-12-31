@@ -10,6 +10,12 @@ Local changes (2026-10-29):
 - `Cargo.toml`: add `zstd-rust` and the optional local `yy-parquet-zstd` adapter.
 - `src/compression.rs`: select the adapter when `zstd-rust` is enabled.
 
+Security changes (2026-12-30):
+
+- `Cargo.toml`: use Thrift 0.23 for the binary protocol length checks.
+- `src/thrift.rs`: validate Compact Protocol collection lengths against the input before
+  allocating, reject overflowing integers, and check double and UUID lengths.
+
 The yydbmanager dependency explicitly disables defaults and selects
 `arrow,snap,zstd-rust`. Native Zstd is retained as an upstream optional feature
 for comparison, but is not enabled in the application. The Rust backend takes

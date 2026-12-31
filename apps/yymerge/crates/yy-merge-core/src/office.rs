@@ -112,7 +112,10 @@ impl Package {
         for i in 0..zip.len() {
             cancel.check()?;
             let mut entry = zip.by_index(i).map_err(|e| format!("Office ZIP: {e}"))?;
-            let name = entry.name().to_owned();
+            let name = entry
+                .name()
+                .map_err(|e| format!("Office ZIP entry name: {e}"))?
+                .into_owned();
             if entry.encrypted()
                 || name.contains(['\0', '\\', ':'])
                 || name.starts_with('/')
@@ -634,7 +637,7 @@ mod tests {
         let mut parts = Package::read(bytes, &Cancellation::new()).unwrap().parts;
         edit(&mut parts);
         let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
-        zip.set_comment("repacked (not original bytes)");
+        zip.set_comment("repacked (not original bytes)").unwrap();
         for (name, data) in parts.into_iter().rev() {
             zip.start_file(
                 name,

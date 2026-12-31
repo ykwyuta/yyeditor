@@ -15,8 +15,9 @@ blake3.workspace = true
 crc32fast = "1"
 encoding_rs.workspace = true
 flate2 = "1"
-# xz・7z の LZMA/LZMA2 を展開する（Rust だけ）
+# xz・7z の LZMA/LZMA2 をメモリ上限付きで展開する（Rust だけ）
 lzma-rs = "0.3"
+lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "xz"] }
 miniz_oxide.workspace = true
 postcard.workspace = true
 rayon.workspace = true
@@ -24,6 +25,7 @@ regex-automata.workspace = true
 # 一括リネームのスクリプト（3270 のマクロと同じ版・機能）
 rhai = { version = "1.26", default-features = false, features = ["std", "no_module", "no_custom_syntax"] }
 serde.workspace = true
+tempfile.workspace = true
 toml.workspace = true
 unicode-normalization.workspace = true
 yy-buffer.workspace = true
@@ -42,7 +44,6 @@ features = [
 
 [dev-dependencies]
 yy-encoding.workspace = true
-tempfile.workspace = true
 proptest.workspace = true
 
 [lints]
